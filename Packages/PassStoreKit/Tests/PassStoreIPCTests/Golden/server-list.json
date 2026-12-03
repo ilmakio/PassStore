@@ -1,0 +1,1 @@
+{"items":[{"environment":"Prod","fields":[{"isOneTimeCode":false,"isSensitive":true,"key":"password","label":"Password"},{"isOneTimeCode":true,"isSensitive":true,"key":"totp","label":"One-time code"}],"id":"3F2504E0-4F89-11D3-9A0C-0305E82C3301","isArchived":false,"title":"Café 🚀","workspace":"Work"}],"type":"list"}
