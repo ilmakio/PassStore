@@ -30,7 +30,7 @@ struct AppView: View {
                     .navigationSplitViewColumnWidth(min: 196, ideal: 220, max: 260)
                     .modifier(HiddenSidebarToggle(isHidden: isVaultLocked || presentsOnboarding))
             } content: {
-                ItemListView(viewModel: viewModel)
+                itemListView
                     .navigationSplitViewColumnWidth(min: 240, ideal: 300, max: 420)
             } detail: {
                 ItemDetailView(viewModel: viewModel)
@@ -240,6 +240,15 @@ struct AppView: View {
 
     private var isVaultLocked: Bool {
         viewModel.container.sessionManager.lockState != .unlocked
+    }
+
+    @ViewBuilder
+    private var itemListView: some View {
+#if !PASSSTORE_APP_STORE
+        ItemListView(viewModel: viewModel, updateCoordinator: PassStoreSparkleCoordinator.shared)
+#else
+        ItemListView(viewModel: viewModel)
+#endif
     }
 
     /// Whether setup is on screen instead of the lock screen.
@@ -661,6 +670,9 @@ private enum WorkspaceRowID {
 
 private struct ItemListView: View {
     @Bindable var viewModel: VaultViewModel
+#if !PASSSTORE_APP_STORE
+    @Bindable var updateCoordinator: PassStoreSparkleCoordinator
+#endif
     private enum FocusArea: Hashable { case search, list }
     @FocusState private var focusedArea: FocusArea?
 
@@ -690,6 +702,10 @@ private struct ItemListView: View {
                                 focusedArea = .list
                             }
                                 .listRowBackground(rowBackground(for: item))
+                        }
+
+                        if viewModel.searchMatchesOutsideView > 0 {
+                            searchAllItemsRow
                         }
                     }
                     .listStyle(.inset)
@@ -798,16 +814,31 @@ private struct ItemListView: View {
                 .accessibilityIdentifier("empty-vault-import-env")
             }
         } else if viewModel.hasActiveFilters {
+            let elsewhere = viewModel.searchMatchesOutsideView
             ContentUnavailableView {
                 Label("No Matches", systemImage: "magnifyingglass")
             } description: {
-                Text("No items match the current search and filters.")
-            } actions: {
-                Button("Clear Filters") {
-                    viewModel.clearFilters()
+                if elsewhere > 0 {
+                    Text("Nothing here matches, but \(elsewhere) item\(elsewhere == 1 ? " in All Items does" : "s in All Items do").")
+                } else {
+                    Text("No items match the current search and filters.")
                 }
-                .buttonStyle(VaultButtonStyle(.secondary))
-                .accessibilityIdentifier("empty-list-clear-filters")
+            } actions: {
+                HStack(spacing: VaultSpacing.s) {
+                    Button("Clear Filters") {
+                        viewModel.clearFilters()
+                    }
+                    .buttonStyle(VaultButtonStyle(.secondary))
+                    .accessibilityIdentifier("empty-list-clear-filters")
+
+                    if elsewhere > 0 {
+                        Button("Search All Items") {
+                            viewModel.searchAllItems()
+                        }
+                        .buttonStyle(VaultButtonStyle(.secondary))
+                        .accessibilityIdentifier("empty-list-search-all-items")
+                    }
+                }
             }
         } else {
             ContentUnavailableView {
@@ -818,8 +849,30 @@ private struct ItemListView: View {
         }
     }
 
+    /// Under a scoped search: the matches this view is hiding, one click from being shown.
+    private var searchAllItemsRow: some View {
+        Button {
+            viewModel.searchAllItems()
+        } label: {
+            Label("\(viewModel.searchMatchesOutsideView) more in All Items", systemImage: "magnifyingglass")
+        }
+        .buttonStyle(.vaultLink)
+        .font(.vaultFootnote)
+        .listRowBackground(Color.clear)
+        .help("Search everything except Archived and Recently Deleted")
+        .accessibilityIdentifier("item-list-search-all-items")
+    }
+
     private var listHeader: some View {
         VStack(alignment: .leading, spacing: VaultSpacing.s) {
+#if !PASSSTORE_APP_STORE
+            if let update = updateCoordinator.availableUpdate {
+                UpdateAvailableNotice(update: update) {
+                    updateCoordinator.presentUpdateCheck()
+                }
+            }
+#endif
+
             searchField
 
             if let workspaceID = viewModel.environmentBarWorkspaceID {
@@ -1447,6 +1500,62 @@ private extension View {
         modifier(ItemListKeyboardShortcuts(isEnabled: isEnabled, onMove: onMove, onEscape: onEscape, onReturn: onReturn))
     }
 }
+
+// MARK: - Update notice
+
+#if !PASSSTORE_APP_STORE
+/// Persistent reminder at the top of the item list. It stays until the user acts on the update in
+/// Sparkle's window or a later check no longer finds it, so a background check is not forgotten.
+/// It shows only the version, never anything from the vault, so it is fine while locked.
+private struct UpdateAvailableNotice: View {
+    let update: PassStoreAvailableUpdate
+    let onUpdate: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: VaultSpacing.s) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.title3)
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: VaultSpacing.hair) {
+                Text("Update available: PassStore \(update.displayVersion)")
+                    .font(.vaultFieldLabel)
+                    .foregroundStyle(.primary)
+
+                Text(update.isInformationOnly
+                     ? "Open the update details to learn more."
+                     : "Download and install it when you are ready.")
+                    .font(.vaultFootnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: VaultSpacing.s)
+
+            Button(
+                update.isInformationOnly ? "View Update Details…" : "Download and Install…",
+                action: onUpdate
+            )
+                .buttonStyle(VaultButtonStyle(.secondary))
+                .controlSize(.small)
+                .accessibilityIdentifier("update-available-action")
+        }
+        .padding(.horizontal, VaultSpacing.m)
+        .padding(.vertical, VaultSpacing.s)
+        .background(
+            RoundedRectangle(cornerRadius: VaultRadius.control, style: .continuous)
+                .fill(Color.orange.opacity(0.10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: VaultRadius.control, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.24), lineWidth: 0.5)
+                )
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("update-available-notice")
+    }
+}
+#endif
 
 // MARK: - Status footer
 
@@ -2232,6 +2341,8 @@ private struct ItemDetailView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .accessibilityIdentifier("detail-item-\(uiIdentifierSlug(item.title))")
+                    // A pinned reveal does not outlive a lock, even for the item selected again after it.
+                    .id(viewModel.lockGeneration)
                 } else if let workspaceID = viewModel.selectedDestination.workspaceID,
                           let workspace = viewModel.workspace(for: workspaceID) {
                     // Standing in a workspace with nothing selected used to say "Select a
@@ -3026,10 +3137,11 @@ private struct FieldRow: View {
                             Text("Setup key")
                                 .font(.vaultFieldLabel)
                                 .foregroundStyle(.secondary)
+                            // Not selectable: ⌘C on selected text would put the seed on the
+                            // clipboard with no concealed marker and no auto-clear.
                             Text(field.value)
                                 .font(.vaultValueSmall)
                                 .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -3195,6 +3307,13 @@ private struct FieldRow: View {
             .accessibilityIdentifier("detail-field-value-\(field.key)")
             .accessibilityLabel(field.label)
             .accessibilityHint(accessibilityCopyHint)
+        } else if field.isSensitive {
+            // A secret is never selectable: ⌘C on selected text would put it on the clipboard
+            // with no concealed marker and no auto-clear.
+            valueSurface
+                .onHover(perform: handleHover)
+                .help(helpText)
+                .accessibilityIdentifier("detail-field-value-\(field.key)")
         } else {
             valueSurface
                 .textSelection(.enabled)
