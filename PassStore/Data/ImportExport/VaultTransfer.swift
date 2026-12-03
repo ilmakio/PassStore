@@ -95,7 +95,10 @@ struct CopyFormatter {
         let assignments = EnvImportService.assignments(in: original)
         var pending = Dictionary(fields.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
 
-        var lines = original.components(separatedBy: "\n")
+        // The file's own line breaks are kept: a CRLF file stays CRLF, and a line the update
+        // does not touch is written back byte for byte.
+        var document = EnvTextLines(original)
+        let lineBreak = document.preferredLineBreak
         // Rewrite back-to-front so earlier line indices stay valid as multi-line spans shrink.
         for assignment in assignments.reversed() {
             guard let field = pending.removeValue(forKey: assignment.key) else { continue }
@@ -109,18 +112,23 @@ struct CopyFormatter {
                 allowingLiteralNewlines: assignment.lineRange.count > 1
             )
             let rebuilt = "\(assignment.prefix)\(assignment.key)=\(literal)\(assignment.trailingComment)"
-            lines.replaceSubrange(assignment.lineRange, with: [rebuilt])
+            document.replaceLines(
+                assignment.lineRange,
+                with: rebuilt.components(separatedBy: "\n"),
+                joinedBy: lineBreak
+            )
         }
 
         let additions = fields
             .filter { pending[$0.key] != nil }
             .map { "\(safeEnvKey($0.key))=\(envQuoted($0.value))" }
-        guard !additions.isEmpty else { return lines.joined(separator: "\n") }
+        guard !additions.isEmpty else { return document.joined() }
 
-        if lines.last?.trimmingCharacters(in: .whitespaces).isEmpty == true {
-            lines.removeLast()
+        if document.lines.last?.trimmingCharacters(in: .whitespaces).isEmpty == true {
+            document.removeLastLine()
         }
-        return (lines + additions).joined(separator: "\n") + "\n"
+        let head = document.lines.isEmpty ? "" : document.joined() + lineBreak
+        return head + additions.joined(separator: lineBreak) + lineBreak
     }
 
     /// Renders the item's fields back into the layout of the file they came from.
@@ -398,6 +406,84 @@ struct CopyFormatter {
     }
 }
 
+/// The physical lines of a `.env` and the exact line break that ended each one.
+///
+/// Reading and writing have to agree on what a line is, or the writer cannot find a variable
+/// the reader reported. The rule is the one dotenv readers and shells use: `\n`, `\r\n` and a
+/// lone `\r` end a line; nothing else does. Unicode separators such as U+2028 or U+0085 are
+/// ordinary characters in a value, as they are to every program that loads the file.
+nonisolated struct EnvTextLines: Sendable {
+    /// Each line without its line break.
+    private(set) var lines: [String]
+    /// `breaks[i]` is the line break between `lines[i]` and `lines[i + 1]`, exactly as the file
+    /// wrote it — so joining the two gives the original text back byte for byte.
+    private(set) var breaks: [String]
+
+    init(_ text: String) {
+        var lines: [String] = []
+        var breaks: [String] = []
+        let bytes = text.utf8
+        var lineStart = bytes.startIndex
+        var index = bytes.startIndex
+        while index < bytes.endIndex {
+            let byte = bytes[index]
+            guard byte == 0x0A || byte == 0x0D else {
+                index = bytes.index(after: index)
+                continue
+            }
+            // A line break is always a character boundary, so these slices never split one.
+            lines.append(String(text[lineStart..<index]))
+            var next = bytes.index(after: index)
+            if byte == 0x0D, next < bytes.endIndex, bytes[next] == 0x0A {
+                next = bytes.index(after: next)
+                breaks.append("\r\n")
+            } else {
+                breaks.append(byte == 0x0D ? "\r" : "\n")
+            }
+            index = next
+            lineStart = next
+        }
+        lines.append(String(text[lineStart..<bytes.endIndex]))
+        self.lines = lines
+        self.breaks = breaks
+    }
+
+    /// The line break the file mostly uses, for lines PassStore adds. A file with none, or
+    /// with as many of one kind as another, gets `\n`.
+    var preferredLineBreak: String {
+        let crlf = breaks.count { $0 == "\r\n" }
+        let cr = breaks.count { $0 == "\r" }
+        let lf = breaks.count - crlf - cr
+        if crlf > lf, crlf >= cr { return "\r\n" }
+        if cr > lf, cr > crlf { return "\r" }
+        return "\n"
+    }
+
+    /// Replaces the lines in `range`, joining the new ones with `lineBreak`. The breaks around
+    /// the range — including whatever ended its last line — are left as they were.
+    mutating func replaceLines(_ range: Range<Int>, with newLines: [String], joinedBy lineBreak: String) {
+        guard !range.isEmpty, !newLines.isEmpty else { return }
+        lines.replaceSubrange(range, with: newLines)
+        let innerBreaks = range.lowerBound..<(range.upperBound - 1)
+        breaks.replaceSubrange(innerBreaks, with: Array(repeating: lineBreak, count: newLines.count - 1))
+    }
+
+    mutating func removeLastLine() {
+        guard !lines.isEmpty else { return }
+        lines.removeLast()
+        if !breaks.isEmpty { breaks.removeLast() }
+    }
+
+    func joined() -> String {
+        var result = ""
+        for (index, line) in lines.enumerated() {
+            result += line
+            if index < breaks.count { result += breaks[index] }
+        }
+        return result
+    }
+}
+
 nonisolated struct EnvImportService: Sendable {
     /// Parses `.env` text.
     ///
@@ -409,7 +495,7 @@ nonisolated struct EnvImportService: Sendable {
         var notes: [String] = []
         var entries: [ParsedEnvEntry] = []
 
-        var lines = text.components(separatedBy: .newlines)[...]
+        var lines = EnvTextLines(text).lines[...]
         while let rawLine = lines.first {
             lines = lines.dropFirst()
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -532,7 +618,7 @@ nonisolated struct EnvImportService: Sendable {
     ///
     /// Values are not part of it: see `EnvDocumentLayout`.
     static func layout(of text: String) -> EnvDocumentLayout {
-        let lines = text.components(separatedBy: "\n")
+        let lines = EnvTextLines(text).lines
         let byStartLine = Dictionary(
             assignments(in: text).map { ($0.lineRange.lowerBound, $0) },
             uniquingKeysWith: { first, _ in first }
@@ -560,7 +646,7 @@ nonisolated struct EnvImportService: Sendable {
 
     /// Locates every assignment, using the same rules as `parse`.
     static func assignments(in text: String) -> [Assignment] {
-        let lines = text.components(separatedBy: "\n")
+        let lines = EnvTextLines(text).lines
         var result: [Assignment] = []
         var index = 0
 
