@@ -2429,6 +2429,10 @@ private struct GeneralSettingsPane: View {
                     VaultNote(text: "With the window closed, PassStore leaves the Dock and ⌘-Tab and stays reachable from its menu bar item and its shortcut. Opening the window puts it back, so the menus are always there when there is a window to use them on.")
                 }
 
+#if !PASSSTORE_APP_STORE
+                SoftwareUpdatesSettingsSection(coordinator: PassStoreSparkleCoordinator.shared)
+#endif
+
                 VaultSection("Shortcuts", systemImage: "command") {
                     Toggle("Global command palette", isOn: $settings.globalCommandPaletteHotkeyEnabled)
                         .toggleStyle(.checkbox)
@@ -2491,6 +2495,55 @@ private struct GeneralSettingsPane: View {
         isShortcutUnavailable = GlobalCommandPaletteHotkey.shared.isShortcutUnavailable
     }
 }
+
+#if !PASSSTORE_APP_STORE
+private struct SoftwareUpdatesSettingsSection: View {
+    @Bindable var coordinator: PassStoreSparkleCoordinator
+
+    var body: some View {
+        VaultSection("Software Updates", systemImage: "arrow.down.circle") {
+            HStack(spacing: VaultSpacing.s) {
+                Image(systemName: coordinator.automaticChecksEnabled
+                      ? "checkmark.circle.fill"
+                      : "pause.circle")
+                    .foregroundStyle(coordinator.automaticChecksEnabled ? .green : .secondary)
+                    .accessibilityHidden(true)
+
+                Text(coordinator.automaticChecksEnabled
+                     ? "Automatic update checks are on"
+                     : "Automatic update checks are off")
+                    .font(.callout)
+
+                Spacer(minLength: VaultSpacing.s)
+            }
+
+            if let update = coordinator.availableUpdate {
+                VaultNote(
+                    text: "PassStore \(update.displayVersion) is available.",
+                    tone: .warning,
+                    systemImage: "arrow.down.circle.fill"
+                )
+
+                Button(update.isInformationOnly ? "View Update Details…" : "Download and Install…") {
+                    coordinator.presentUpdateCheck()
+                }
+                .buttonStyle(VaultButtonStyle(.primary))
+                .controlSize(.small)
+                .accessibilityIdentifier("settings-update-action")
+            } else {
+                VaultNote(text: "PassStore checks for updates in the background. Your vault contents are never included in the request.")
+            }
+
+            Button("Check for Updates…") {
+                coordinator.presentUpdateCheck()
+            }
+            .buttonStyle(VaultButtonStyle(.secondary))
+            .controlSize(.small)
+            .accessibilityIdentifier("settings-check-for-updates")
+        }
+    }
+}
+#endif
 
 // MARK: - Vault health
 

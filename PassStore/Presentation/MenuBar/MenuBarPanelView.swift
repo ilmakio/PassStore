@@ -19,6 +19,23 @@ struct MenuBarPanelView: View {
                 unlockedContent
             }
 
+#if !PASSSTORE_APP_STORE
+            if let update = PassStoreSparkleCoordinator.shared.availableUpdate {
+                Divider()
+
+                Button {
+                    PassStoreSparkleCoordinator.shared.presentUpdateCheck()
+                } label: {
+                    Label(
+                        update.isInformationOnly
+                            ? "Update details available: \(update.displayVersion)"
+                            : "Update available: \(update.displayVersion)",
+                        systemImage: "arrow.down.circle"
+                    )
+                }
+            }
+#endif
+
             Divider()
 
             Button {
