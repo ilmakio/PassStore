@@ -25,7 +25,14 @@ enum VaultCryptoError: LocalizedError, Equatable {
     /// means the master password was changed wherever it was written.
     case vaultChangedElsewhereAndRelocked
     case vaultAlreadyPresentInFolder
+    /// The folder holds vault files that do not make up an openable vault on their own — a lone
+    /// rollback copy or half of the 1.1.1 pair. Moving on top of them would overwrite or adopt
+    /// files that may belong to another vault.
+    case vaultFilesPresentInFolder
     case noVaultInFolder
+    /// The vault moved and works from its new folder, but the copy in the old one could not be
+    /// deleted. Carries the old folder's path so the owner knows what to remove by hand.
+    case previousVaultFolderNotCleared(String)
 
     var errorDescription: String? {
         switch self {
@@ -61,8 +68,12 @@ enum VaultCryptoError: LocalizedError, Equatable {
             "This vault was changed somewhere else, and its master password no longer matches the one you unlocked with. PassStore has locked so you can open the current version."
         case .vaultAlreadyPresentInFolder:
             "That folder already holds a PassStore vault. Use “Open Vault in Another Folder” to open it instead of moving this one on top of it."
+        case .vaultFilesPresentInFolder:
+            "That folder already contains PassStore vault files. Move them somewhere else or delete them first, so moving this vault cannot overwrite them."
         case .noVaultInFolder:
             "That folder does not hold a PassStore vault."
+        case let .previousVaultFolderNotCleared(path):
+            "Your vault was moved and works from its new folder, but its old copy in \(path) could not be deleted. Delete the vault files there yourself."
         }
     }
 }
@@ -1019,6 +1030,11 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
     /// Not `let`: the owner can move the vault to a folder of their choosing, and the live store
     /// has to follow it without the app being relaunched.
     private var directoryURL: URL
+    /// The app's own container folder. Only there is a failure to keep the folder owner-only
+    /// (0700) treated as a failed save; a folder the owner chose is theirs to set up.
+    private let managedDirectoryURL: URL
+    /// Used to create and tighten the vault folder on save.
+    private let fileManager: FileManager
     private var cachedPrimaryPackage: PrimaryPackage?
 
     /// Derived rather than stored, so moving the vault is one assignment and cannot leave one
@@ -1032,10 +1048,22 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
         let envelope: VaultEnvelope
     }
 
-    init(fileManager: FileManager = .default, baseDirectory: URL? = nil, bundleIdentifier: String = Bundle.main.bundleIdentifier ?? "app.makio.PassStore") {
-        self.directoryURL = baseDirectory
-            ?? fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-                .appendingPathComponent(bundleIdentifier, isDirectory: true)
+    init(
+        fileManager: FileManager = .default,
+        baseDirectory: URL? = nil,
+        managedDirectory: URL? = nil,
+        bundleIdentifier: String = Bundle.main.bundleIdentifier ?? "app.makio.PassStore"
+    ) {
+        let containerDirectory = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent(bundleIdentifier, isDirectory: true)
+        self.directoryURL = baseDirectory ?? containerDirectory
+        self.managedDirectoryURL = managedDirectory ?? containerDirectory
+        self.fileManager = fileManager
+    }
+
+    /// True while the vault lives in the app's own container rather than a folder the owner chose.
+    private var isInManagedDirectory: Bool {
+        directoryURL.standardizedFileURL.path == managedDirectoryURL.standardizedFileURL.path
     }
 
     // MARK: - Relocation
@@ -1046,15 +1074,18 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
     /// authoritative; the rest are the downgrade mirror and the rollback copy, which are worth
     /// bringing along but not worth failing a move over.
     private var artifactNames: [(name: String, isRequired: Bool)] {
-        [
-            ("vault.package", true),
-            ("vault.meta", false),
-            ("vault.enc", false),
-            ("vault.rollback", false),
-            ("vault.meta.rollback", false),
-            ("vault.enc.rollback", false)
-        ]
+        Self.artifactFileNames.map { ($0, $0 == "vault.package") }
     }
+
+    /// Names of every file a vault of any supported format can leave in its folder.
+    static let artifactFileNames: [String] = [
+        "vault.package",
+        "vault.meta",
+        "vault.enc",
+        "vault.rollback",
+        "vault.meta.rollback",
+        "vault.enc.rollback"
+    ]
 
     /// Copies the vault into `destination` without touching what is already here.
     ///
@@ -1095,11 +1126,24 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
         return written
     }
 
-    /// Removes the vault files from the folder the store is currently pointing at.
+    /// Removes the vault files from the folder the store is currently pointing at, including
+    /// temporary files an interrupted write left behind — they can hold a whole vault package.
     func removeArtifactsFromCurrentDirectory() throws {
         let urls = artifactNames.map { directoryURL.appendingPathComponent($0.name, isDirectory: false) }
         cachedPrimaryPackage = nil
-        try removeExistingFiles(urls)
+        try removeExistingFiles(urls + leftoverTemporaryFiles())
+    }
+
+    /// `.vault.*.tmp` files from writes that never reached their rename, e.g. after a crash.
+    private func leftoverTemporaryFiles() -> [URL] {
+        guard let candidates = try? FileManager.default.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: nil
+        ) else { return [] }
+        return candidates.filter { url in
+            let name = url.lastPathComponent
+            return name.hasPrefix(".vault.") && name.hasSuffix(".tmp")
+        }
     }
 
     /// Points the store at another folder. The cache is dropped because it describes the old one.
@@ -1137,14 +1181,25 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
     }
 
     func save(metadata: VaultMetadata, envelope: VaultEnvelope) throws {
-        let fm = FileManager.default
+        let fm = fileManager
         // Owner-only directory: rwx------ (0700)
         try fm.createDirectory(
             at: directoryURL,
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directoryURL.path)
+        if isInManagedDirectory {
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directoryURL.path)
+        } else {
+            // A folder the owner chose (a synced folder, an external drive) may not allow its
+            // mode to be changed. Every vault file inside it is still written 0600, so failing
+            // to tighten the folder must not turn into a failed save.
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directoryURL.path)
+        }
+        // Read before the package is replaced: a save that changes the wrapped vault key (a
+        // master password change) must not leave the previous wrapper behind in the mirror.
+        let previousWrappedKey = try? loadMetadata().wrappedVaultKey
+        let changesWrappedKey = previousWrappedKey != metadata.wrappedVaultKey
         let packageData = try JSONEncoder.vaultEncoder.encode(
             PrimaryPackage(metadata: metadata, envelope: envelope)
         )
@@ -1160,20 +1215,45 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
         cachedPrimaryPackage = PrimaryPackage(metadata: metadata, envelope: envelope)
 
         // Keep the 1.1.1 pair as a best-effort downgrade mirror. A mirror failure must not
-        // turn an already durable package save into a reported failure or trigger rollback.
+        // turn an already durable package save into a reported failure or trigger rollback —
+        // with one exception: a mirror still holding a different wrapped key.
         do {
             try writeOwnerOnlyAtomically(metadataData, to: metadataURL)
             try writeOwnerOnlyAtomically(envelopeData, to: envelopeURL)
         } catch {
-            // The package above remains complete and is always preferred by this version.
+            // The package above remains complete and is always preferred by this version. A
+            // stale or half-updated mirror is worse than none, so it goes.
+            try? removeExistingFiles([metadataURL, envelopeURL])
+            // After a master password change, a mirror that survived both the write and the
+            // removal would keep opening with the old password. Report it, so the caller puts
+            // the previous password back and disk never holds two passwords at once.
+            if changesWrappedKey, !compatibilityMirrorIsAbsentOrWraps(metadata.wrappedVaultKey) {
+                throw error
+            }
         }
+        if changesWrappedKey {
+            // Interrupted writes may have left a temporary copy of an older package or mirror.
+            // Best effort: these are crash leftovers, and failing here would undo a password
+            // change that is already durable for something the next change retries.
+            try? removeExistingFiles(leftoverTemporaryFiles())
+        }
+    }
+
+    /// True when `vault.meta` is gone, or provably wraps the vault key as `wrappedKey` does.
+    private func compatibilityMirrorIsAbsentOrWraps(_ wrappedKey: WrappedVaultKey) -> Bool {
+        guard FileManager.default.fileExists(atPath: metadataURL.path) else { return true }
+        guard let data = try? readBoundedData(from: metadataURL),
+              let mirrored = try? JSONDecoder.vaultDecoder.decode(VaultMetadata.self, from: data) else {
+            return false
+        }
+        return mirrored.wrappedVaultKey == wrappedKey
     }
 
     func resetSecureVault() throws {
         cachedPrimaryPackage = nil
         // Try every target even if one deletion fails, then report the first failure. Erase
         // must not silently leave a rollback copy or half of the primary vault behind.
-        var targets = [
+        let targets = [
             envelopeURL,
             metadataURL,
             primaryPackageURL,
@@ -1181,16 +1261,7 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
             rollbackEnvelopeURL,
             rollbackMetadataURL,
         ]
-        if let candidates = try? FileManager.default.contentsOfDirectory(
-            at: directoryURL,
-            includingPropertiesForKeys: nil
-        ) {
-            targets.append(contentsOf: candidates.filter { url in
-                let name = url.lastPathComponent
-                return name.hasPrefix(".vault.") && name.hasSuffix(".tmp")
-            })
-        }
-        try removeExistingFiles(targets)
+        try removeExistingFiles(targets + leftoverTemporaryFiles())
     }
 
     // MARK: - Rollback copy
@@ -1300,6 +1371,35 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
 
     func discardRollbackCopy() throws {
         try removeExistingFiles([rollbackPackageURL, rollbackEnvelopeURL, rollbackMetadataURL])
+    }
+
+    func rewrapRollbackCopy(with wrappedVaultKey: WrappedVaultKey) throws {
+        if FileManager.default.fileExists(atPath: rollbackPackageURL.path) {
+            let data = try readBoundedData(from: rollbackPackageURL)
+            let package = try JSONDecoder.vaultDecoder.decode(RollbackPackage.self, from: data)
+            if let settingsEnvelope = package.settingsEnvelope {
+                var metadata = package.metadata
+                metadata.wrappedVaultKey = wrappedVaultKey
+                let rewrapped = try JSONEncoder.vaultEncoder.encode(RollbackPackage(
+                    metadata: metadata,
+                    envelope: package.envelope,
+                    settingsEnvelope: settingsEnvelope,
+                    takenAt: package.takenAt
+                ))
+                guard rewrapped.count <= Self.maximumVaultFileSize else {
+                    throw VaultCryptoError.vaultContentsTooLarge
+                }
+                // Atomic: until the rename the previous copy stays whole, under the previous
+                // password, which is what the caller rolls back to if this throws.
+                try writeOwnerOnlyAtomically(rewrapped, to: rollbackPackageURL)
+                try removeExistingFiles([rollbackEnvelopeURL, rollbackMetadataURL])
+                return
+            }
+        }
+        // Pre-release 1.2 formats: rewriting the package would write its plaintext settings
+        // again, and the two-file pair predates the package entirely. Neither is worth keeping
+        // under the old password, so it is discarded. No copy at all makes this a no-op.
+        try discardRollbackCopy()
     }
 
     func resetLegacyArtifacts() throws {
@@ -1451,6 +1551,10 @@ final class InMemoryEncryptedVaultStore: EncryptedVaultStore {
 
     func discardRollbackCopy() throws {
         rollback = nil
+    }
+
+    func rewrapRollbackCopy(with wrappedVaultKey: WrappedVaultKey) throws {
+        rollback?.metadata.wrappedVaultKey = wrappedVaultKey
     }
 }
 

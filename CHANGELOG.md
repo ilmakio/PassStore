@@ -20,6 +20,10 @@ All notable changes to PassStore are documented here.
   it for setup, and the swapped-out lock screen was never fully taken down: its password field
   stayed in the window, invisible, on top of the vault, and took every click once setup finished.
   A vault that has not been set up yet now goes straight to setup and never builds the lock screen.
+- **A folder you chose no longer fails saves over its permissions.** Every save insisted on making
+  the vault folder owner-only and gave up if it could not, which a synced folder or an external
+  drive may not allow. The vault files themselves are still written owner-only; only the app's own
+  folder must be.
 
 ### Security
 
@@ -35,6 +39,17 @@ All notable changes to PassStore are documented here.
   between the scan and the import made PassStore read the link's target, and later write there.
   The file is now opened with no link allowed anywhere below the folder, and the bookmark must
   point at the very file that was read. The folder you chose may itself still be a link.
+- **Changing the master password retires the old one everywhere.** Only `vault.package` used to
+  get the new wrapper. The rollback copy kept from the last import still held the vault key under
+  the old password, so the old password plus a copy of the folder could unwrap the current key, and
+  restoring that copy put the old password back without a word. The rollback copy is now rewrapped
+  in the same operation (or, if it cannot be, removed), restoring a copy keeps the password in use,
+  and a downgrade mirror that cannot be updated is deleted instead of left behind. If the old
+  wrapper cannot be got rid of, the change is undone rather than leaving two passwords on disk.
+- **Moving the vault no longer lands on someone else's files.** A folder holding a 1.1.1 vault
+  (`vault.meta` and `vault.enc`) or a lone rollback copy is refused, as one holding `vault.package`
+  already was. Leftover temporary files go with the old copy, and an old copy that cannot be
+  deleted is reported instead of silently staying where it was.
 
 ## [1.4.0] - 2026-08-22
 
