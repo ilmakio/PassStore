@@ -3442,18 +3442,32 @@ final class VaultViewModel {
     }
 
     /// Points PassStore at a vault that is already in a folder — the second Mac.
-    func openVaultInChosenFolder() {
-        guard let folder = pickVaultFolder(
+    ///
+    /// Reached from Settings and from the first screen of setup, so a second Mac can open the
+    /// shared vault without first creating one of its own to throw away. True once the vault in
+    /// the chosen folder is the one PassStore uses, locked and waiting for its own password.
+    @discardableResult
+    func openVaultInChosenFolder() -> Bool {
+        openVault(inChosenFolder: pickVaultFolder(
             prompt: "Open Vault",
             message: "Choose the folder that already holds a PassStore vault. PassStore will lock, so you can unlock that vault with its own master password."
-        ) else { return }
+        ))
+    }
+
+    /// The half of `openVaultInChosenFolder` after the picker. Nil is a cancelled picker and
+    /// changes nothing; a folder with no vault in it is reported and changes nothing either.
+    @discardableResult
+    func openVault(inChosenFolder folder: URL?) -> Bool {
+        guard let folder else { return false }
 
         do {
             try container.relocation.openVault(in: folder)
             clearUnlockedState()
             lastActionMessage = "PassStore is now using the vault in \(container.relocation.currentDirectoryPath)."
+            return true
         } catch {
             alertMessage = error.localizedDescription
+            return false
         }
     }
 
