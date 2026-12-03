@@ -6,12 +6,35 @@ All notable changes to PassStore are documented here.
 
 ### Fixed
 
+- **A write to a CRLF `.env` no longer rewrites every line.** Reading and writing disagreed on what
+  a line was: the writer kept the `\r` of a Windows line ending in the value, so every unquoted
+  variable looked changed, got rewritten and came back with a bare `\n` beside the untouched
+  `\r\n` lines. Both now use one rule — `\n`, `\r\n` and a lone `\r` end a line, U+2028 and
+  U+0085 do not, as for every dotenv reader and shell — and a write keeps the file's own line
+  breaks. A line whose value did not change is written back byte for byte, and a variable PassStore
+  adds uses the line ending the file already does. The drift view could also list a variable the
+  writer then failed to find and appended a second time; it can't any more.
 - **After first-time setup, nothing in the window could be clicked.** The sidebar, the list and the
   detail pane ignored the mouse until PassStore was quit and reopened; only the toolbar and the
   keyboard worked. On a first launch the window built the lock screen for one frame before swapping
   it for setup, and the swapped-out lock screen was never fully taken down: its password field
   stayed in the window, invisible, on top of the vault, and took every click once setup finished.
   A vault that has not been set up yet now goes straight to setup and never builds the lock screen.
+
+### Security
+
+- **The temporary copy of a linked `.env` stays covered by `.gitignore`.** An atomic write goes
+  through a full plaintext copy next to the file, and that copy was called `..env.passstore-….tmp`,
+  which none of the usual `.env`, `.env.*` or `.env*` patterns match. If PassStore died before the
+  rename, the copy sat in the repository ready to be committed. It is now named after the original
+  at both ends, `.env.passstore-….tmp..env`, so any single-wildcard pattern that ignores the file
+  ignores its copy too. A rule that names the file exactly can't cover any other name, so the next
+  write also removes copies an earlier one left behind.
+- **Importing from a linked folder never follows a symlink.** The scan skipped links, but the file
+  was opened, and its bookmark minted, by following them: a file or folder swapped for a link
+  between the scan and the import made PassStore read the link's target, and later write there.
+  The file is now opened with no link allowed anywhere below the folder, and the bookmark must
+  point at the very file that was read. The folder you chose may itself still be a link.
 
 ## [1.4.0] - 2026-08-22
 
