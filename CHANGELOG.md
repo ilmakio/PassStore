@@ -2,6 +2,29 @@
 
 All notable changes to PassStore are documented here.
 
+## [Unreleased]
+
+### Security
+
+- **Changing the master password retires the old one everywhere.** Only `vault.package` used to
+  get the new wrapper. The rollback copy kept from the last import still held the vault key under
+  the old password, so the old password plus a copy of the folder could unwrap the current key, and
+  restoring that copy put the old password back without a word. The rollback copy is now rewrapped
+  in the same operation (or, if it cannot be, removed), restoring a copy keeps the password in use,
+  and a downgrade mirror that cannot be updated is deleted instead of left behind. If the old
+  wrapper cannot be got rid of, the change is undone rather than leaving two passwords on disk.
+- **Moving the vault no longer lands on someone else's files.** A folder holding a 1.1.1 vault
+  (`vault.meta` and `vault.enc`) or a lone rollback copy is refused, as one holding `vault.package`
+  already was. Leftover temporary files go with the old copy, and an old copy that cannot be
+  deleted is reported instead of silently staying where it was.
+
+### Fixed
+
+- **A folder you chose no longer fails saves over its permissions.** Every save insisted on making
+  the vault folder owner-only and gave up if it could not, which a synced folder or an external
+  drive may not allow. The vault files themselves are still written owner-only; only the app's own
+  folder must be.
+
 ## [1.4.0] - 2026-08-22
 
 ### Added
