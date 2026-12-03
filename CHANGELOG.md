@@ -12,6 +12,15 @@ All notable changes to PassStore are documented here.
   The button now shows only beside the message of the action that recorded the step, and names it —
   "Undo Backup Merge", the same words as the Edit menu. A message about anything else offers no
   button, and leaves the older step where ⌘Z can still reach it.
+- **"Undo X" only ever undoes X.** An undo step is a copy of the whole vault from before the action,
+  and it stayed available until the vault locked: trash one item, rotate a secret elsewhere, press
+  ⌘Z, and the rotated secret went back along with the trash. A step now applies only while the vault
+  is exactly what its action left behind. Any later change to it — an edit, a new item, a recovery
+  from the trash — retires the step, and neither the menu nor the status bar offers it. Opening and
+  selecting items is not a change. Settings are restored only by the actions that changed them
+  (restoring a backup); changing a setting afterwards retires those, and is never reverted by any
+  other undo. A failed import or a failed emptying of Recently Deleted no longer throws away the
+  step that was there before it.
 
 ### Changed
 

@@ -2364,6 +2364,7 @@ final class VaultViewModel {
     func emptyTrash() {
         isConfirmingEmptyTrash = false
         guard !deletedItems.isEmpty else { return }
+        let previousUndo = undoStep
         captureUndo("Empty Recently Deleted")
         let targets = deletedItems
         do {
@@ -2377,6 +2378,7 @@ final class VaultViewModel {
             reload()
             announceUndoable("Recently Deleted is empty.")
         } catch {
+            undoStep = previousUndo
             handleMutationFailure(error)
         }
     }
@@ -3732,6 +3734,7 @@ final class VaultViewModel {
     func confirmDeveloperImport() {
         let credentials = pendingDeveloperImport
         guard !credentials.isEmpty else { return }
+        let previousUndo = undoStep
         captureUndo("Import from \(pendingDeveloperImportFormat?.title ?? "a File")")
 
         let workspaceID = developerImportWorkspaceID
@@ -3766,6 +3769,7 @@ final class VaultViewModel {
             reload()
             announceUndoable("Imported \(count) \(count == 1 ? "credential" : "credentials").")
         } catch {
+            undoStep = previousUndo
             handleMutationFailure(error)
         }
     }
@@ -3857,6 +3861,14 @@ final class VaultViewModel {
         /// Where the owner was standing, for actions on items: undoing a deletion should put the
         /// row back under the cursor, not just back in the vault.
         let selection: UndoSelection?
+        /// What the action left behind, recorded once it completed. Until then, and as soon as
+        /// anything else changes the vault, the step does not apply: rolling back to `snapshot`
+        /// would take that other change with it.
+        var resultingRevision: Int?
+        /// The settings the action left behind, kept only when it changed them. An action that
+        /// did not touch settings does not restore them, so changing one afterwards neither
+        /// expires its step nor gets reverted by it.
+        var resultingSettings: Data?
     }
 
     private struct UndoSelection {
@@ -3874,8 +3886,32 @@ final class VaultViewModel {
     @ObservationIgnored private var undoStep: UndoStep?
 
     var undoActionLabel: String? {
-        guard container.sessionManager.lockState == .unlocked else { return nil }
-        return undoStep?.label
+        applicableUndoStep?.label
+    }
+
+    /// The current step, provided the vault is still exactly what its action left behind.
+    ///
+    /// Read on every menu validation, so it compares a counter; settings are compared only for
+    /// the rare step whose action changed them (restoring a backup).
+    private var applicableUndoStep: UndoStep? {
+        // The store's revision is not observable. Writes reload these lists, so reading them lets
+        // the footer and the Edit menu redraw when a step expires; undoing re-checks regardless.
+        _ = (items, deletedItems, workspaces)
+        guard container.sessionManager.lockState == .unlocked,
+              let step = undoStep,
+              let resultingRevision = step.resultingRevision,
+              resultingRevision == container.memoryStore.contentRevision else { return nil }
+        if let resultingSettings = step.resultingSettings,
+           Self.settingsFingerprint(container.settings.makeSettingsSnapshot()) != resultingSettings {
+            return nil
+        }
+        return step
+    }
+
+    private static func settingsFingerprint(_ settings: ExportedSettingsPayload) -> Data? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try? encoder.encode(settings)
     }
 
     /// The undo step the current status message announces, if it still is the one ⌘Z would undo.
@@ -3888,9 +3924,9 @@ final class VaultViewModel {
     var statusUndoLabel: String? {
         guard lastActionMessage != nil,
               let statusUndoStepID,
-              let undoActionLabel,
-              undoStep?.id == statusUndoStepID else { return nil }
-        return undoActionLabel
+              let step = applicableUndoStep,
+              step.id == statusUndoStepID else { return nil }
+        return step.label
     }
 
     func undoStatusAction() {
@@ -3898,10 +3934,21 @@ final class VaultViewModel {
         undoLastDestructiveAction()
     }
 
-    /// Shows a status message for the action that just recorded the current undo step.
+    /// Shows a status message for the action that just recorded the current undo step, and
+    /// records what that action left behind so the step expires once anything else changes.
+    ///
+    /// Only a step captured for this action and not yet completed is linked: if none was captured,
+    /// the message offers no Undo rather than one for an older action.
     private func announceUndoable(_ message: String) {
         lastActionMessage = message
-        statusUndoStepID = undoStep?.id
+        guard var step = undoStep, step.resultingRevision == nil else { return }
+        step.resultingRevision = container.memoryStore.contentRevision
+        let settingsAfter = Self.settingsFingerprint(container.settings.makeSettingsSnapshot())
+        if settingsAfter != Self.settingsFingerprint(step.settings) {
+            step.resultingSettings = settingsAfter
+        }
+        undoStep = step
+        statusUndoStepID = step.id
     }
 
     /// Captures the current vault before a destructive action.
@@ -3923,13 +3970,16 @@ final class VaultViewModel {
     }
 
     func undoLastDestructiveAction() {
-        guard container.sessionManager.lockState == .unlocked, let step = undoStep else { return }
+        // A step that no longer applies does nothing: "Undo X" may only ever undo X.
+        guard let step = applicableUndoStep else { return }
         let currentSnapshot = container.memoryStore.makeSnapshot()
         let currentSettings = container.settings.makeSettingsSnapshot()
         undoStep = nil
         do {
             try container.memoryStore.replaceContents(with: step.snapshot)
-            container.settings.applySettings(from: step.settings)
+            if step.resultingSettings != nil {
+                container.settings.applySettings(from: step.settings)
+            }
             try container.sessionManager.syncBiometricPreferenceIfUnlocked()
             reload()
             if let selection = step.selection {
@@ -3946,10 +3996,15 @@ final class VaultViewModel {
                 try container.memoryStore.replaceContents(with: currentSnapshot)
                 container.settings.applySettings(from: currentSettings)
                 try container.sessionManager.syncBiometricPreferenceIfUnlocked()
-                undoStep = step
+                // Back to exactly what the action left behind, so the step applies again.
+                var recovered = step
+                recovered.resultingRevision = container.memoryStore.contentRevision
+                undoStep = recovered
                 reload()
                 alertMessage = operationError.localizedDescription
             } catch {
+                // Kept, but it applies again only if the vault really is back where the action
+                // left it; otherwise its revision no longer matches and it is not offered.
                 undoStep = step
                 reload()
                 alertMessage = "Undo failed (\(operationError.localizedDescription)) and PassStore could not fully restore the running vault (\(error.localizedDescription)). Lock and reopen the vault before making more changes."

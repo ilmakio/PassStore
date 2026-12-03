@@ -411,6 +411,10 @@ final class VaultMemoryStore {
     private var hasUnsavedDeferredChanges = false
     private var transactionDepth = 0
     private var transactionNeedsPersist = false
+    /// Moves on every write that changes the vault, so a caller can tell whether anything changed
+    /// since a point it remembered. A rolled-back transaction puts it back; `persistSoon` ("last
+    /// used" stamps) does not move it.
+    private(set) var contentRevision = 0
 
     init(builtInTemplates: [SecretFieldTemplateEntity]? = nil) {
         self.builtInTemplates = builtInTemplates ?? BuiltInTemplates.entities()
@@ -427,6 +431,7 @@ final class VaultMemoryStore {
     func activate(snapshot: VaultSnapshot, persistHandler: @escaping () throws -> Void) {
         self.persistHandler = persistHandler
         load(snapshot)
+        contentRevision &+= 1
     }
 
     func clear() {
@@ -526,6 +531,7 @@ final class VaultMemoryStore {
 
     func persist() throws {
         try requireUnlocked()
+        contentRevision &+= 1
         deferredPersist?.cancel()
         deferredPersist = nil
         hasUnsavedDeferredChanges = false
@@ -547,6 +553,7 @@ final class VaultMemoryStore {
         }
 
         let original = makeSnapshot()
+        let originalRevision = contentRevision
         transactionDepth = 1
         transactionNeedsPersist = false
         do {
@@ -561,6 +568,7 @@ final class VaultMemoryStore {
             transactionDepth = 0
             transactionNeedsPersist = false
             load(original)
+            contentRevision = originalRevision
             // The final handler may have failed after touching one of the two vault files.
             // Best effort restores a coherent encrypted copy of the original snapshot.
             try? persistHandler?()

@@ -96,22 +96,39 @@ struct StatusUndoTests {
 
     @Test func anUnrelatedMessageOffersNoUndoAndLeavesTheOlderStepAlone() throws {
         let container = makeContainer("UnrelatedMessage")
-        let trashed = try container.itemRepository.saveItem(draft("Old Trash"))
-        try container.itemRepository.trashItem(trashed)
         let viewModel = VaultViewModel(container: container)
 
         try importCredential("older.example.invalid", into: viewModel)
         let importLabel = try #require(viewModel.undoActionLabel)
 
-        // Recovering from the trash reports something, but records no step of its own.
-        viewModel.restoreFromTrash(viewModel.deletedItems)
-        #expect(viewModel.lastActionMessage == "Recovered “Old Trash”.")
+        // What any action that reports something without changing the vault does, such as a copy
+        // (which would touch the real pasteboard here).
+        viewModel.lastActionMessage = "Copied Token from “older.example.invalid”."
         #expect(viewModel.statusUndoLabel == nil)
         viewModel.undoStatusAction()
-
-        // The button did nothing, so ⌘Z still has the import, named as such.
         #expect(viewModel.items.contains { $0.title == "older.example.invalid" })
+
+        // The button did nothing, so ⌘Z still has the import, named as such, and it still works.
         #expect(viewModel.undoActionLabel == importLabel)
+        viewModel.undoLastDestructiveAction()
+        #expect(!viewModel.items.contains { $0.title == "older.example.invalid" })
+    }
+
+    /// Recovering from the trash records no step but does change the vault, so an older step is
+    /// no longer offered rather than undoing the recovery along with it.
+    @Test func anUnrelatedChangeExpiresTheOlderStep() throws {
+        let container = makeContainer("UnrelatedChange")
+        let trashed = try container.itemRepository.saveItem(draft("Old Trash"))
+        try container.itemRepository.trashItem(trashed)
+        let viewModel = VaultViewModel(container: container)
+
+        try importCredential("older.example.invalid", into: viewModel)
+        viewModel.restoreFromTrash(viewModel.deletedItems)
+        #expect(viewModel.lastActionMessage == "Recovered “Old Trash”.")
+
+        expectNoUndo(in: viewModel)
+        #expect(viewModel.items.contains { $0.title == "older.example.invalid" })
+        #expect(viewModel.items.contains { $0.title == "Old Trash" })
     }
 
     @Test func theFooterUndoGoesAwayWithItsMessage() throws {
@@ -287,6 +304,183 @@ struct StatusUndoTests {
         viewModel.undoStatusAction()
         #expect(viewModel.items.allSatisfy { $0.workspace == nil && !$0.isFavorite && $0.tags.isEmpty })
         #expect(viewModel.multiSelectedIDs == ids)
+    }
+
+    // MARK: - A step expires once anything else changes the vault
+
+    private func value(of title: String, in viewModel: VaultViewModel) -> String? {
+        viewModel.items.first { $0.title == title }?.fields.first?.plainValue
+    }
+
+    /// Asserts that neither the footer nor the menu offers an Undo, and that both entry points
+    /// leave everything alone.
+    private func expectNoUndo(in viewModel: VaultViewModel) {
+        #expect(viewModel.statusUndoLabel == nil)
+        #expect(viewModel.undoActionLabel == nil)
+        let items = viewModel.items.map { "\($0.id)|\($0.updatedAt)|\($0.fields.first?.plainValue ?? "")" }
+        let trash = viewModel.deletedItems.map(\.id)
+        viewModel.undoStatusAction()
+        viewModel.undoLastDestructiveAction()
+        #expect(viewModel.items.map { "\($0.id)|\($0.updatedAt)|\($0.fields.first?.plainValue ?? "")" } == items)
+        #expect(viewModel.deletedItems.map(\.id) == trash)
+    }
+
+    @Test func editingAnotherItemAfterATrashExpiresItsUndo() throws {
+        let container = makeContainer("StaleAfterEdit")
+        _ = try container.itemRepository.saveItem(draft("Gone"))
+        let rotated = try container.itemRepository.saveItem(draft("Rotated"))
+        let viewModel = VaultViewModel(container: container)
+
+        viewModel.requestDeletion(of: try item("Gone", in: viewModel))
+        #expect(viewModel.statusUndoLabel == "Move to Recently Deleted")
+
+        var edit = draft("Rotated")
+        edit.id = rotated.id
+        edit.fieldDrafts[0].value = "invented-rotated-value"
+        viewModel.saveItem(edit)
+
+        expectNoUndo(in: viewModel)
+        // The rotated secret survives, and the trashed item stays where it was put.
+        #expect(value(of: "Rotated", in: viewModel) == "invented-rotated-value")
+        #expect(viewModel.deletedItems.map(\.title) == ["Gone"])
+    }
+
+    @Test func addingAnItemAfterATrashExpiresItsUndo() throws {
+        let container = makeContainer("StaleAfterAdd")
+        _ = try container.itemRepository.saveItem(draft("Gone"))
+        let viewModel = VaultViewModel(container: container)
+
+        viewModel.requestDeletion(of: try item("Gone", in: viewModel))
+        viewModel.saveItem(draft("Brand New"))
+
+        expectNoUndo(in: viewModel)
+        #expect(viewModel.items.contains { $0.title == "Brand New" })
+        #expect(viewModel.deletedItems.map(\.title) == ["Gone"])
+    }
+
+    @Test func editingAfterAnImportExpiresTheImportUndo() throws {
+        let container = makeContainer("StaleImport")
+        let edited = try container.itemRepository.saveItem(draft("Edited Later"))
+        let viewModel = VaultViewModel(container: container)
+
+        try importCredential("stale.example.invalid", into: viewModel)
+        #expect(viewModel.undoActionLabel != nil)
+
+        var edit = draft("Edited Later")
+        edit.id = edited.id
+        edit.fieldDrafts[0].value = "invented-later-value"
+        viewModel.saveItem(edit)
+
+        expectNoUndo(in: viewModel)
+        #expect(viewModel.items.contains { $0.title == "stale.example.invalid" })
+        #expect(value(of: "Edited Later", in: viewModel) == "invented-later-value")
+    }
+
+    /// Moving to the trash does not touch settings, so its step neither restores them nor expires
+    /// when one changes: undoing it brings the item back and leaves the new setting alone.
+    @Test func aSettingsChangeAfterATrashIsNotRevertedByItsUndo() throws {
+        let container = makeContainer("SettingsAfterTrash")
+        _ = try container.itemRepository.saveItem(draft("Gone"))
+        let viewModel = VaultViewModel(container: container)
+        let originalSetting = container.settings.checksLinkedFilesOnFocus
+
+        viewModel.requestDeletion(of: try item("Gone", in: viewModel))
+        container.settings.checksLinkedFilesOnFocus = !originalSetting
+        #expect(viewModel.statusUndoLabel == "Move to Recently Deleted")
+
+        viewModel.undoStatusAction()
+        #expect(viewModel.items.contains { $0.title == "Gone" })
+        #expect(container.settings.checksLinkedFilesOnFocus == !originalSetting)
+    }
+
+    /// Restoring a backup does change settings, so its step restores them, and a settings change
+    /// afterwards expires it rather than being reverted.
+    @Test func aSettingsChangeAfterABackupRestoreExpiresItsUndo() async throws {
+        let source = makeContainer("SettingsSource")
+        _ = try source.itemRepository.saveItem(draft("From Backup"))
+        source.settings.keepsSecretValueHistory = !source.settings.keepsSecretValueHistory
+        let data = try source.exportService.exportFullBackupSynchronously(
+            backup: ExportedBackupPayload(
+                vault: source.memoryStore.makeSnapshot(),
+                settings: source.settings.makeSettingsSnapshot()
+            ),
+            password: "invented-backup-password"
+        )
+
+        let container = makeContainer("SettingsTarget")
+        _ = try container.itemRepository.saveItem(draft("Original"))
+        let viewModel = VaultViewModel(container: container)
+        viewModel.stageImport(data: data, fileName: "backup.pstore")
+        #expect(await viewModel.prepareImport(password: "invented-backup-password"))
+        _ = viewModel.applyStagedImport(mode: .replace)
+        #expect(viewModel.undoActionLabel == "Vault Replacement")
+
+        let linkedFileSetting = container.settings.checksLinkedFilesOnFocus
+        container.settings.checksLinkedFilesOnFocus = !linkedFileSetting
+
+        expectNoUndo(in: viewModel)
+        #expect(container.settings.checksLinkedFilesOnFocus == !linkedFileSetting)
+        #expect(viewModel.items.contains { $0.title == "From Backup" })
+
+        // Putting the setting back is the vault exactly as the restore left it again.
+        container.settings.checksLinkedFilesOnFocus = linkedFileSetting
+        #expect(viewModel.undoActionLabel == "Vault Replacement")
+        viewModel.undoLastDestructiveAction()
+        #expect(viewModel.items.contains { $0.title == "Original" })
+        #expect(!viewModel.items.contains { $0.title == "From Backup" })
+    }
+
+    /// Opening items stamps "last used" through the deferred write, which is not an edit: it must
+    /// not take Undo away.
+    @Test func viewingItemsDoesNotExpireTheStep() throws {
+        let container = makeContainer("ViewingKeepsUndo")
+        _ = try container.itemRepository.saveItem(draft("Gone"))
+        _ = try container.itemRepository.saveItem(draft("Looked At"))
+        _ = try container.itemRepository.saveItem(draft("Also Looked At"))
+        let viewModel = VaultViewModel(container: container)
+
+        viewModel.requestDeletion(of: try item("Gone", in: viewModel))
+        viewModel.select(try item("Looked At", in: viewModel))
+        viewModel.select(try item("Also Looked At", in: viewModel))
+        viewModel.selectDestination(.library(.favorites))
+        viewModel.selectDestination(.library(.allItems))
+
+        #expect(viewModel.statusUndoLabel == "Move to Recently Deleted")
+        #expect(viewModel.undoActionLabel == "Move to Recently Deleted")
+        viewModel.undoStatusAction()
+        #expect(viewModel.items.contains { $0.title == "Gone" })
+        #expect(viewModel.deletedItems.isEmpty)
+    }
+
+    @Test func aFailedDeveloperImportKeepsTheEarlierStep() throws {
+        let store = ToggleSaveStore()
+        let container = makeContainer("ImportFailure", vaultStore: store)
+        _ = try container.itemRepository.saveItem(draft("Earlier"))
+        let viewModel = VaultViewModel(container: container)
+        viewModel.archive(try item("Earlier", in: viewModel))
+        #expect(viewModel.undoActionLabel == "Archive")
+
+        store.rejectsSaves = true
+        try importCredential("refused.example.invalid", into: viewModel)
+
+        #expect(viewModel.alertMessage == StatusUndoTestFailure.expected.localizedDescription)
+        #expect(!viewModel.items.contains { $0.title == "refused.example.invalid" })
+        #expect(viewModel.undoActionLabel == "Archive")
+    }
+
+    @Test func aFailedEmptyTrashKeepsTheEarlierStep() throws {
+        let store = ToggleSaveStore()
+        let container = makeContainer("EmptyTrashFailure", vaultStore: store)
+        _ = try container.itemRepository.saveItem(draft("Binned"))
+        let viewModel = VaultViewModel(container: container)
+        viewModel.requestDeletion(of: try item("Binned", in: viewModel))
+        #expect(viewModel.undoActionLabel == "Move to Recently Deleted")
+
+        store.rejectsSaves = true
+        viewModel.emptyTrash()
+
+        #expect(viewModel.deletedItems.map(\.title) == ["Binned"])
+        #expect(viewModel.undoActionLabel == "Move to Recently Deleted")
     }
 }
 
