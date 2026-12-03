@@ -690,6 +690,15 @@ private struct ReadyStepView: View {
                 .padding(.top, 38)
                 .accessibilityIdentifier("onboarding-open-app")
 
+#if !PASSSTORE_APP_STORE
+            // Checking for updates contacts a server, so say so before it first happens.
+            Text("PassStore checks for updates once a day. Nothing from your vault is sent.\nYou can turn this off in Settings.")
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.4))
+                .multilineTextAlignment(.center)
+                .padding(.top, VaultSpacing.l)
+#endif
+
             Spacer(minLength: VaultSpacing.xl)
         }
         .frame(maxWidth: .infinity)

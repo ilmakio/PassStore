@@ -14,8 +14,11 @@ final class PassStoreAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
 #if !PASSSTORE_APP_STORE
-        let automaticUpdates = !ProcessInfo.processInfo.arguments.contains("--uitesting")
-        PassStoreSparkleCoordinator.bootstrap(automaticChecks: automaticUpdates)
+        let process = ProcessInfo.processInfo
+        PassStoreSparkleCoordinator.bootstrap(startingUpdater: PassStoreSparkleCoordinator.startsUpdater(
+            arguments: process.arguments,
+            environment: process.environment
+        ))
 #endif
         ActivationPolicyController.showsInMenuBarOnly = { Self.showsInMenuBarOnly?() ?? false }
         ActivationPolicyController.refresh()

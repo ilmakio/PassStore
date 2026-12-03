@@ -2485,6 +2485,10 @@ private struct GeneralSettingsPane: View {
                     VaultNote(text: "With the window closed, PassStore leaves the Dock and ⌘-Tab and stays reachable from its menu bar item and its shortcut. Opening the window puts it back, so the menus are always there when there is a window to use them on.")
                 }
 
+#if !PASSSTORE_APP_STORE
+                SoftwareUpdatesSettingsSection(coordinator: PassStoreSparkleCoordinator.shared)
+#endif
+
                 VaultSection("Shortcuts", systemImage: "command") {
                     Toggle("Global command palette", isOn: $settings.globalCommandPaletteHotkeyEnabled)
                         .toggleStyle(.checkbox)
@@ -2547,6 +2551,73 @@ private struct GeneralSettingsPane: View {
         isShortcutUnavailable = GlobalCommandPaletteHotkey.shared.isShortcutUnavailable
     }
 }
+
+#if !PASSSTORE_APP_STORE
+private struct SoftwareUpdatesSettingsSection: View {
+    @Bindable var coordinator: PassStoreSparkleCoordinator
+
+    var body: some View {
+        VaultSection("Software Updates", systemImage: "arrow.down.circle") {
+            // Contacting a server is a privacy choice, so it is visible and reversible here.
+            // Sparkle stores the setting itself; the toggle reads and writes Sparkle's value.
+            Toggle("Check for updates automatically", isOn: $coordinator.automaticallyChecksForUpdates)
+                .toggleStyle(.checkbox)
+                .disabled(!coordinator.isUpdaterRunning)
+                .accessibilityIdentifier("settings-automatic-update-checks")
+
+            VaultNote(text: coordinator.automaticallyChecksForUpdates
+                ? "Once a day PassStore asks its update server for the latest version. Nothing from your vault is ever sent."
+                : "PassStore only contacts its update server when you click Check Now.")
+
+            if let update = coordinator.availableUpdate {
+                VaultNote(
+                    text: "PassStore \(update.displayVersion) is available.",
+                    tone: .warning,
+                    systemImage: "arrow.down.circle.fill"
+                )
+
+                Button(update.isInformationOnly ? "View Update Details…" : "Download and Install…") {
+                    coordinator.presentUpdateCheck()
+                }
+                .buttonStyle(VaultButtonStyle(.primary))
+                .controlSize(.small)
+                .accessibilityIdentifier("settings-update-action")
+            }
+
+            Button("Check Now") {
+                coordinator.presentUpdateCheck()
+            }
+            .buttonStyle(VaultButtonStyle(.secondary))
+            .controlSize(.small)
+            .disabled(!coordinator.isUpdaterRunning)
+            .accessibilityIdentifier("settings-check-for-updates")
+
+            notificationsRow
+        }
+        .task { await coordinator.refreshSettingsState() }
+    }
+
+    /// Permission is only ever requested from this explicit click, never by a background check.
+    @ViewBuilder
+    private var notificationsRow: some View {
+        switch coordinator.notificationPermission {
+        case .notRequested:
+            Button("Notify Me About Updates…") {
+                Task { await coordinator.requestNotificationPermission() }
+            }
+            .buttonStyle(VaultButtonStyle(.secondary))
+            .controlSize(.small)
+            .accessibilityIdentifier("settings-update-notifications")
+        case .allowed:
+            VaultNote(text: "PassStore also posts a notification when it finds an update.")
+        case .denied:
+            VaultNote(text: "Update notifications are turned off for PassStore in System Settings › Notifications. The notice in the item list still appears.")
+        case .unknown:
+            EmptyView()
+        }
+    }
+}
+#endif
 
 // MARK: - Vault health
 

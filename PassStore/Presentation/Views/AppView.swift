@@ -30,7 +30,7 @@ struct AppView: View {
                     .navigationSplitViewColumnWidth(min: 196, ideal: 220, max: 260)
                     .modifier(HiddenSidebarToggle(isHidden: isVaultLocked || presentsOnboarding))
             } content: {
-                ItemListView(viewModel: viewModel)
+                itemListView
                     .navigationSplitViewColumnWidth(min: 240, ideal: 300, max: 420)
             } detail: {
                 ItemDetailView(viewModel: viewModel)
@@ -237,6 +237,15 @@ struct AppView: View {
 
     private var isVaultLocked: Bool {
         viewModel.container.sessionManager.lockState != .unlocked
+    }
+
+    @ViewBuilder
+    private var itemListView: some View {
+#if !PASSSTORE_APP_STORE
+        ItemListView(viewModel: viewModel, updateCoordinator: PassStoreSparkleCoordinator.shared)
+#else
+        ItemListView(viewModel: viewModel)
+#endif
     }
 
     /// Whether setup is on screen instead of the lock screen.
@@ -657,6 +666,9 @@ private enum WorkspaceRowID {
 
 private struct ItemListView: View {
     @Bindable var viewModel: VaultViewModel
+#if !PASSSTORE_APP_STORE
+    @Bindable var updateCoordinator: PassStoreSparkleCoordinator
+#endif
     private enum FocusArea: Hashable { case search, list }
     @FocusState private var focusedArea: FocusArea?
 
@@ -815,6 +827,14 @@ private struct ItemListView: View {
 
     private var listHeader: some View {
         VStack(alignment: .leading, spacing: VaultSpacing.s) {
+#if !PASSSTORE_APP_STORE
+            if let update = updateCoordinator.availableUpdate {
+                UpdateAvailableNotice(update: update) {
+                    updateCoordinator.presentUpdateCheck()
+                }
+            }
+#endif
+
             searchField
 
             if let workspaceID = viewModel.environmentBarWorkspaceID {
@@ -1430,6 +1450,62 @@ private extension View {
         modifier(ItemListKeyboardShortcuts(isEnabled: isEnabled, onMove: onMove, onEscape: onEscape))
     }
 }
+
+// MARK: - Update notice
+
+#if !PASSSTORE_APP_STORE
+/// Persistent reminder at the top of the item list. It stays until the user acts on the update in
+/// Sparkle's window or a later check no longer finds it, so a background check is not forgotten.
+/// It shows only the version, never anything from the vault, so it is fine while locked.
+private struct UpdateAvailableNotice: View {
+    let update: PassStoreAvailableUpdate
+    let onUpdate: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: VaultSpacing.s) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.title3)
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: VaultSpacing.hair) {
+                Text("Update available: PassStore \(update.displayVersion)")
+                    .font(.vaultFieldLabel)
+                    .foregroundStyle(.primary)
+
+                Text(update.isInformationOnly
+                     ? "Open the update details to learn more."
+                     : "Download and install it when you are ready.")
+                    .font(.vaultFootnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: VaultSpacing.s)
+
+            Button(
+                update.isInformationOnly ? "View Update Details…" : "Download and Install…",
+                action: onUpdate
+            )
+                .buttonStyle(VaultButtonStyle(.secondary))
+                .controlSize(.small)
+                .accessibilityIdentifier("update-available-action")
+        }
+        .padding(.horizontal, VaultSpacing.m)
+        .padding(.vertical, VaultSpacing.s)
+        .background(
+            RoundedRectangle(cornerRadius: VaultRadius.control, style: .continuous)
+                .fill(Color.orange.opacity(0.10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: VaultRadius.control, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.24), lineWidth: 0.5)
+                )
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("update-available-notice")
+    }
+}
+#endif
 
 // MARK: - Status footer
 
