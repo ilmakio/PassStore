@@ -3003,10 +3003,11 @@ struct PasswordGeneratorPanel: View {
         }
     }
 
+    // Not selectable: the Copy button goes through the clipboard service, which marks the value
+    // concealed, keeps it on this Mac and clears it; ⌘C on selected text did none of that.
     private var generatedValue: some View {
         Text(password.isEmpty ? " " : password)
             .font(.system(.body, design: .monospaced))
-            .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
             .multilineTextAlignment(.leading)
             .fixedSize(horizontal: false, vertical: true)
