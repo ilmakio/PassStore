@@ -504,4 +504,7 @@ private final class ToggleSaveStore: EncryptedVaultStore {
     func rollbackCopyDate() -> Date? { base.rollbackCopyDate() }
     func restoreRollbackCopy() throws -> RollbackSettingsPayload? { try base.restoreRollbackCopy() }
     func discardRollbackCopy() throws { try base.discardRollbackCopy() }
+    func rewrapRollbackCopy(with wrappedVaultKey: WrappedVaultKey) throws {
+        try base.rewrapRollbackCopy(with: wrappedVaultKey)
+    }
 }
