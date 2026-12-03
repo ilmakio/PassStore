@@ -2,6 +2,27 @@
 
 All notable changes to PassStore are documented here.
 
+## [Unreleased]
+
+### Fixed
+
+- **The status bar's Undo undoes what its message reports.** It appeared whenever any undo step
+  existed, next to whatever message was showing, so "Moved X to Recently Deleted. Undo" could roll
+  the vault back past an earlier import or backup merge instead, taking every later edit with it.
+  The button now shows only beside the message of the action that recorded the step, and names it —
+  "Undo Backup Merge", the same words as the Edit menu. A message about anything else offers no
+  button, and leaves the older step where ⌘Z can still reach it.
+
+### Changed
+
+- **Moving to Recently Deleted, archiving, moving between environments and bulk edits can be
+  undone.** Each records an undo step like the bulk actions already did, and undoing one also puts
+  back the selection and the sidebar destination, so a deleted secret comes back under the cursor
+  with its workspace and favourite star.
+- **Deleting no longer asks first.** An item in Recently Deleted waits thirty days and the status
+  bar offers Undo, so the dialog only guarded a step that is easy to take back. Deleting forever
+  and emptying Recently Deleted still ask.
+
 ## [1.4.0] - 2026-08-22
 
 ### Added

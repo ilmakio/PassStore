@@ -1275,7 +1275,7 @@ private struct ItemRow: View {
             item.isArchived ? viewModel.restore(item) : viewModel.archive(item)
         }
         Divider()
-        Button("Delete…", systemImage: "trash", role: .destructive) {
+        Button("Delete", systemImage: "trash", role: .destructive) {
             viewModel.requestDeletion(of: item)
         }
     }
@@ -1335,7 +1335,7 @@ private struct ItemRow: View {
             viewModel.bulkArchive()
         }
         Divider()
-        Button("Delete \(count) Items…", systemImage: "trash", role: .destructive) {
+        Button("Delete \(count) Items", systemImage: "trash", role: .destructive) {
             viewModel.requestDeletionOfMultiSelection()
         }
     }
@@ -1446,8 +1446,10 @@ private struct StatusFooter: View {
 
                 Spacer(minLength: VaultSpacing.s)
 
-                if let undoLabel = viewModel.undoActionLabel {
-                    Button("Undo") { viewModel.undoLastDestructiveAction() }
+                // Only for the action this message reports, so the button never reaches an
+                // older, unrelated step.
+                if let undoLabel = viewModel.statusUndoLabel {
+                    Button("Undo \(undoLabel)") { viewModel.undoStatusAction() }
                         .buttonStyle(.vaultLink)
                         .font(.vaultRowSubtitle)
                         .help("Undo \(undoLabel.lowercased()) (⌘Z)")
@@ -2276,7 +2278,12 @@ private struct ItemDetailView: View {
                                 }
                             }
                             Divider()
-                            Button("Delete…", systemImage: "trash", role: .destructive) {
+                            // Only destroying an item that is already in the trash asks first.
+                            Button(
+                                item.isDeleted ? "Delete Forever…" : "Delete",
+                                systemImage: item.isDeleted ? "trash.slash" : "trash",
+                                role: .destructive
+                            ) {
                                 viewModel.requestDeletionOfSelectedItem()
                             }
                         } label: {
