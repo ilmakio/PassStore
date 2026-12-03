@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 enum LinkedFolderError: LocalizedError {
@@ -6,6 +7,7 @@ enum LinkedFolderError: LocalizedError {
     case bookmarkCreationFailed
     case bookmarkRefreshFailed
     case notReadable
+    case symbolicLink
 
     var errorDescription: String? {
         switch self {
@@ -19,6 +21,8 @@ enum LinkedFolderError: LocalizedError {
             "Permission for the linked folder expired and could not be renewed. Choose it again."
         case .notReadable:
             "The linked folder could not be read."
+        case .symbolicLink:
+            "That file, or a folder on the way to it, is now a symbolic link. PassStore only links files that are really inside the folder you chose — scan the folder again to continue."
         }
     }
 }
@@ -288,9 +292,49 @@ nonisolated struct EnvFileDiscoveryService: Sendable {
         let resolution = try resolve(folder)
         let gotAccess = resolution.url.startAccessingSecurityScopedResource()
         defer { if gotAccess { resolution.url.stopAccessingSecurityScopedResource() } }
+        return try prepare(
+            relativePath: relativePath,
+            inResolvedFolder: resolution.url,
+            parsedIntoFields: parsedIntoFields
+        )
+    }
 
-        let url = try Self.fileURL(forRelativePath: relativePath, inResolvedFolder: resolution.url)
-        let contents = try LinkedFileService.readPickedFile(at: url)
+    /// The read and the bookmark, on a folder that is already reachable.
+    ///
+    /// The scan skipped symlinks, but the tree can change between the scan and the import: a
+    /// file or a folder on its path swapped for a link would have the import read — and
+    /// bookmark, and later write — whatever the link points at. So the file is opened relative
+    /// to the folder with no link allowed anywhere below it (`O_NOFOLLOW_ANY`, which also closes
+    /// the gap a check-then-open would leave), and the bookmark has to land on the very file
+    /// that was read.
+    ///
+    /// The folder itself may be a link — `~/code` pointing at another volume is ordinary, and it
+    /// is the folder the owner chose. Nothing below it gets to be.
+    func prepare(
+        relativePath: String,
+        inResolvedFolder folder: URL,
+        parsedIntoFields: Bool
+    ) throws -> PreparedEnvFile {
+        let url = try Self.fileURL(forRelativePath: relativePath, inResolvedFolder: folder)
+        let root = folder.resolvingSymlinksInPath().standardizedFileURL
+        let relativeComponents = url.pathComponents.dropFirst(root.pathComponents.count)
+
+        let rootDescriptor = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard rootDescriptor >= 0 else { throw LinkedFolderError.notReadable }
+        defer { Darwin.close(rootDescriptor) }
+        let descriptor = openat(
+            rootDescriptor,
+            relativeComponents.joined(separator: "/"),
+            O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC
+        )
+        guard descriptor >= 0 else {
+            throw errno == ELOOP ? LinkedFolderError.symbolicLink : LinkedFileError.notReadable
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        let opened = try Self.identity(ofOpenFile: descriptor)
+
+        let contents = try LinkedFileService.readContents(of: handle)
         // Not `try?`. A file whose bookmark could not be minted has no durable access, so the
         // secret made from it would be linked to a path it can never open again — and the import
         // would report it as in sync. Failing here loses one file from the batch and says so.
@@ -304,6 +348,9 @@ nonisolated struct EnvFileDiscoveryService: Sendable {
         } catch {
             throw LinkedFolderError.bookmarkCreationFailed
         }
+        // The bookmark is made from the path, so a link swapped in after the open would aim it
+        // somewhere else. It has to resolve to the file that was actually read.
+        guard Self.bookmark(bookmark, resolvesTo: opened) else { throw LinkedFolderError.symbolicLink }
         return PreparedEnvFile(
             fileName: url.lastPathComponent,
             contents: contents,
@@ -313,6 +360,34 @@ nonisolated struct EnvFileDiscoveryService: Sendable {
                 parsedIntoFields: parsedIntoFields
             )
         )
+    }
+
+    private struct FileIdentity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+    }
+
+    private static func identity(ofOpenFile descriptor: Int32) throws -> FileIdentity {
+        var status = stat()
+        guard fstat(descriptor, &status) == 0, status.st_mode & S_IFMT == S_IFREG else {
+            throw LinkedFileError.notReadable
+        }
+        return FileIdentity(device: status.st_dev, inode: status.st_ino)
+    }
+
+    private static func bookmark(_ bookmark: Data, resolvesTo expected: FileIdentity) -> Bool {
+        var isStale = false
+        guard let resolved = try? URL(
+            resolvingBookmarkData: bookmark,
+            options: [.withSecurityScope, .withoutUI, .withoutMounting],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        ) else {
+            return false
+        }
+        var status = stat()
+        guard lstat(resolved.path, &status) == 0 else { return false }
+        return FileIdentity(device: status.st_dev, inode: status.st_ino) == expected
     }
 
     /// Turns a stored relative path back into a URL inside the linked folder.
