@@ -191,13 +191,28 @@ nonisolated enum PasswordStrength: Equatable, CaseIterable, Sendable {
         let lower = password.lowercased()
 
         // A common base word with digits or punctuation bolted on is still that word.
-        let stripped = lower.drop(while: { !$0.isLetter })
-            .prefix(while: { $0.isLetter })
-        if commonBaseWords.contains(String(stripped)) { return true }
-        if commonBaseWords.contains(where: { lower.hasPrefix($0) && lower.count - $0.count <= 4 }) { return true }
+        //
+        // In a passphrase the rest is not decoration: it is more words, and the word model scores
+        // every one of them. Which word happens to come first says nothing about how the phrase
+        // was drawn — `secret-zebra-lamp-fork-tide` is exactly as strong as `zebra-secret-lamp-
+        // fork-tide` — so there the question is whether the phrase is nothing but common words.
+        if let words = SecretEntropy.passphraseWords(lower) {
+            if words.allSatisfy(commonBaseWords.contains) { return true }
+        } else {
+            let stripped = lower.drop(while: { !$0.isLetter })
+                .prefix(while: { $0.isLetter })
+            if commonBaseWords.contains(String(stripped)) { return true }
+            if commonBaseWords.contains(where: { lower.hasPrefix($0) && lower.count - $0.count <= 4 }) { return true }
+        }
 
         // A handful of distinct characters, however long the string.
-        if Set(lower).count <= max(3, password.count / 6) { return true }
+        //
+        // A handful stays a handful. Letting the bar grow with length without limit made it ask more
+        // of a long secret than its alphabet can give: hex has sixteen characters, so every hex
+        // secret of 96 characters or more was "weak", and a long generated passphrase could fail
+        // the same way. Lower diversity than that is already priced by the character model, which
+        // never credits more than twice the distinct characters.
+        if Set(lower).count <= max(3, min(password.count / 6, 8)) { return true }
 
         // Straight runs like 123456, abcdef, qwerty.
         if hasLongRun(lower) { return true }
