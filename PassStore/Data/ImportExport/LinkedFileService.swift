@@ -49,10 +49,22 @@ nonisolated struct LinkedFileService: Sendable {
     static func readPickedFile(at url: URL) throws -> String {
         let gotAccess = url.startAccessingSecurityScopedResource()
         defer { if gotAccess { url.stopAccessingSecurityScopedResource() } }
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: url)
+        } catch {
+            throw LinkedFileError.notReadable
+        }
+        defer { try? handle.close() }
+        return try readContents(of: handle)
+    }
+
+    /// Reads an already-open file as UTF-8 text, with the same size bound and buffer wiping as
+    /// every other read — for callers that had to open the file themselves, such as a folder
+    /// import that must not follow a symlink.
+    static func readContents(of handle: FileHandle) throws -> String {
         var data: Data
         do {
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
             data = try handle.read(upToCount: maximumReadableFileSize + 1) ?? Data()
         } catch {
             throw LinkedFileError.notReadable
@@ -118,8 +130,11 @@ nonisolated struct LinkedFileService: Sendable {
         defer { VaultCryptoService.overwrite(&data) }
 
         let fileManager = FileManager.default
-        let temporary = resolution.url.deletingLastPathComponent().appendingPathComponent(
-            ".\(resolution.url.lastPathComponent).passstore-\(UUID().uuidString).tmp",
+        let directory = resolution.url.deletingLastPathComponent()
+        let targetName = resolution.url.lastPathComponent
+        // Same directory, so the rename stays on one volume and is atomic.
+        let temporary = directory.appendingPathComponent(
+            Self.temporaryFileName(for: targetName, token: UUID().uuidString),
             isDirectory: false
         )
 
@@ -138,6 +153,9 @@ nonisolated struct LinkedFileService: Sendable {
             )
         }
         try? fileManager.removeItem(at: temporary)
+        // The directory is writable, so a copy an earlier write could not clean up — the app was
+        // killed between creating it and the rename — can be removed now.
+        Self.removeStaleTemporaryFiles(for: targetName, in: directory)
 
         do {
             let attributes = try fileManager.attributesOfItem(atPath: resolution.url.path)
@@ -201,6 +219,58 @@ nonisolated struct LinkedFileService: Sendable {
             refreshedBookmark: resolution.refreshedBookmark,
             resolvedPath: resolution.url.path
         )
+    }
+
+    /// The name of the temporary copy an atomic write renames over `name`.
+    ///
+    /// The copy holds every secret in the file, and if the app dies before the rename it stays
+    /// next to the original — in a repository, where it could be committed. So the name starts
+    /// *and* ends with the original name: any single-wildcard ignore pattern that covers the
+    /// original (`.env*`, `.env.*`, `*.env`, `*.local`, `prod.env*`) covers the copy as well.
+    /// The old `..env.passstore-….tmp` matched none of the usual `.env` patterns. A rule that
+    /// names the file exactly cannot cover any other name, which is why the next write also
+    /// removes copies left behind (`removeStaleTemporaryFiles`).
+    static func temporaryFileName(for name: String, token: String) -> String {
+        let sandwiched = "\(name)\(temporaryMarker)\(token).tmp.\(name)"
+        // A file system name is at most 255 bytes. A name too long to repeat keeps its prefix,
+        // which still satisfies the `.env*`-style patterns.
+        guard sandwiched.utf8.count > 255 else { return sandwiched }
+        return "\(name)\(temporaryMarker)\(token).tmp"
+    }
+
+    private static let temporaryMarker = ".passstore-"
+
+    /// True for a temporary copy an atomic write of `name` creates — in the current scheme or in
+    /// the one used before it — and for nothing else.
+    static func isTemporaryFileName(_ candidate: String, for name: String) -> Bool {
+        for prefix in [name + temporaryMarker, "." + name + temporaryMarker] where candidate.hasPrefix(prefix) {
+            var rest = candidate.dropFirst(prefix.count)
+            if rest.hasSuffix(".tmp." + name) {
+                rest = rest.dropLast(".tmp.".count + name.count)
+            } else if rest.hasSuffix(".tmp") {
+                rest = rest.dropLast(".tmp".count)
+            } else {
+                continue
+            }
+            if UUID(uuidString: String(rest)) != nil { return true }
+        }
+        return false
+    }
+
+    /// Removes temporary copies of `name` left behind in `directory` by a write that never
+    /// reached its rename. Only regular files whose whole name matches are touched; anything
+    /// else that happens to look similar is left alone. Best effort by design: failing to tidy
+    /// up must not stop the write the owner asked for.
+    static func removeStaleTemporaryFiles(for name: String, in directory: URL) {
+        let fileManager = FileManager.default
+        guard let entries = try? fileManager.contentsOfDirectory(atPath: directory.path) else { return }
+        for entry in entries where isTemporaryFileName(entry, for: name) {
+            let path = directory.appendingPathComponent(entry, isDirectory: false).path
+            // `attributesOfItem` does not follow a symlink, so a link is never mistaken for one.
+            guard let type = try? fileManager.attributesOfItem(atPath: path)[.type] as? FileAttributeType,
+                  type == .typeRegular else { continue }
+            try? fileManager.removeItem(atPath: path)
+        }
     }
 
     /// Rewrites the file itself, for the common sandbox case where only the file — not its
