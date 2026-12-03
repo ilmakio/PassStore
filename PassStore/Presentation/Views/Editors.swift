@@ -94,10 +94,15 @@ struct ItemCreationFlowSheet: View {
     @State private var envImportSuggestedTitleFromFile: String?
     @State private var envImportSourceURL: URL?
     @State private var envImportLinkToFile = true
+    /// The draft as the sheet opened, so Cancel can tell whether there is anything to lose.
+    @State private var originalDraft: SecretItemDraft
+    @State private var isConfirmingDiscard = false
 
     init(viewModel: VaultViewModel) {
         self.viewModel = viewModel
-        _draft = State(initialValue: viewModel.newItemDraft())
+        let draft = viewModel.newItemDraft()
+        _draft = State(initialValue: draft)
+        _originalDraft = State(initialValue: draft)
     }
 
     var body: some View {
@@ -110,7 +115,7 @@ struct ItemCreationFlowSheet: View {
         ) {
             Spacer(minLength: 0)
 
-            Button("Cancel") { dismiss() }
+            Button("Cancel") { cancel() }
                 .buttonStyle(VaultButtonStyle(.secondary))
                 .keyboardShortcut(.cancelAction)
 
@@ -135,9 +140,25 @@ struct ItemCreationFlowSheet: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 680, height: 700)
+        .frame(minWidth: 620, idealWidth: 680, maxWidth: 1200, minHeight: 520, idealHeight: 700, maxHeight: 1400)
         .sheet(isPresented: $showWorkspaceSheet) {
             WorkspaceEditorSheet(title: "New Workspace", draft: .empty, onSave: onSaveWorkspace)
+        }
+        .discardChangesPrompt(hasChanges: hasUnsavedChanges, isPresented: $isConfirmingDiscard) { dismiss() }
+    }
+
+    /// Staged `.env` text counts as work: Save would parse it into the item.
+    private var hasUnsavedChanges: Bool {
+        EditorDraftChanges.hasChanges(draft, comparedTo: originalDraft)
+            || EditorDraftChanges.hasPendingText(envImportPasteBuffer)
+            || EditorDraftChanges.hasPendingText(tagText)
+    }
+
+    private func cancel() {
+        if hasUnsavedChanges {
+            isConfirmingDiscard = true
+        } else {
+            dismiss()
         }
     }
 
@@ -182,6 +203,9 @@ struct ItemEditorSheet: View {
     @State private var draft: SecretItemDraft
     @State private var tagText = ""
     @State private var showWorkspaceSheet = false
+    /// The draft as the sheet opened, so Cancel can tell whether there is anything to lose.
+    @State private var originalDraft: SecretItemDraft
+    @State private var isConfirmingDiscard = false
 
     init(
         viewModel: VaultViewModel,
@@ -193,6 +217,7 @@ struct ItemEditorSheet: View {
         self.title = title
         self.onSave = onSave
         _draft = State(initialValue: draft)
+        _originalDraft = State(initialValue: draft)
     }
 
     var body: some View {
@@ -205,7 +230,7 @@ struct ItemEditorSheet: View {
         ) {
             Spacer(minLength: 0)
 
-            Button("Cancel") { dismiss() }
+            Button("Cancel") { cancel() }
                 .buttonStyle(VaultButtonStyle(.secondary))
                 .keyboardShortcut(.cancelAction)
 
@@ -233,9 +258,23 @@ struct ItemEditorSheet: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 680, height: 700)
+        .frame(minWidth: 620, idealWidth: 680, maxWidth: 1200, minHeight: 520, idealHeight: 700, maxHeight: 1400)
         .sheet(isPresented: $showWorkspaceSheet) {
             WorkspaceEditorSheet(title: "New Workspace", draft: .empty, onSave: handleWorkspaceSave)
+        }
+        .discardChangesPrompt(hasChanges: hasUnsavedChanges, isPresented: $isConfirmingDiscard) { dismiss() }
+    }
+
+    private var hasUnsavedChanges: Bool {
+        EditorDraftChanges.hasChanges(draft, comparedTo: originalDraft)
+            || EditorDraftChanges.hasPendingText(tagText)
+    }
+
+    private func cancel() {
+        if hasUnsavedChanges {
+            isConfirmingDiscard = true
+        } else {
+            dismiss()
         }
     }
 
@@ -1065,6 +1104,9 @@ struct WorkspaceEditorSheet: View {
     /// Environments whose `.env` file mapping is open for editing. A mapping that already exists
     /// is always shown; the rest stay behind a menu entry so the common row keeps one line.
     @State private var mappingEditorIDs: Set<UUID> = []
+    /// The draft as the sheet opened, so Cancel can tell whether there is anything to lose.
+    @State private var originalDraft: WorkspaceDraft
+    @State private var isConfirmingDiscard = false
 
     init(
         title: String,
@@ -1076,6 +1118,7 @@ struct WorkspaceEditorSheet: View {
         self.onSave = onSave
         self.environmentUsage = environmentUsage
         _draft = State(initialValue: draft)
+        _originalDraft = State(initialValue: draft)
     }
 
     var body: some View {
@@ -1086,7 +1129,7 @@ struct WorkspaceEditorSheet: View {
             tint: Color(hex: draft.colorHex)
         ) {
             Spacer(minLength: 0)
-            Button("Cancel") { dismiss() }
+            Button("Cancel") { cancel() }
                 .buttonStyle(VaultButtonStyle(.secondary))
                 .keyboardShortcut(.cancelAction)
             Button("Save") {
@@ -1104,6 +1147,19 @@ struct WorkspaceEditorSheet: View {
             legacyBody
         }
         .frame(width: 460, height: 620)
+        .discardChangesPrompt(hasChanges: hasUnsavedChanges, isPresented: $isConfirmingDiscard) { dismiss() }
+    }
+
+    private var hasUnsavedChanges: Bool {
+        EditorDraftChanges.hasChanges(draft, comparedTo: originalDraft)
+    }
+
+    private func cancel() {
+        if hasUnsavedChanges {
+            isConfirmingDiscard = true
+        } else {
+            dismiss()
+        }
     }
 
     private var legacyBody: some View {
@@ -2724,6 +2780,7 @@ struct BulkEditSheet: View {
     /// Captured on appear: applying the edit clears the selection, and the footer should keep
     /// showing the count it acted on rather than dropping to zero mid-dismiss.
     @State private var targetCount = 0
+    @State private var isConfirmingDiscard = false
 
     private var removableTags: [String] {
         viewModel.commonTagsInMultiSelection
@@ -2741,7 +2798,7 @@ struct BulkEditSheet: View {
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            Button("Cancel") { dismiss() }
+            Button("Cancel") { cancel() }
                 .buttonStyle(VaultButtonStyle(.secondary))
                 .keyboardShortcut(.cancelAction)
 
@@ -2760,6 +2817,19 @@ struct BulkEditSheet: View {
         }
         .frame(width: 580, height: 600)
         .onAppear { targetCount = viewModel.multiSelectedIDs.count }
+        .discardChangesPrompt(hasChanges: hasUnsavedChanges, isPresented: $isConfirmingDiscard) { dismiss() }
+    }
+
+    private var hasUnsavedChanges: Bool {
+        EditorDraftChanges.hasChanges(draft, pendingTag: tagText)
+    }
+
+    private func cancel() {
+        if hasUnsavedChanges {
+            isConfirmingDiscard = true
+        } else {
+            dismiss()
+        }
     }
 
     private var tagsSection: some View {
