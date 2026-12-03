@@ -28,7 +28,7 @@ struct AppView: View {
                 // minimise buttons away on the one screen you might well want them on.
                 SidebarView(viewModel: viewModel)
                     .navigationSplitViewColumnWidth(min: 196, ideal: 220, max: 260)
-                    .modifier(HiddenSidebarToggle(isHidden: isVaultLocked || showOnboarding))
+                    .modifier(HiddenSidebarToggle(isHidden: isVaultLocked || presentsOnboarding))
             } content: {
                 itemListView
                     .navigationSplitViewColumnWidth(min: 240, ideal: 300, max: 420)
@@ -36,7 +36,7 @@ struct AppView: View {
                 ItemDetailView(viewModel: viewModel)
             }
             .navigationSplitViewStyle(.balanced)
-            .disabled(isVaultLocked || showOnboarding)
+            .disabled(isVaultLocked || presentsOnboarding)
             // Attached here rather than on the enclosing ZStack: that already owns a
             // confirmationDialog for workspace deletion and two on one view conflict.
             .confirmationDialog(
@@ -58,7 +58,7 @@ struct AppView: View {
                 Text(viewModel.itemDeletionMessage)
             }
 
-            if showOnboarding {
+            if presentsOnboarding {
                 OnboardingView(
                     sessionManager: viewModel.container.sessionManager,
                     settings: viewModel.container.settings,
@@ -73,7 +73,7 @@ struct AppView: View {
                     .zIndex(1)
             }
 
-            if viewModel.isCommandPalettePresented, !isVaultLocked, !showOnboarding {
+            if viewModel.isCommandPalettePresented, !isVaultLocked, !presentsOnboarding {
                 CommandPaletteOverlay(viewModel: viewModel)
                     .transition(.opacity)
                     .zIndex(2)
@@ -246,6 +246,17 @@ struct AppView: View {
 #else
         ItemListView(viewModel: viewModel)
 #endif
+    }
+
+    /// Whether setup is on screen instead of the lock screen.
+    ///
+    /// `showOnboarding` is only set once the view has appeared, so on a first launch the very
+    /// first frame used to build the lock screen and then swap it for setup. The swapped-out
+    /// lock screen was never fully torn down: its password field stayed in the window,
+    /// invisible, on top of the vault, and swallowed every click once setup finished. A vault
+    /// that has not been set up never shows the lock screen at all.
+    private var presentsOnboarding: Bool {
+        showOnboarding || viewModel.container.sessionManager.lockState == .setupRequired
     }
 
     private var workspaceDeletionMessage: String {
@@ -1295,7 +1306,7 @@ private struct ItemRow: View {
             item.isArchived ? viewModel.restore(item) : viewModel.archive(item)
         }
         Divider()
-        Button("Delete…", systemImage: "trash", role: .destructive) {
+        Button("Delete", systemImage: "trash", role: .destructive) {
             viewModel.requestDeletion(of: item)
         }
     }
@@ -1355,7 +1366,7 @@ private struct ItemRow: View {
             viewModel.bulkArchive()
         }
         Divider()
-        Button("Delete \(count) Items…", systemImage: "trash", role: .destructive) {
+        Button("Delete \(count) Items", systemImage: "trash", role: .destructive) {
             viewModel.requestDeletionOfMultiSelection()
         }
     }
@@ -1521,8 +1532,10 @@ private struct StatusFooter: View {
 
                 Spacer(minLength: VaultSpacing.s)
 
-                if let undoLabel = viewModel.undoActionLabel {
-                    Button("Undo") { viewModel.undoLastDestructiveAction() }
+                // Only for the action this message reports, so the button never reaches an
+                // older, unrelated step.
+                if let undoLabel = viewModel.statusUndoLabel {
+                    Button("Undo \(undoLabel)") { viewModel.undoStatusAction() }
                         .buttonStyle(.vaultLink)
                         .font(.vaultRowSubtitle)
                         .help("Undo \(undoLabel.lowercased()) (⌘Z)")
@@ -2351,7 +2364,12 @@ private struct ItemDetailView: View {
                                 }
                             }
                             Divider()
-                            Button("Delete…", systemImage: "trash", role: .destructive) {
+                            // Only destroying an item that is already in the trash asks first.
+                            Button(
+                                item.isDeleted ? "Delete Forever…" : "Delete",
+                                systemImage: item.isDeleted ? "trash.slash" : "trash",
+                                role: .destructive
+                            ) {
                                 viewModel.requestDeletionOfSelectedItem()
                             }
                         } label: {

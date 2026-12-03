@@ -38,6 +38,37 @@ final class VaultRelocationService {
         )
     }
 
+    /// Refuses a destination that already has any vault file in it.
+    ///
+    /// `vault.package` alone is not enough to look for: a 1.1.1 vault is only `vault.meta` and
+    /// `vault.enc`, and a lone rollback copy would be overwritten by — or, worse, adopted as the
+    /// undo copy of — the vault being moved in.
+    private func requireNoVaultFiles(in folder: URL) throws {
+        let fm = FileManager.default
+        let has = { (name: String) in
+            fm.fileExists(atPath: folder.appendingPathComponent(name, isDirectory: false).path)
+        }
+        if has("vault.package") || (has("vault.meta") && has("vault.enc")) {
+            throw VaultCryptoError.vaultAlreadyPresentInFolder
+        }
+        if FileEncryptedVaultStore.artifactFileNames.contains(where: has) {
+            throw VaultCryptoError.vaultFilesPresentInFolder
+        }
+    }
+
+    /// Deletes the vault files left in the folder the vault has just moved out of.
+    ///
+    /// The move itself has succeeded by the time this runs, so a failure here is reported as
+    /// exactly that: the vault works from its new home, and an old copy needs deleting by hand.
+    private func removeDepartedCopy(from origin: URL) throws {
+        let departed = FileEncryptedVaultStore(baseDirectory: origin)
+        do {
+            try departed.removeArtifactsFromCurrentDirectory()
+        } catch {
+            throw VaultCryptoError.previousVaultFolderNotCleared(origin.path)
+        }
+    }
+
     // MARK: - Moving this vault
 
     /// Copies this vault into `folder`, proves the copy opens, and only then removes the original.
@@ -47,7 +78,7 @@ final class VaultRelocationService {
     func moveVault(to folder: URL) throws {
         guard let relocatable else { throw VaultCryptoError.vaultLocked }
         guard sessionManager.lockState == .unlocked else { throw VaultCryptoError.vaultLocked }
-        guard !folderHoldsVault(folder) else { throw VaultCryptoError.vaultAlreadyPresentInFolder }
+        try requireNoVaultFiles(in: folder)
 
         let origin = relocatable.currentDirectory
         guard folder.standardizedFileURL != origin.standardizedFileURL else { return }
@@ -74,8 +105,7 @@ final class VaultRelocationService {
 
         // The move is complete and verified; the copy left behind is now a stale duplicate of a
         // vault that has moved on, which is worse than no copy at all.
-        let departed = FileEncryptedVaultStore(baseDirectory: origin)
-        try? departed.removeArtifactsFromCurrentDirectory()
+        try removeDepartedCopy(from: origin)
     }
 
     /// Puts the vault back in Application Support.
@@ -87,6 +117,7 @@ final class VaultRelocationService {
             return
         }
         guard sessionManager.lockState == .unlocked else { throw VaultCryptoError.vaultLocked }
+        try requireNoVaultFiles(in: target)
 
         sessionManager.flushPendingWrites()
         let origin = relocatable.currentDirectory
@@ -103,8 +134,7 @@ final class VaultRelocationService {
             throw error
         }
 
-        let departed = FileEncryptedVaultStore(baseDirectory: origin)
-        try? departed.removeArtifactsFromCurrentDirectory()
+        try removeDepartedCopy(from: origin)
     }
 
     // MARK: - Opening a vault that is already somewhere

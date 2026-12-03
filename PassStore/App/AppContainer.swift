@@ -39,7 +39,10 @@ final class AppContainer {
         let activeVaultStore = encryptedVaultStore
             ?? (inMemory
                 ? InMemoryEncryptedVaultStore()
-                : FileEncryptedVaultStore(baseDirectory: locationStore.activeDirectory))
+                : FileEncryptedVaultStore(
+                    baseDirectory: locationStore.activeDirectory,
+                    managedDirectory: locationStore.defaultDirectory
+                ))
         let sessionManager = VaultSessionManager(
             defaults: defaults,
             settings: settings,

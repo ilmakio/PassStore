@@ -932,6 +932,13 @@ final class VaultSessionManager {
         }
         var restoredMetadata = try vaultStore.loadMetadata()
         guard restoredMetadata.version == 1 else { throw VaultCryptoError.unsupportedVaultVersion }
+        // The copy is undone content, not an undone password. A copy taken before a master
+        // password change (by a build that did not rewrap it) still carries the key wrapped under
+        // the old password; the session's wrapper opens the same vault key, and the restored
+        // envelope is only written back after it has been decrypted with that key below.
+        if let currentWrappedKey = metadata?.wrappedVaultKey {
+            restoredMetadata.wrappedVaultKey = currentWrappedKey
+        }
         let biometricWarning = syncBiometricState(using: activeVaultKey, metadata: &restoredMetadata)
         let restoredEnvelope = try vaultStore.loadEnvelope()
         guard restoredEnvelope.version == 1 else { throw VaultCryptoError.unsupportedVaultVersion }
@@ -1089,6 +1096,13 @@ final class VaultSessionManager {
     /// stored data needs no re-encryption and the biometric Keychain entry stays valid.
     /// Requires the current password: an unlocked window should not be enough to lock the owner out.
     ///
+    /// Every on-disk copy of the wrapper changes in the same operation: the package, the 1.1.1
+    /// mirror (rewritten or removed by the store) and the rollback copy kept from the last import
+    /// (rewrapped, or discarded when it cannot be). Otherwise the old password plus a copy of the
+    /// folder would still unwrap the current vault key, and restoring the rollback copy would
+    /// quietly bring the old password back. If any of that fails, the previous password is put
+    /// back everywhere instead.
+    ///
     /// Both derivations run off the main actor — this is the slowest operation in the app
     /// (two full Argon2id passes) and it used to freeze the settings sheet solid.
     func changeMasterPassword(current: String, to newPassword: String) async throws {
@@ -1130,6 +1144,7 @@ final class VaultSessionManager {
         memoryStore.recordMasterPasswordChange(.changed)
         do {
             try saveCurrentVault(metadataOverride: metadata)
+            try moveRollbackCopyToNewPassword(metadata.wrappedVaultKey)
         } catch {
             let operationError = error
             // Keep the running session and the on-disk password in agreement. A store may
@@ -1158,6 +1173,18 @@ final class VaultSessionManager {
                 )
             }
             throw operationError
+        }
+    }
+
+    /// Brings the rollback copy over to the new password, or removes it when it cannot be
+    /// rewritten. Losing the undo of an import is the lesser harm than a copy that keeps opening
+    /// with the password the owner just retired. Throws only when the copy could be neither
+    /// rewritten nor removed, in which case it is still whole under the previous password.
+    private func moveRollbackCopyToNewPassword(_ wrappedVaultKey: WrappedVaultKey) throws {
+        do {
+            try vaultStore.rewrapRollbackCopy(with: wrappedVaultKey)
+        } catch {
+            try vaultStore.discardRollbackCopy()
         }
     }
 
