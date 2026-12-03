@@ -279,9 +279,10 @@ private struct OnboardingStepIndicator: View {
             }
             .foregroundStyle(Color.vaultAccent.opacity(0.75))
         } else {
+            // 0.5 is the faintest white that clears WCAG AA (4.5:1) on the hero background.
             Text(step.shortTitle)
                 .font(.caption)
-                .foregroundStyle(.white.opacity(0.38))
+                .foregroundStyle(.white.opacity(0.5))
         }
     }
 }
@@ -454,7 +455,7 @@ private struct TouchIDStepView: View {
 
                     Text("You can change this later in Settings.")
                         .font(.caption)
-                        .foregroundStyle(.white.opacity(0.4))
+                        .foregroundStyle(.white.opacity(0.5))
                 }
             }
 
@@ -628,7 +629,7 @@ private struct WorkspaceStepView: View {
                 Button("Skip", action: onSkip)
                     .buttonStyle(.plain)
                     .font(.caption)
-                    .foregroundStyle(.white.opacity(0.45))
+                    .foregroundStyle(.white.opacity(0.55))
                     .accessibilityIdentifier("onboarding-skip-workspace")
             }
         }

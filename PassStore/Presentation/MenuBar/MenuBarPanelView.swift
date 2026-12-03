@@ -48,7 +48,7 @@ struct MenuBarPanelView: View {
     @ViewBuilder
     private var unlockedContent: some View {
         if viewModel.quickItems.isEmpty {
-            Text("No favourites yet — star an item to reach it from here.")
+            Text("No favorites yet — star an item to reach it from here.")
         } else {
             ForEach(viewModel.quickItems, id: \.id) { item in
                 MenuBarItemRow(

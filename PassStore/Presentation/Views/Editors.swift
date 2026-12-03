@@ -621,8 +621,9 @@ private struct ItemEditorContent: View {
             Image(systemName: draft.isFavorite ? "star.fill" : "star")
         }
         .buttonStyle(VaultIconButtonStyle(isActive: draft.isFavorite))
-        .help(draft.isFavorite ? "Remove from favourites" : "Add to favourites")
-        .accessibilityLabel("Favourite")
+        .help(draft.isFavorite ? "Remove from Favorites" : "Add to Favorites")
+        .accessibilityLabel("Favorite")
+        .accessibilityAddTraits(draft.isFavorite ? .isSelected : [])
         .accessibilityIdentifier("editor-favorite-toggle")
     }
 
@@ -1302,6 +1303,8 @@ struct WorkspaceEditorSheet: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
+                .help("Environment options")
+                .accessibilityLabel(value.name.isEmpty ? "Environment options" : "Options for \(value.name)")
                 .accessibilityIdentifier("workspace-environment-menu-\(index)")
             }
 
@@ -2020,6 +2023,8 @@ struct EnvironmentMatrixSheet: View {
             }
             .buttonStyle(.plain)
             .help(isShared ? "Same value as another environment — open the secret" : "Open the secret that defines it")
+            .accessibilityLabel(isShared ? "Same value as another environment" : "Defined")
+            .accessibilityHint("Opens the secret that defines it")
         case .blank:
             Image(systemName: "circle")
                 .font(.system(size: 10))
@@ -4244,6 +4249,8 @@ private struct FlowTagView: View {
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
+                        .help("Remove this tag")
+                        .accessibilityLabel("Remove tag \(tag)")
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)

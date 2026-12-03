@@ -37,7 +37,11 @@ final class VaultViewModel {
     var searchText = ""
     var selectedType: SecretItemType?
     var activeSheet: VaultSheet?
-    var alertMessage: String?
+    var alertMessage: String? {
+        didSet { if alertMessage == nil { alertTitle = nil } }
+    }
+    /// What failed, shown as the alert's title. Nil keeps the plain "PassStore" title.
+    var alertTitle: String?
     var isSettingsPresented = false
 
     /// Set by the sidebar's Delete Workspace action; drives the confirmation alert in `AppView`.
@@ -52,6 +56,8 @@ final class VaultViewModel {
     var commandPaletteQuery = ""
     /// Shared so the View menu and the split view's own toggle drive the same state.
     var isSidebarVisible = true
+    /// Mirrors `AppView`'s setup flow, so the item commands stand down while it is on screen.
+    var isOnboardingPresented = false
     /// Cancels installation of async crypto results after lock, dismissal or a newer request.
     @ObservationIgnored private var transientOperationGeneration: UInt64 = 0
 
@@ -751,7 +757,7 @@ final class VaultViewModel {
                 ? "Imported \(outcome.imported) \(outcome.imported == 1 ? "file" : "files") from \(folder.folderName)."
                 : "Imported \(outcome.imported) of \(selected.count). Could not read: \(outcome.failures.joined(separator: ", "))."
         } else if !outcome.failures.isEmpty {
-            alertMessage = "None of the selected files could be read: \(outcome.failures.joined(separator: ", "))."
+            presentFailure("Couldn’t Import .env Files", message: "None of the selected files could be read: \(outcome.failures.joined(separator: ", ")).")
         }
     }
 
@@ -1532,7 +1538,7 @@ final class VaultViewModel {
     /// the error is shown; otherwise later edits can target detached, stale objects.
     private func handleMutationFailure(_ error: Error) {
         reload()
-        alertMessage = error.localizedDescription
+        presentFailure("Couldn’t Save Changes", message: error.localizedDescription)
     }
 
     /// Invalidates the filtered-list cache without re-reading the store.
@@ -2805,6 +2811,7 @@ final class VaultViewModel {
             }
             if didReplaceUndoStep { undoStep = replacedUndoStep }
             handleMutationFailure(error)
+            alertTitle = "Couldn’t Update from Linked File"
             return false
         }
     }
@@ -2836,7 +2843,7 @@ final class VaultViewModel {
             // and untracked variable in it. A file that cannot be read (non-UTF-8 byte, over
             // the size limit, moved) is not a file this can safely overwrite.
             guard !link.parsedIntoFields else {
-                alertMessage = "PassStore could not read \(link.fileName), so it left the file alone. \(error.localizedDescription)"
+                presentFailure("Couldn’t Write Linked File", message: "PassStore could not read \(link.fileName), so it left the file alone. \(error.localizedDescription)")
                 return false
             }
             existing = nil
@@ -3437,7 +3444,7 @@ final class VaultViewModel {
             try container.relocation.moveVault(to: folder)
             lastActionMessage = "Vault moved to \(container.relocation.currentDirectoryPath)."
         } catch {
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Move Vault", message: error.localizedDescription)
         }
     }
 
@@ -3453,7 +3460,7 @@ final class VaultViewModel {
             clearUnlockedState()
             lastActionMessage = "PassStore is now using the vault in \(container.relocation.currentDirectoryPath)."
         } catch {
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Open Vault", message: error.localizedDescription)
         }
     }
 
@@ -3466,7 +3473,7 @@ final class VaultViewModel {
             try container.relocation.moveVaultToDefaultLocation()
             lastActionMessage = "Vault moved back to its default location."
         } catch {
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Move Vault", message: error.localizedDescription)
         }
     }
 
@@ -3647,7 +3654,7 @@ final class VaultViewModel {
             lastActionMessage = "Reloaded the vault from disk."
         } catch {
             clearUnlockedState()
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Reload Vault", message: error.localizedDescription)
         }
     }
 
@@ -3657,7 +3664,7 @@ final class VaultViewModel {
             try container.sessionManager.overwriteForeignChange()
             lastActionMessage = "Your version of the vault was saved."
         } catch {
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Save Vault", message: error.localizedDescription)
         }
     }
 
@@ -4001,13 +4008,13 @@ final class VaultViewModel {
                 recovered.resultingRevision = container.memoryStore.contentRevision
                 undoStep = recovered
                 reload()
-                alertMessage = operationError.localizedDescription
+                presentFailure("Couldn’t Undo", message: operationError.localizedDescription)
             } catch {
                 // Kept, but it applies again only if the vault really is back where the action
                 // left it; otherwise its revision no longer matches and it is not offered.
                 undoStep = step
                 reload()
-                alertMessage = "Undo failed (\(operationError.localizedDescription)) and PassStore could not fully restore the running vault (\(error.localizedDescription)). Lock and reopen the vault before making more changes."
+                presentFailure("Couldn’t Undo", message: "Undo failed (\(operationError.localizedDescription)) and PassStore could not fully restore the running vault (\(error.localizedDescription)). Lock and reopen the vault before making more changes.")
             }
         }
     }
@@ -4061,7 +4068,7 @@ final class VaultViewModel {
         } catch {
             guard isTransientOperationCurrent(operation),
                   container.sessionManager.isSecurityGenerationCurrent(securityGeneration) else { return false }
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Export Backup", message: error.localizedDescription)
             return false
         }
     }
@@ -4083,7 +4090,7 @@ final class VaultViewModel {
         if case let .failure(error) = result {
             let ns = error as NSError
             if ns.domain == NSCocoaErrorDomain, ns.code == NSUserCancelledError { return }
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Export Backup", message: error.localizedDescription)
         }
     }
 
@@ -4092,7 +4099,7 @@ final class VaultViewModel {
         case let .failure(error):
             let ns = error as NSError
             if ns.domain == NSCocoaErrorDomain, ns.code == NSUserCancelledError { return }
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Restore Backup", message: error.localizedDescription)
         case let .success(urls):
             guard let url = urls.first else { return }
             let operation = beginTransientOperation()
@@ -4119,7 +4126,7 @@ final class VaultViewModel {
                 } catch {
                     guard isTransientOperationCurrent(operation),
                           container.sessionManager.isSecurityGenerationCurrent(securityGeneration) else { return }
-                    alertMessage = error.localizedDescription
+                    presentFailure("Couldn’t Restore Backup", message: error.localizedDescription)
                 }
             }
         }
@@ -4202,7 +4209,7 @@ final class VaultViewModel {
         } catch {
             guard isTransientOperationCurrent(operation),
                   container.sessionManager.isSecurityGenerationCurrent(securityGeneration) else { return false }
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Restore Backup", message: error.localizedDescription)
             return false
         }
     }
@@ -4317,14 +4324,14 @@ final class VaultViewModel {
                     try container.sessionManager.syncBiometricPreferenceIfUnlocked()
                 } catch {
                     reload()
-                    alertMessage = "The import failed (\(operationError.localizedDescription)) and PassStore could not fully restore the running vault (\(error.localizedDescription)). The encrypted pre-import copy is still available in Settings."
+                    presentFailure("Couldn’t Restore Backup", message: "The import failed (\(operationError.localizedDescription)) and PassStore could not fully restore the running vault (\(error.localizedDescription)). The encrypted pre-import copy is still available in Settings.")
                     return nil
                 }
             }
             // `replaceContents` and merge restore the prior memory snapshot on write failure;
             // reload so views stop retaining any entity instances mutated before rollback.
             reload()
-            alertMessage = operationError.localizedDescription
+            presentFailure("Couldn’t Restore Backup", message: operationError.localizedDescription)
             return nil
         }
     }
@@ -4909,7 +4916,7 @@ final class VaultViewModel {
             let string = try LinkedFileService.readPickedFile(at: url)
             return PickedEnvFile(url: url, contents: string, suggestedTitle: importedEnvTitle(from: url))
         } catch {
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Import .env File", message: error.localizedDescription)
             return nil
         }
     }
@@ -4934,7 +4941,7 @@ final class VaultViewModel {
                   container.sessionManager.isSecurityGenerationCurrent(securityGeneration) else {
                 return nil
             }
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Import .env File", message: error.localizedDescription)
             return nil
         }
     }
@@ -5013,7 +5020,7 @@ final class VaultViewModel {
             do {
                 string = try LinkedFileService.readPickedFile(at: url)
             } catch {
-                alertMessage = error.localizedDescription
+                presentFailure("Couldn’t Import .env File", message: error.localizedDescription)
                 return nil
             }
             return buildEnvImportDraft(
@@ -5396,7 +5403,7 @@ final class VaultViewModel {
             announceUndoable(isArchived ? "“\(saved.title)” archived." : "“\(saved.title)” restored.")
         } catch {
             undoStep = previousUndo
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Save Changes", message: error.localizedDescription)
         }
     }
 
