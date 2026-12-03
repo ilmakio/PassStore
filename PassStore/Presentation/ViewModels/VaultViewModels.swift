@@ -5755,13 +5755,37 @@ final class MenuBarViewModel {
         }
     }
 
+    /// What the menu shows for each field: no values, so an open menu holds no plaintext.
+    func quickFieldEntries(for item: SecretItemEntity) -> [MenuBarQuickField] {
+        quickFields(for: item).map {
+            MenuBarQuickField(id: $0.id, label: $0.label, kind: $0.kind, isSensitive: $0.isSensitive)
+        }
+    }
+
     /// Copies through the view model rather than straight to the pasteboard.
     ///
     /// Copying from the menu bar used to bypass the first-time "this goes through the system
     /// clipboard" warning, and never stamped "last used" — so the menu bar's own
     /// most-recently-used ordering never actually moved.
-    func copy(_ field: FieldResolvedValue, from item: SecretItemEntity) {
-        vault.copyField(field)
+    ///
+    /// The value is looked up by id at the moment of the click, through the same lock-checked
+    /// path as the command palette. The menu used to capture each field's plaintext when it was
+    /// built and copy it unchecked, so a menu left open across a lock could still copy a secret.
+    func copy(fieldID: UUID, fromItemID itemID: UUID) {
+        guard vault.container.sessionManager.lockState == .unlocked,
+              let item = vault.items.first(where: { $0.id == itemID }) else { return }
+        // Clicks inside an open menu never reach the session's event monitor (menu tracking runs
+        // its own event loop), so a copy from here has to count as activity by itself.
+        vault.container.sessionManager.touchInteraction()
+        vault.copyField(itemID: itemID, fieldID: fieldID)
         try? vault.container.itemRepository.recordItemAccess(item)
     }
+}
+
+/// A menu bar row's field: enough to label it and copy it by id, and deliberately no value.
+struct MenuBarQuickField: Identifiable, Equatable {
+    let id: UUID
+    let label: String
+    let kind: FieldKind
+    let isSensitive: Bool
 }

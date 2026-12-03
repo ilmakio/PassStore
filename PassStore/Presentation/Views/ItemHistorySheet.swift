@@ -170,9 +170,10 @@ struct ItemHistorySheet: View {
             }
 
             VaultValueBox {
-                // Selection only while revealed, so a masked value can't be dragged out.
+                // Selection only while revealed, so a masked value can't be dragged out, and never
+                // for a secret: ⌘C on selected text skips the clipboard rules the Copy button keeps.
                 Group {
-                    if revealedVersionID == version.id {
+                    if revealedVersionID == version.id, !field.isSensitive {
                         Text(displayValue(for: version, field: field))
                             .textSelection(.enabled)
                     } else {
