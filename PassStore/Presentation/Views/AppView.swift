@@ -1454,8 +1454,9 @@ private extension View {
 // MARK: - Update notice
 
 #if !PASSSTORE_APP_STORE
-/// Persistent reminder at the top of the item list. It remains available until the user starts
-/// or skips the Sparkle update, so a background check cannot be silently forgotten.
+/// Persistent reminder at the top of the item list. It stays until the user acts on the update in
+/// Sparkle's window or a later check no longer finds it, so a background check is not forgotten.
+/// It shows only the version, never anything from the vault, so it is fine while locked.
 private struct UpdateAvailableNotice: View {
     let update: PassStoreAvailableUpdate
     let onUpdate: () -> Void

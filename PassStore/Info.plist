@@ -10,7 +10,7 @@
 	<string>https://s3.makio.app/storage/passstore/updates/stable/appcast.xml</string>
 	<key>SUPublicEDKey</key>
 	<string>gGKML5DsXo2Z5gPhFm9ma2M0+s/KY3Cw82A6J1tYryY=</string>
-	<!-- Check the direct-download feed automatically without asking on the second launch. -->
+	<!-- Check the direct-download feed automatically without Sparkle's second-launch prompt. Onboarding says so and Settings > General > Software Updates turns it off. -->
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
 	<!-- Authenticate the downloaded archive before any of its contents are extracted. -->
