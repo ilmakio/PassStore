@@ -885,7 +885,7 @@ nonisolated struct ExportedBackupPayload: Codable, Sendable {
     let settings: ExportedSettingsPayload
 }
 
-nonisolated struct WrappedVaultKey: Codable, Sendable {
+nonisolated struct WrappedVaultKey: Codable, Equatable, Sendable {
     /// KDF algorithm. Nil or "pbkdf2-sha256" = legacy PBKDF2; "argon2id" = Argon2id.
     let kdfAlgorithm: String?
     let salt: String

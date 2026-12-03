@@ -41,6 +41,7 @@ The canonical **user-facing** security write-up (threat model, session, clipboar
 - **`vault.package`:** authoritative atomic package containing the wrapped vault key metadata and encrypted vault envelope.
 - **`vault.meta` / `vault.enc`:** owner-only compatibility mirrors for older PassStore versions; current builds never fall back to them while `vault.package` exists, even if the package is corrupt.
 - **`vault.rollback`:** owner-only atomic recovery package created before a destructive restore. The vault and rollback settings remain AES-256-GCM encrypted; pre-release 1.2 rollback files with legacy plaintext settings are read only for recovery and are never newly written.
+- **Master password change:** the new wrapper replaces the old one in `vault.package`, `vault.meta` and `vault.rollback` in one operation. A rollback copy that cannot be rewritten (including pre-release formats) is discarded, a mirror that cannot be rewritten is deleted, and if the old wrapper cannot be removed the change is undone. Restoring a rollback copy keeps the current master password. The vault key itself is not rotated.
 - Custom tag and environment ordering is stored inside the encrypted vault, not in `UserDefaults`; plaintext keys written by pre-release 1.2 builds are migrated and removed after a successful unlock.
 
 **Encrypted backup (`.pstore`)**
@@ -53,7 +54,7 @@ The canonical **user-facing** security write-up (threat model, session, clipboar
 
 **On disk**
 
-- Default location: `~/Library/Application Support/app.makio.PassStore/` (or the app bundle id), directory `0700`; vault, compatibility mirrors and rollback files are `0600` and use atomic replacement.
+- Default location: `~/Library/Application Support/app.makio.PassStore/` (or the app bundle id), directory `0700`; vault, compatibility mirrors and rollback files are `0600` and use atomic replacement. A folder you choose for the vault is set to `0700` on a best-effort basis; the files in it are still `0600`.
 
 **Previous values (1.2.0)**
 

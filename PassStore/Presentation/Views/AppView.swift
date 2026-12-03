@@ -28,7 +28,7 @@ struct AppView: View {
                 // minimise buttons away on the one screen you might well want them on.
                 SidebarView(viewModel: viewModel)
                     .navigationSplitViewColumnWidth(min: 196, ideal: 220, max: 260)
-                    .modifier(HiddenSidebarToggle(isHidden: isVaultLocked || showOnboarding))
+                    .modifier(HiddenSidebarToggle(isHidden: isVaultLocked || presentsOnboarding))
             } content: {
                 ItemListView(viewModel: viewModel)
                     .navigationSplitViewColumnWidth(min: 240, ideal: 300, max: 420)
@@ -36,7 +36,7 @@ struct AppView: View {
                 ItemDetailView(viewModel: viewModel)
             }
             .navigationSplitViewStyle(.balanced)
-            .disabled(isVaultLocked || showOnboarding)
+            .disabled(isVaultLocked || presentsOnboarding)
             // Attached here rather than on the enclosing ZStack: that already owns a
             // confirmationDialog for workspace deletion and two on one view conflict.
             .confirmationDialog(
@@ -58,7 +58,7 @@ struct AppView: View {
                 Text(viewModel.itemDeletionMessage)
             }
 
-            if showOnboarding {
+            if presentsOnboarding {
                 OnboardingView(
                     sessionManager: viewModel.container.sessionManager,
                     settings: viewModel.container.settings,
@@ -73,7 +73,7 @@ struct AppView: View {
                     .zIndex(1)
             }
 
-            if viewModel.isCommandPalettePresented, !isVaultLocked, !showOnboarding {
+            if viewModel.isCommandPalettePresented, !isVaultLocked, !presentsOnboarding {
                 CommandPaletteOverlay(viewModel: viewModel)
                     .transition(.opacity)
                     .zIndex(2)
@@ -237,6 +237,17 @@ struct AppView: View {
 
     private var isVaultLocked: Bool {
         viewModel.container.sessionManager.lockState != .unlocked
+    }
+
+    /// Whether setup is on screen instead of the lock screen.
+    ///
+    /// `showOnboarding` is only set once the view has appeared, so on a first launch the very
+    /// first frame used to build the lock screen and then swap it for setup. The swapped-out
+    /// lock screen was never fully torn down: its password field stayed in the window,
+    /// invisible, on top of the vault, and swallowed every click once setup finished. A vault
+    /// that has not been set up never shows the lock screen at all.
+    private var presentsOnboarding: Bool {
+        showOnboarding || viewModel.container.sessionManager.lockState == .setupRequired
     }
 
     private var workspaceDeletionMessage: String {
