@@ -155,6 +155,19 @@ final class AppSettingsStore {
         }
     }
 
+    /// Where the item list was when the vault last locked or the app quit: a library section or
+    /// a workspace (`library:<section>` / `workspace:<uuid>`), and the selected item.
+    ///
+    /// Ids only, like `expandedWorkspaceIDs`: a tag or an environment is a name, so standing in
+    /// one is remembered as "All Items". Not part of a backup either.
+    var lastListDestinationToken: String? {
+        didSet { defaults.set(lastListDestinationToken, forKey: Keys.lastListDestination) }
+    }
+
+    var lastSelectedItemID: UUID? {
+        didSet { defaults.set(lastSelectedItemID?.uuidString, forKey: Keys.lastSelectedItemID) }
+    }
+
     /// These two arrays may contain client, project or infrastructure names. They are kept in
     /// memory only while unlocked and injected into the encrypted VaultSnapshot on each save.
     var sidebarTagsOrder: [String]
@@ -189,6 +202,8 @@ final class AppSettingsStore {
         static let globalHotkeyDisplay = "settings.globalHotkeyDisplay"
         static let launchesAtLogin = "settings.launchesAtLogin"
         static let showsInMenuBarOnly = "settings.showsInMenuBarOnly"
+        static let lastListDestination = "settings.list.lastDestination"
+        static let lastSelectedItemID = "settings.list.lastSelectedItemID"
 
         static let all: [String] = [
             autoLockInterval,
@@ -214,7 +229,9 @@ final class AppSettingsStore {
             globalHotkeyModifiers,
             globalHotkeyDisplay,
             launchesAtLogin,
-            showsInMenuBarOnly
+            showsInMenuBarOnly,
+            lastListDestination,
+            lastSelectedItemID
         ]
     }
 
@@ -266,6 +283,10 @@ final class AppSettingsStore {
             ?? Self.defaultHotkeyDisplay
         self.launchesAtLogin = defaults.bool(forKey: Keys.launchesAtLogin)
         self.showsInMenuBarOnly = defaults.bool(forKey: Keys.showsInMenuBarOnly)
+        self.lastListDestinationToken = defaults.string(forKey: Keys.lastListDestination)
+            .flatMap { $0.count <= 64 ? $0 : nil }
+        self.lastSelectedItemID = defaults.string(forKey: Keys.lastSelectedItemID)
+            .flatMap(UUID.init(uuidString:))
     }
 
     var itemSortOrder: ItemSortOrder {
@@ -459,6 +480,8 @@ final class AppSettingsStore {
         globalHotkeyDisplay = Self.defaultHotkeyDisplay
         launchesAtLogin = false
         showsInMenuBarOnly = false
+        lastListDestinationToken = nil
+        lastSelectedItemID = nil
 
         for key in Keys.all {
             defaults.removeObject(forKey: key)
@@ -493,6 +516,9 @@ final class VaultSessionManager {
     var lastErrorMessage: String?
     var isBiometricAvailable = false
     var isBusy = false
+    /// Runs at the start of `lock()`, while the vault is still readable, for anything that has
+    /// to be noted from it before it is cleared. `onLock` runs once it has been.
+    var onWillLock: (() -> Void)?
     var onLock: (() -> Void)?
 
     private let defaults: UserDefaults
@@ -1276,6 +1302,7 @@ final class VaultSessionManager {
     }
 
     func lock() {
+        onWillLock?()
         invalidateSecurityOperations()
         isBusy = false
         isPresentingBiometricPrompt = false
