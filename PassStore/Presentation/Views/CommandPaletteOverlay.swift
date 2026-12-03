@@ -301,17 +301,17 @@ extension VaultViewModel {
             ),
             .init(
                 id: "cmd.importExport",
-                title: "Import .pstore Backup…",
+                title: "Restore Backup…",
                 subtitle: nil,
-                keywords: ["import", "backup", "encrypted", "pstore"],
+                keywords: ["import", "restore", "backup", "encrypted", "pstore"],
                 isEnabled: true,
                 perform: wrap { self.activeSheet = .importEncryptedExport }
             ),
             .init(
                 id: "cmd.export",
-                title: "Export .pstore Backup…",
+                title: "Export Backup…",
                 subtitle: nil,
-                keywords: ["export", "backup", "pstore"],
+                keywords: ["export", "backup", "encrypted", "pstore"],
                 isEnabled: true,
                 perform: wrap { self.activeSheet = .export }
             ),
@@ -341,7 +341,7 @@ extension VaultViewModel {
             ),
             .init(
                 id: "cmd.copyConnection",
-                title: "Copy Database Connection String",
+                title: "Copy Connection String",
                 subtitle: nil,
                 keywords: ["copy", "database", "connection", "uri"],
                 isEnabled: canConnectionString,
@@ -349,7 +349,7 @@ extension VaultViewModel {
             ),
             .init(
                 id: "cmd.generatePassword",
-                title: "Generate Password…",
+                title: "Password Generator…",
                 subtitle: nil,
                 keywords: ["generate", "password", "random", "strong", "generator"],
                 isEnabled: true,
@@ -357,9 +357,9 @@ extension VaultViewModel {
             ),
             .init(
                 id: "cmd.vaultHealth",
-                title: "Check Vault Health…",
+                title: "Vault Health…",
                 subtitle: "Find reused, weak and stale secrets",
-                keywords: ["health", "audit", "security", "reused", "weak", "stale", "duplicate"],
+                keywords: ["check", "health", "audit", "security", "reused", "weak", "stale", "duplicate"],
                 isEnabled: container.sessionManager.lockState == .unlocked,
                 perform: wrap { self.activeSheet = .vaultHealth }
             ),
@@ -382,6 +382,79 @@ extension VaultViewModel {
         ]
 
         var dynamic: [CommandPaletteEntry] = []
+
+        // The menus' item and vault commands, offered only where they would do something: a
+        // palette row that can only be greyed out is a row in the way of the one you wanted.
+        let itemCommandKeywords: [ItemCommand: [String]] = [
+            .edit: ["edit", "change", "modify", "item"],
+            .duplicate: ["duplicate", "copy", "clone", "item"],
+            .toggleFavorite: ["favorite", "favourite", "star", "pin"],
+            .toggleArchive: ["archive", "restore", "hide"],
+            .moveToRecentlyDeleted: ["delete", "remove", "trash", "recently deleted"]
+        ]
+        // Several highlighted rows have no one name to show under the command.
+        let itemCommandSubtitle = itemCommandTargets(fromPalette: true).count == 1 ? selectedItem?.title : nil
+        for command in ItemCommand.allCases where canPerform(command, fromPalette: true) {
+            dynamic.append(
+                .init(
+                    id: "cmd.item.\(command)",
+                    title: title(for: command, fromPalette: true),
+                    subtitle: itemCommandSubtitle,
+                    keywords: itemCommandKeywords[command] ?? [],
+                    isEnabled: true,
+                    perform: wrap { self.perform(command) }
+                )
+            )
+        }
+
+        let isUnlocked = container.sessionManager.lockState == .unlocked
+        if isUnlocked, let item = selectedItem {
+            let itemID = item.id
+            dynamic.append(
+                .init(
+                    id: "cmd.itemHistory",
+                    title: "Item History…",
+                    subtitle: item.title,
+                    keywords: ["history", "changes", "audit", "previous", "versions"],
+                    isEnabled: true,
+                    perform: wrap { self.activeSheet = .itemHistory(itemID) }
+                )
+            )
+            if item.linkedFile != nil {
+                dynamic.append(
+                    .init(
+                        id: "cmd.updateFromLinkedFile",
+                        title: "Update from Linked File",
+                        subtitle: item.linkedFile?.fileName,
+                        keywords: ["update", "reload", "sync", "pull", "linked", "file", "env"],
+                        isEnabled: true,
+                        perform: wrap { self.updateSelectedItemFromLinkedFile() }
+                    )
+                )
+            }
+        }
+        if isUnlocked {
+            dynamic.append(
+                .init(
+                    id: "cmd.scanFolder",
+                    title: "Scan a Folder for Secrets…",
+                    subtitle: "Find stored secrets written into files",
+                    keywords: ["scan", "leak", "leaked", "folder", "search", "secrets"],
+                    isEnabled: true,
+                    perform: wrap { self.scanFolderForLeakedSecrets() }
+                )
+            )
+            dynamic.append(
+                .init(
+                    id: "cmd.importDeveloperTools",
+                    title: "Import from Developer Tools…",
+                    subtitle: nil,
+                    keywords: ["import", "developer", "tools", "credentials", "cli"],
+                    isEnabled: true,
+                    perform: wrap { self.importDeveloperCredentials() }
+                )
+            )
+        }
 
         for workspace in workspaces.sorted(by: { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }) {
             let workspaceID = workspace.id

@@ -182,7 +182,7 @@ struct AppView: View {
         } message: {
             Text("Everything in Recently Deleted is destroyed, along with every secret it holds. ⌘Z can still put it back until the vault locks.")
         }
-        .alert("PassStore", isPresented: Binding(
+        .alert(viewModel.alertTitle ?? "PassStore", isPresented: Binding(
             get: { viewModel.alertMessage != nil },
             set: { if !$0 { viewModel.alertMessage = nil } }
         )) {
@@ -219,6 +219,9 @@ struct AppView: View {
             }
         } message: {
             Text(workspaceDeletionMessage)
+        }
+        .onChange(of: presentsOnboarding, initial: true) { _, isPresented in
+            viewModel.isOnboardingPresented = isPresented
         }
         .onAppear {
             if viewModel.container.sessionManager.lockState == .setupRequired {
@@ -617,6 +620,7 @@ private struct SidebarView: View {
                 .fixedSize()
                 .foregroundStyle(.secondary)
                 .help("New Workspace")
+                .accessibilityLabel("New Workspace")
                 .accessibilityIdentifier("sidebar-new-workspace")
                 Spacer()
             }
@@ -732,7 +736,8 @@ private struct ItemListView: View {
                     guard viewModel.isMultiSelecting else { return false }
                     viewModel.clearMultiSelection()
                     return true
-                }
+                },
+                onReturn: { viewModel.editSelectionFromKeyboard() }
             )
             .onChange(of: viewModel.searchFocusRequests) { _, _ in
                 focusedArea = .search
@@ -963,6 +968,8 @@ private struct ItemListView: View {
                     .font(.system(size: 8, weight: .bold))
             }
             .buttonStyle(.plain)
+            .help("Remove this filter")
+            .accessibilityLabel("Remove filter \(title)")
         }
         // Primary text on a tinted capsule: the brand yellow is far too light to be readable
         // as text on a near-white background.
@@ -1155,7 +1162,7 @@ private struct ItemRow: View {
                         Image(systemName: "star.fill")
                             .font(.system(size: 9))
                             .foregroundStyle(Color.vaultAccentStrong)
-                            .accessibilityLabel("Favourite")
+                            .accessibilityLabel("Favorite")
                     }
 
                     // An expiry is only worth a glyph once it is close enough to act on.
@@ -1301,30 +1308,30 @@ private struct ItemRow: View {
             viewModel.edit(item)
         }
         Button(
-            item.isFavorite ? "Remove Favorite" : "Add to Favorites",
+            item.isFavorite ? "Remove from Favorites" : "Add to Favorites",
             systemImage: item.isFavorite ? "star.slash" : "star"
         ) {
             viewModel.toggleFavorite(for: item)
         }
         Divider()
-        Button("Copy .env", systemImage: "doc.on.doc") {
+        Button("Copy as .env", systemImage: "doc.on.doc") {
             viewModel.copyEnv(for: item)
         }
         if item.envLayout != nil {
-            Button("Copy .env Values Only", systemImage: "list.bullet.rectangle") {
+            Button("Copy as .env (Values Only)", systemImage: "list.bullet.rectangle") {
                 viewModel.copyEnvValuesOnly(for: item)
             }
         }
-        Button("Copy JSON", systemImage: "curlybraces") {
+        Button("Copy as JSON", systemImage: "curlybraces") {
             viewModel.copyJSON(for: item)
         }
         if item.type == .database {
-            Button("Copy Connection", systemImage: "externaldrive.connected.to.line.below") {
+            Button("Copy Connection String", systemImage: "externaldrive.connected.to.line.below") {
                 viewModel.copyConnectionString(for: item)
             }
         }
         Divider()
-        Button("View History…", systemImage: "clock.arrow.circlepath") {
+        Button("Item History…", systemImage: "clock.arrow.circlepath") {
             viewModel.select(item)
             viewModel.activeSheet = .itemHistory(item.id)
         }
@@ -1333,13 +1340,13 @@ private struct ItemRow: View {
         }
         environmentTransferMenus(for: [item.id])
         Button(
-            item.isArchived ? "Restore" : "Archive",
+            item.isArchived ? "Restore from Archive" : "Archive",
             systemImage: item.isArchived ? "tray.and.arrow.up" : "archivebox"
         ) {
             item.isArchived ? viewModel.restore(item) : viewModel.archive(item)
         }
         Divider()
-        Button("Delete", systemImage: "trash", role: .destructive) {
+        Button("Move to Recently Deleted", systemImage: "trash", role: .destructive) {
             viewModel.requestDeletion(of: item)
         }
     }
@@ -1399,7 +1406,7 @@ private struct ItemRow: View {
             viewModel.bulkArchive()
         }
         Divider()
-        Button("Delete \(count) Items", systemImage: "trash", role: .destructive) {
+        Button("Move \(count) Items to Recently Deleted", systemImage: "trash", role: .destructive) {
             viewModel.requestDeletionOfMultiSelection()
         }
     }
@@ -1407,7 +1414,7 @@ private struct ItemRow: View {
 
 // MARK: - List keyboard handling
 
-/// Bare ↑ / ↓ / Escape for the item list.
+/// Bare ↑ / ↓ / Escape / Return for the item list.
 ///
 /// SwiftUI's `onKeyPress` only fires for a focused view, and the list deliberately no longer
 /// owns an AppKit selection — that is what was painting a solid accent block over every
@@ -1419,6 +1426,8 @@ private struct ItemListKeyboardShortcuts: ViewModifier {
     let isEnabled: () -> Bool
     let onMove: (Int) -> Void
     let onEscape: () -> Bool
+    /// Return opens the selected item in the editor; false leaves the key alone.
+    let onReturn: () -> Bool
 
     @State private var monitor: Any?
 
@@ -1426,6 +1435,8 @@ private struct ItemListKeyboardShortcuts: ViewModifier {
         static let upArrow: UInt16 = 126
         static let downArrow: UInt16 = 125
         static let escape: UInt16 = 53
+        static let returnKey: UInt16 = 36
+        static let keypadEnter: UInt16 = 76
     }
 
     func body(content: Content) -> some View {
@@ -1447,6 +1458,8 @@ private struct ItemListKeyboardShortcuts: ViewModifier {
                 return nil
             case Key.escape:
                 return onEscape() ? nil : event
+            case Key.returnKey, Key.keypadEnter:
+                return onReturn() ? nil : event
             default:
                 return event
             }
@@ -1467,6 +1480,9 @@ private struct ItemListKeyboardShortcuts: ViewModifier {
         let chordModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
         guard event.modifierFlags.intersection(chordModifiers).isEmpty else { return false }
         guard let window = event.window, window.attachedSheet == nil else { return false }
+        // An alert or confirmation is a sheet window of its own, and Return there means its
+        // default button, not "edit the row behind it".
+        guard !window.isSheet, NSApp.modalWindow == nil else { return false }
         // Typing anywhere keeps its own arrow and Escape behaviour. A focused `TextField`
         // reports its field editor, which is an `NSTextView`.
         if window.firstResponder is NSTextView { return false }
@@ -1478,9 +1494,10 @@ private extension View {
     func itemListKeyboardShortcuts(
         isEnabled: @escaping () -> Bool,
         onMove: @escaping (Int) -> Void,
-        onEscape: @escaping () -> Bool
+        onEscape: @escaping () -> Bool,
+        onReturn: @escaping () -> Bool
     ) -> some View {
-        modifier(ItemListKeyboardShortcuts(isEnabled: isEnabled, onMove: onMove, onEscape: onEscape))
+        modifier(ItemListKeyboardShortcuts(isEnabled: isEnabled, onMove: onMove, onEscape: onEscape, onReturn: onReturn))
     }
 }
 
@@ -1638,6 +1655,8 @@ private struct MultiSelectionBar: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .help("Clear Selection")
+                .accessibilityLabel("Clear Selection")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -2344,10 +2363,15 @@ private struct ItemDetailView: View {
                         } label: {
                             Label("Edit", systemImage: "square.and.pencil")
                         }
+                        // Same chord as Vault › Edit Item. A shortcut in the window is matched before
+                        // the menu bar's, so it is only claimed when this button would do exactly
+                        // what the menu does; a multi-selection's ⌘E stays with the menu.
+                        .keyboardShortcut(viewModel.canEditSingleItem ? KeyboardShortcut("e", modifiers: [.command]) : nil)
+                        .help("Edit Item (⌘E)")
                         .accessibilityIdentifier("toolbar-detail-edit")
 
                         Menu {
-                            Button("Copy .env", systemImage: "doc.on.doc") {
+                            Button("Copy as .env", systemImage: "doc.on.doc") {
                                 viewModel.copyEnv()
                             }
                             .accessibilityIdentifier("detail-action-env")
@@ -2355,19 +2379,19 @@ private struct ItemDetailView: View {
                             // Only worth offering where the two differ: an item with stored
                             // formatting is the one whose copy carries comments.
                             if item.envLayout != nil {
-                                Button("Copy .env Values Only", systemImage: "list.bullet.rectangle") {
+                                Button("Copy as .env (Values Only)", systemImage: "list.bullet.rectangle") {
                                     viewModel.copyEnvValuesOnly()
                                 }
                                 .accessibilityIdentifier("detail-action-env-values")
                             }
 
-                            Button("Copy JSON", systemImage: "curlybraces") {
+                            Button("Copy as JSON", systemImage: "curlybraces") {
                                 viewModel.copyJSON()
                             }
                             .accessibilityIdentifier("detail-action-json")
 
                             if item.type == .database {
-                                Button("Copy Connection", systemImage: "externaldrive.connected.to.line.below") {
+                                Button("Copy Connection String", systemImage: "externaldrive.connected.to.line.below") {
                                     viewModel.copyConnectionString()
                                 }
                                 .accessibilityIdentifier("detail-action-connection")
@@ -2378,7 +2402,7 @@ private struct ItemDetailView: View {
                         .accessibilityIdentifier("toolbar-detail-copy")
 
                         Menu {
-                            Button("View History…", systemImage: "clock.arrow.circlepath") {
+                            Button("Item History…", systemImage: "clock.arrow.circlepath") {
                                 viewModel.activeSheet = .itemHistory(item.id)
                             }
                             .keyboardShortcut("y", modifiers: [.command])
@@ -2390,7 +2414,7 @@ private struct ItemDetailView: View {
                                 viewModel.duplicateSelectedItem()
                             }
                             Button(
-                                item.isArchived ? "Restore" : "Archive",
+                                item.isArchived ? "Restore from Archive" : "Archive",
                                 systemImage: item.isArchived ? "tray.and.arrow.up" : "archivebox"
                             ) {
                                 if item.isArchived {
@@ -2402,7 +2426,7 @@ private struct ItemDetailView: View {
                             Divider()
                             // Only destroying an item that is already in the trash asks first.
                             Button(
-                                item.isDeleted ? "Delete Forever…" : "Delete",
+                                item.isDeleted ? "Delete Forever…" : "Move to Recently Deleted",
                                 systemImage: item.isDeleted ? "trash.slash" : "trash",
                                 role: .destructive
                             ) {
@@ -3638,6 +3662,8 @@ private struct ItemDetailHeader: View {
         }
         .buttonStyle(.plain)
         .help(item.isFavorite ? "Remove from Favorites" : "Add to Favorites")
+        .accessibilityLabel("Favorite")
+        .accessibilityAddTraits(item.isFavorite ? .isSelected : [])
         .accessibilityIdentifier("detail-favorite-toggle")
     }
 }
@@ -3821,7 +3847,9 @@ private struct LockedVaultView: View {
                 Button("Forgot your master password?") { isConfirmingReset = true }
                     .buttonStyle(.plain)
                     .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.35))
+                    // 0.5 is the faintest white that clears WCAG AA (4.5:1) on the hero
+                    // background; 0.35 measured about 3.1:1.
+                    .foregroundStyle(.white.opacity(0.5))
                     .padding(.bottom, VaultSpacing.l)
                     .accessibilityIdentifier("lock-forgot-password")
             }
