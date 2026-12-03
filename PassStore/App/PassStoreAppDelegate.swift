@@ -8,13 +8,17 @@ final class PassStoreAppDelegate: NSObject, NSApplicationDelegate {
     static var showsInMenuBarOnly: (() -> Bool)?
     private var activationPolicyObserver: NSObjectProtocol?
     private var windowCloseObserver: NSObjectProtocol?
-    /// Writes any coalesced vault changes before the process goes away.
+    /// Writes any coalesced vault changes and clears a secret PassStore still has on the
+    /// clipboard before the process goes away.
     static var terminationHandler: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
 #if !PASSSTORE_APP_STORE
-        let automaticUpdates = !ProcessInfo.processInfo.arguments.contains("--uitesting")
-        PassStoreSparkleCoordinator.bootstrap(automaticChecks: automaticUpdates)
+        let process = ProcessInfo.processInfo
+        PassStoreSparkleCoordinator.bootstrap(startingUpdater: PassStoreSparkleCoordinator.startsUpdater(
+            arguments: process.arguments,
+            environment: process.environment
+        ))
 #endif
         ActivationPolicyController.showsInMenuBarOnly = { Self.showsInMenuBarOnly?() ?? false }
         ActivationPolicyController.refresh()
@@ -62,7 +66,8 @@ final class PassStoreAppDelegate: NSObject, NSApplicationDelegate {
         activationPolicyObserver = nil
         windowCloseObserver = nil
         // "Last used" timestamps are written on a short delay rather than on every click;
-        // quitting straight after opening an item must not drop the pending write.
+        // quitting straight after opening an item must not drop the pending write. A copied
+        // secret is cleared here too: its auto-clear timer does not survive the quit.
         Self.terminationHandler?()
         Self.terminationHandler = nil
         GlobalCommandPaletteHotkey.shared.stop()

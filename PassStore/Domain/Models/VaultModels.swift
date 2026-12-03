@@ -349,7 +349,7 @@ struct FieldDraft: Identifiable, Hashable {
     }
 }
 
-struct SecretItemDraft: Identifiable {
+struct SecretItemDraft: Identifiable, Equatable {
     var id: UUID?
     var title: String
     var type: SecretItemType
@@ -381,7 +381,7 @@ struct SecretItemDraft: Identifiable {
     )
 }
 
-struct WorkspaceDraft {
+struct WorkspaceDraft: Equatable {
     var id: UUID?
     var name: String
     var icon: String

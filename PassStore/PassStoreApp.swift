@@ -42,7 +42,7 @@ struct PassStoreApp: App {
             MainActor.assumeIsolated {
                 // Quitting while unlocked: the next launch opens where this one left off.
                 viewModel.rememberPlace()
-                container.memoryStore.flushPendingPersist()
+                container.prepareForTermination()
             }
         }
     }

@@ -68,6 +68,12 @@ The canonical **user-facing** security write-up (threat model, session, clipboar
 
 - ⌘⌥P is registered with the window server (`RegisterEventHotKey`). PassStore does not request Accessibility permission and does not observe keystrokes outside its own windows. Before 1.2.0 it installed a global `NSEvent` monitor, which required Accessibility and delivered every keystroke from every application to the app.
 
+**Clipboard and session**
+
+- A copied value is written with `NSPasteboard.ContentsOptions.currentHostOnly`, so it is not offered to Universal Clipboard, and carries the `org.nspasteboard.ConcealedType` and `TransientType` markers that clipboard managers honour by convention. It is cleared after the chosen interval, on lock, and on quit, in each case only if the clipboard still holds what PassStore put there. Secret values are not selectable as text, so ⌘C cannot bypass these rules.
+- The auto-lock check and the clipboard clear run in the run loop's common modes, so they keep firing while a menu or a modal panel is open. Idle time is measured on the continuous clock: it counts sleep, and changing the system clock does not extend a session.
+- The menu bar extra resolves a value by id at the moment of the click and refuses once the vault is locked; it holds no field values.
+
 **Memory**
 
 - Password bytes used in Argon2id and PBKDF2 paths are zeroed after derivation where the code controls the buffer; the in-memory vault key, all decrypted item/workspace/template strings, private sidebar metadata, previous values, decrypted import previews and undo snapshots are cleared on lock. Swift `String` passwords cannot be reliably zeroed (platform limitation).

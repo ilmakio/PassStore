@@ -537,8 +537,9 @@ final class VaultSessionManager {
     /// Set when a save was refused because the vault moved underneath us, so the UI can offer the
     /// two ways out instead of only reporting a failure.
     private(set) var hasForeignChange = false
-    private var lastInteractionAt = Date()
-    private var timer: Timer?
+    private var lastInteractionAt = ContinuousClock.now
+    /// The idle check. Readable so a test can check the run-loop modes it fires in.
+    private(set) var timer: Timer?
     private var eventMonitor: Any?
     /// Sleep / screen-lock observers, kept so they can be torn down together.
     private var systemLockObservers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
@@ -1345,7 +1346,7 @@ final class VaultSessionManager {
     func touchInteraction() {
         // Avoid mutating observable state on every keypress while locked (password field); not needed for auto-lock anyway.
         guard lockState == .unlocked else { return }
-        lastInteractionAt = .now
+        lastInteractionAt = ContinuousClock.now
     }
 
     /// Writes out anything this session still owes before the vault file is copied or moved.
@@ -1624,16 +1625,24 @@ final class VaultSessionManager {
         data.removeAll(keepingCapacity: false)
     }
 
+    /// Locks if nothing has happened for the auto-lock interval.
+    ///
+    /// Internal, and `now` injectable, so a test can step past the deadline instead of waiting
+    /// for it. Measured on the continuous clock: it keeps counting while the Mac sleeps, like the
+    /// wall clock did, but setting the clock back can no longer stretch an unlocked session.
+    func lockIfIdle(now: ContinuousClock.Instant = .now) {
+        guard lockState == .unlocked else { return }
+        if lastInteractionAt.duration(to: now) >= .seconds(settings.autoLockInterval) {
+            lock()
+        }
+    }
+
     private func startMonitoring() {
-        timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                guard self.lockState == .unlocked else { return }
-                if Date().timeIntervalSince(self.lastInteractionAt) >= self.settings.autoLockInterval {
-                    self.lock()
-                }
-            }
+        // Common modes, so an open menu (the menu bar extra) or a modal panel cannot hold the
+        // vault open past its auto-lock time. The check compares timestamps rather than counting
+        // ticks, so a late tick still locks at once.
+        timer = CommonModesTimer.schedule(interval: 5, repeats: true) { [weak self] in
+            self?.lockIfIdle()
         }
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel]) { [weak self] event in
             self?.touchInteraction()
@@ -1686,15 +1695,38 @@ final class VaultSessionManager {
     }
 }
 
+/// The pasteboard calls the clipboard service makes.
+///
+/// A seam for tests: a pasteboard does not report back the options a copy asked for, and tests
+/// must not write to the system clipboard of whoever runs them.
+protocol SecretPasteboard: AnyObject {
+    var changeCount: Int { get }
+    @discardableResult func prepareForNewContents(with options: NSPasteboard.ContentsOptions) -> Int
+    @discardableResult func clearContents() -> Int
+    @discardableResult func setData(_ data: Data?, forType dataType: NSPasteboard.PasteboardType) -> Bool
+    @discardableResult func setString(_ string: String, forType dataType: NSPasteboard.PasteboardType) -> Bool
+}
+
+extension NSPasteboard: SecretPasteboard {}
+
 @Observable
 final class ClipboardService {
     var lastCopiedDescription = ""
 
     private let settings: AppSettingsStore
-    private var timer: Timer?
+    private let pasteboard: SecretPasteboard
+    /// Readable so a test can check the run-loop modes the auto-clear fires in.
+    private(set) var timer: Timer?
     private var ownedChangeCount: Int?
-    init(settings: AppSettingsStore) {
+
+    /// The nspasteboard.org markers that tell clipboard managers and history tools to leave an
+    /// item alone: concealed (do not show or keep it) and transient (it is about to go away).
+    nonisolated static let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+    nonisolated static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+
+    init(settings: AppSettingsStore, pasteboard: SecretPasteboard = NSPasteboard.general) {
         self.settings = settings
+        self.pasteboard = pasteboard
     }
 
     isolated deinit {
@@ -1710,22 +1742,25 @@ final class ClipboardService {
     }
 
     func copy(_ string: String, label: String) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        // Signal clipboard managers (and macOS Handoff/Universal Clipboard) to skip this item.
-        // This is the de-facto convention used by 1Password, Safari, and other security apps.
-        pasteboard.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        // `.currentHostOnly` is what keeps the value off Universal Clipboard. The nspasteboard.org
+        // markers below do not: Handoff ignores them, and a copy that reached an iPhone or another
+        // Mac would sit there long after the auto-clear below had emptied this Mac's clipboard.
+        pasteboard.prepareForNewContents(with: .currentHostOnly)
+        // Clipboard managers and history tools honour these markers by convention (1Password and
+        // Safari set them too): concealed means do not show or record it, transient means it is
+        // about to go away.
+        pasteboard.setData(Data(), forType: Self.concealedType)
+        pasteboard.setData(Data(), forType: Self.transientType)
         pasteboard.setString(string, forType: .string)
         ownedChangeCount = pasteboard.changeCount
         lastCopiedDescription = label
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: settings.clipboardClearInterval, repeats: false) { [weak self] _ in
+        timer = CommonModesTimer.schedule(interval: settings.clipboardClearInterval, repeats: false) { [weak self] in
             self?.clearIfOwned()
         }
     }
 
     func clearIfOwned() {
-        let pasteboard = NSPasteboard.general
         guard pasteboard.changeCount == ownedChangeCount else {
             // Another app now owns the clipboard. Leave its data alone but retire our stale
             // status so the UI no longer claims a PassStore value is pending. The pasteboard
@@ -1745,6 +1780,27 @@ final class ClipboardService {
         timer?.invalidate()
         ownedChangeCount = nil
         lastCopiedDescription = ""
+    }
+}
+
+/// Main-thread timers that keep firing while a menu is open or a modal panel is running.
+///
+/// `Timer.scheduledTimer` registers in the default run-loop mode only. Menu tracking (the menu
+/// bar extra) and `runModal` (open and save panels, alerts) run the loop in other modes, so those
+/// timers simply did not fire while either was up: the vault stayed unlocked past its auto-lock
+/// time and a copied secret stayed on the clipboard past its clear time.
+enum CommonModesTimer {
+    static func schedule(
+        interval: TimeInterval,
+        repeats: Bool,
+        action: @escaping @MainActor () -> Void
+    ) -> Timer {
+        let timer = Timer(timeInterval: interval, repeats: repeats) { _ in
+            // Added to the main run loop below, so it always fires on the main thread.
+            MainActor.assumeIsolated { action() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        return timer
     }
 }
 
