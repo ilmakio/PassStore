@@ -3078,10 +3078,11 @@ private struct FieldRow: View {
                             Text("Setup key")
                                 .font(.vaultFieldLabel)
                                 .foregroundStyle(.secondary)
+                            // Not selectable: ⌘C on selected text would put the seed on the
+                            // clipboard with no concealed marker and no auto-clear.
                             Text(field.value)
                                 .font(.vaultValueSmall)
                                 .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -3247,6 +3248,13 @@ private struct FieldRow: View {
             .accessibilityIdentifier("detail-field-value-\(field.key)")
             .accessibilityLabel(field.label)
             .accessibilityHint(accessibilityCopyHint)
+        } else if field.isSensitive {
+            // A secret is never selectable: ⌘C on selected text would put it on the clipboard
+            // with no concealed marker and no auto-clear.
+            valueSurface
+                .onHover(perform: handleHover)
+                .help(helpText)
+                .accessibilityIdentifier("detail-field-value-\(field.key)")
         } else {
             valueSurface
                 .textSelection(.enabled)

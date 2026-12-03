@@ -82,6 +82,11 @@ struct OnboardingView: View {
                         WelcomeStepView(onContinue: goNext, onRestore: {
                             wantsBackupRestore = true
                             goNext()
+                        }, onOpenExisting: {
+                            // Nothing is created on the way: the vault in that folder is adopted
+                            // as it is and the lock screen asks for its own password. A cancelled
+                            // picker, or a folder with no vault, leaves setup where it was.
+                            if viewModel.openVaultInChosenFolder() { onComplete() }
                         })
                             .transition(stepTransition)
                     case .masterPassword:
@@ -291,6 +296,7 @@ private struct OnboardingStepIndicator: View {
 private struct WelcomeStepView: View {
     let onContinue: () -> Void
     let onRestore: () -> Void
+    let onOpenExisting: () -> Void
 
     var body: some View {
         // One centred block — logo, wordmark, choice — rather than three groups pushed apart
@@ -314,6 +320,13 @@ private struct WelcomeStepView: View {
                 Button("I already have a backup", action: onRestore)
                     .buttonStyle(VaultButtonStyle(.secondary))
                     .accessibilityIdentifier("onboarding-restore-backup")
+
+                // The vault itself, already in a synced folder: the second Mac. Without this a
+                // new install had to create a vault of its own first, only to switch away from
+                // it in Settings.
+                Button("Open an existing vault…", action: onOpenExisting)
+                    .buttonStyle(VaultButtonStyle(.secondary))
+                    .accessibilityIdentifier("onboarding-open-existing")
             }
             .padding(.top, 38)
 
@@ -401,6 +414,16 @@ private struct PasswordStepView: View {
                             .transition(.opacity)
                     }
                 }
+
+                // Said here, before it matters, rather than only when erasing the vault or
+                // changing the password — by which point it is too late to write it down.
+                Text("If you forget it, there is no reset and no recovery. A .pstore backup, opened with its own password, is the only way back in.")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.6))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(width: 300)
+                    .accessibilityIdentifier("onboarding-password-no-recovery")
             }
 
             Spacer()
