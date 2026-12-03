@@ -687,6 +687,10 @@ private struct ItemListView: View {
                             }
                                 .listRowBackground(rowBackground(for: item))
                         }
+
+                        if viewModel.searchMatchesOutsideView > 0 {
+                            searchAllItemsRow
+                        }
                     }
                     .listStyle(.inset)
                     .focusable()
@@ -793,16 +797,31 @@ private struct ItemListView: View {
                 .accessibilityIdentifier("empty-vault-import-env")
             }
         } else if viewModel.hasActiveFilters {
+            let elsewhere = viewModel.searchMatchesOutsideView
             ContentUnavailableView {
                 Label("No Matches", systemImage: "magnifyingglass")
             } description: {
-                Text("No items match the current search and filters.")
-            } actions: {
-                Button("Clear Filters") {
-                    viewModel.clearFilters()
+                if elsewhere > 0 {
+                    Text("Nothing here matches, but \(elsewhere) item\(elsewhere == 1 ? " in All Items does" : "s in All Items do").")
+                } else {
+                    Text("No items match the current search and filters.")
                 }
-                .buttonStyle(VaultButtonStyle(.secondary))
-                .accessibilityIdentifier("empty-list-clear-filters")
+            } actions: {
+                HStack(spacing: VaultSpacing.s) {
+                    Button("Clear Filters") {
+                        viewModel.clearFilters()
+                    }
+                    .buttonStyle(VaultButtonStyle(.secondary))
+                    .accessibilityIdentifier("empty-list-clear-filters")
+
+                    if elsewhere > 0 {
+                        Button("Search All Items") {
+                            viewModel.searchAllItems()
+                        }
+                        .buttonStyle(VaultButtonStyle(.secondary))
+                        .accessibilityIdentifier("empty-list-search-all-items")
+                    }
+                }
             }
         } else {
             ContentUnavailableView {
@@ -811,6 +830,20 @@ private struct ItemListView: View {
                 Text(viewModel.emptyDestinationHint)
             }
         }
+    }
+
+    /// Under a scoped search: the matches this view is hiding, one click from being shown.
+    private var searchAllItemsRow: some View {
+        Button {
+            viewModel.searchAllItems()
+        } label: {
+            Label("\(viewModel.searchMatchesOutsideView) more in All Items", systemImage: "magnifyingglass")
+        }
+        .buttonStyle(.vaultLink)
+        .font(.vaultFootnote)
+        .listRowBackground(Color.clear)
+        .help("Search everything except Archived and Recently Deleted")
+        .accessibilityIdentifier("item-list-search-all-items")
     }
 
     private var listHeader: some View {
@@ -2213,6 +2246,8 @@ private struct ItemDetailView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .accessibilityIdentifier("detail-item-\(uiIdentifierSlug(item.title))")
+                    // A pinned reveal does not outlive a lock, even for the item selected again after it.
+                    .id(viewModel.lockGeneration)
                 } else if let workspaceID = viewModel.selectedDestination.workspaceID,
                           let workspace = viewModel.workspace(for: workspaceID) {
                     // Standing in a workspace with nothing selected used to say "Select a

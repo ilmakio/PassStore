@@ -39,7 +39,11 @@ struct PassStoreApp: App {
             ? { false }
             : { MainActor.assumeIsolated { container.settings.showsInMenuBarOnly } }
         PassStoreAppDelegate.terminationHandler = {
-            MainActor.assumeIsolated { container.memoryStore.flushPendingPersist() }
+            MainActor.assumeIsolated {
+                // Quitting while unlocked: the next launch opens where this one left off.
+                viewModel.rememberPlace()
+                container.memoryStore.flushPendingPersist()
+            }
         }
     }
 

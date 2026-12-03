@@ -62,6 +62,12 @@ final class VaultViewModel {
             existingLockHandler?()
             self?.clearUnlockedState()
         }
+        let existingWillLockHandler = container.sessionManager.onWillLock
+        container.sessionManager.onWillLock = { [weak self] in
+            existingWillLockHandler?()
+            self?.rememberPlace()
+        }
+        placeBeforeLock = Self.persistedPlace(in: container.settings)
         reload()
         applyUITestLaunchOverrides()
     }
@@ -1471,6 +1477,53 @@ final class VaultViewModel {
         setSelectedType(nil)
     }
 
+    // MARK: - Search beyond the current view
+
+    @ObservationIgnored private var matchesOutsideViewCache: (key: FilterFingerprint, value: Int)?
+
+    /// True when the list is narrower than All Items — another destination, or a type filter —
+    /// so a search here can miss items that exist.
+    var isSearchScopedToView: Bool {
+        selectedDestination != .library(.allItems) || selectedType != nil
+    }
+
+    /// How many items in All Items match the search but are not in this list.
+    ///
+    /// "Everywhere" is All Items: archived and deleted items are found only from their own
+    /// destinations, as before. Computed once per query, destination or vault change, with the
+    /// same matcher the list uses, and only while something is being searched for in a scoped view.
+    var searchMatchesOutsideView: Int {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty, isSearchScopedToView else { return 0 }
+        let visible = filteredItems
+        let key = FilterFingerprint(
+            destination: selectedDestination,
+            type: selectedType,
+            query: query,
+            sortOrder: sortOrder,
+            generation: vaultGeneration
+        )
+        if let cached = matchesOutsideViewCache, cached.key == key {
+            return cached.value
+        }
+        let visibleIDs = Set(visible.map(\.id))
+        let count = items.reduce(into: 0) { count, item in
+            if Self.matches(section: .allItems, item: item),
+               !visibleIDs.contains(item.id),
+               matchesQuery(item, query: query) {
+                count += 1
+            }
+        }
+        matchesOutsideViewCache = (key, count)
+        return count
+    }
+
+    /// Widens the search to All Items, keeping what was typed.
+    func searchAllItems() {
+        selectedType = nil
+        selectDestination(.library(.allItems))
+    }
+
     /// Shown when the vault has items but this particular destination is empty.
     var emptyDestinationHint: String {
         switch selectedDestination {
@@ -1521,6 +1574,7 @@ final class VaultViewModel {
                 .filter(\.isDeleted)
                 .sorted { ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) }
             templates = try container.templateRepository.fetchAll()
+            restorePlaceAfterUnlock()
             normalizeSelection()
         } catch {
             alertMessage = error.localizedDescription
@@ -1549,6 +1603,8 @@ final class VaultViewModel {
         environmentUsageCache = nil
         resolvedEnvironmentsCache = nil
         environmentMatrixCache = nil
+        // Its key holds the search text.
+        matchesOutsideViewCache = nil
     }
 
     /// Removes every reference that can carry vault plaintext outside the memory store.
@@ -1600,6 +1656,129 @@ final class VaultViewModel {
         statusMessageDismissal = nil
         lastActionMessage = nil
         invalidateFilteredCache()
+        lockGeneration &+= 1
+        // An erased vault has nothing to go back to.
+        if container.sessionManager.lockState == .setupRequired {
+            placeBeforeLock = nil
+        }
+    }
+
+    // MARK: - Keeping your place across a lock
+
+    /// A destination, remembered without its name.
+    ///
+    /// Tag and environment names are cleared on lock along with titles, so those destinations
+    /// are remembered by their position in the list they were picked from, and put back only
+    /// if that list is the same length after unlocking.
+    private enum RememberedDestination {
+        /// A library section or a workspace — already only an id.
+        case exact(VaultDestination)
+        case workspaceEnvironment(UUID, position: Int?, of: Int)
+        case tag(position: Int?, of: Int)
+        case environment(position: Int?, of: Int)
+    }
+
+    private struct RememberedPlace {
+        let destination: RememberedDestination
+        let type: SecretItemType?
+        let itemID: UUID?
+    }
+
+    /// Where the list was when the vault locked. Identifiers only: the search text, the
+    /// multi-selection and anything revealed are not kept.
+    @ObservationIgnored private var placeBeforeLock: RememberedPlace?
+
+    /// Bumped on every lock, so views holding per-item state (a pinned reveal) start over even
+    /// when the same item is selected again after unlocking.
+    private(set) var lockGeneration = 0
+
+    /// Notes where the list is, to put it back after the next unlock — and after the next launch,
+    /// as far as ids can describe it. Runs as the vault locks, and when the app quits.
+    func rememberPlace() {
+        guard container.sessionManager.lockState == .unlocked else { return }
+        let destination: RememberedDestination
+        switch selectedDestination {
+        case .library, .workspace:
+            destination = .exact(selectedDestination)
+        case let .workspaceEnvironment(id, environment):
+            let key = WorkspaceEnvironment.matchKey(for: environment)
+            let offered = offeredEnvironments(inWorkspace: id)
+            destination = .workspaceEnvironment(id, position: offered.firstIndex { $0.matchKey == key }, of: offered.count)
+        case let .tag(tag):
+            let tags = availableTags
+            destination = .tag(position: tags.firstIndex(of: tag), of: tags.count)
+        case let .environment(environment):
+            let environments = availableEnvironments
+            destination = .environment(position: environments.firstIndex(of: environment), of: environments.count)
+        }
+        placeBeforeLock = RememberedPlace(destination: destination, type: selectedType, itemID: selectedItemID)
+
+        switch selectedDestination {
+        case let .library(section):
+            container.settings.lastListDestinationToken = "library:\(section.rawValue)"
+        case let .workspace(id), let .workspaceEnvironment(id, _):
+            container.settings.lastListDestinationToken = "workspace:\(id.uuidString)"
+        case .tag, .environment:
+            container.settings.lastListDestinationToken = nil
+        }
+        container.settings.lastSelectedItemID = selectedItemID
+    }
+
+    private static func persistedPlace(in settings: AppSettingsStore) -> RememberedPlace? {
+        let token = settings.lastListDestinationToken ?? ""
+        var destination = VaultDestination.library(.allItems)
+        if token.hasPrefix("library:"),
+           let section = LibrarySection(rawValue: String(token.dropFirst("library:".count))) {
+            destination = .library(section)
+        } else if token.hasPrefix("workspace:"),
+                  let id = UUID(uuidString: String(token.dropFirst("workspace:".count))) {
+            destination = .workspace(id)
+        }
+        guard destination != .library(.allItems) || settings.lastSelectedItemID != nil else { return nil }
+        return RememberedPlace(destination: .exact(destination), type: nil, itemID: settings.lastSelectedItemID)
+    }
+
+    /// Puts the list back where it was, once the vault is open again and reloaded.
+    ///
+    /// Anything that no longer exists falls back through `normalizeSelection`: a deleted
+    /// workspace to All Items, an environment that went away to its workspace, an item deleted or
+    /// moved out of the destination to no selection.
+    private func restorePlaceAfterUnlock() {
+        guard let place = placeBeforeLock, container.sessionManager.lockState == .unlocked else { return }
+        placeBeforeLock = nil
+        // Somewhere was already chosen since unlocking; that wins.
+        guard selectedDestination == .library(.allItems), selectedItemID == nil, multiSelectedIDs.isEmpty else {
+            return
+        }
+        selectedDestination = resolve(place.destination)
+        selectedType = place.type
+        selectedItemID = place.itemID
+        selectionAnchorID = place.itemID
+    }
+
+    private func resolve(_ destination: RememberedDestination) -> VaultDestination {
+        switch destination {
+        case let .exact(destination):
+            return destination
+        case let .workspaceEnvironment(id, position, count):
+            let offered = offeredEnvironments(inWorkspace: id)
+            guard let position, offered.count == count, offered.indices.contains(position) else {
+                return .workspace(id)
+            }
+            return .workspaceEnvironment(id, offered[position].title)
+        case let .tag(position, count):
+            let tags = availableTags
+            guard let position, tags.count == count, tags.indices.contains(position) else {
+                return .library(.allItems)
+            }
+            return .tag(tags[position])
+        case let .environment(position, count):
+            let environments = availableEnvironments
+            guard let position, environments.count == count, environments.indices.contains(position) else {
+                return .library(.allItems)
+            }
+            return .environment(environments[position])
+        }
     }
 
     func dismissCommandPalette() {
