@@ -1,0 +1,554 @@
+import Darwin
+import Foundation
+import PassStoreIPC
+import PassStorePolicy
+import Testing
+
+private func engine(_ clock: ManualClock = ManualClock(), settings: PolicySettings = PolicySettings()) -> PolicyEngine {
+    PolicyEngine(settings: settings, formatter: PeerDescriptionFormatter(homeDirectory: "/Users/example"), clock: clock)
+}
+
+/// Asks, approves for a window, and returns the window.
+private func openWindow(_ engine: inout PolicyEngine, _ request: AccessRequest, from peer: PeerDescription = Peers.terminal()) throws -> WindowID {
+    let prompt = try #require(engine.evaluate(request, from: peer, environment: .unlocked).prompt)
+    let resolution = engine.resolve(prompt, outcome: .approvedForWindow)
+    guard case let .granted(id?) = resolution else {
+        Issue.record("no window opened: \(resolution)")
+        throw CancellationError()
+    }
+    return id
+}
+
+@Suite("Policy decisions")
+struct PolicyDecisionTests {
+    @Test func statusIsAllowedForAnyOriginButOnlyOurUser() {
+        var policy = engine()
+        for peer in [Peers.terminal(), Peers.remote, Peers.cron, Peers.undetermined] {
+            #expect(policy.evaluate(.status, from: peer, environment: .locked) == .allow(.noApprovalNeeded))
+        }
+        let root = Peers.make(terminal: .none, ancestors: [], euid: 0)
+        #expect(policy.evaluate(.status, from: root, environment: .unlocked) == .deny(.otherUser(0)))
+    }
+
+    static let denials: [(String, PeerDescription, PolicyEnvironment, AccessRequest, PolicyDenial, DenialReason)] = [
+        ("other user", Peers.make(terminal: .none, ancestors: [], euid: getuid() + 1), .unlocked, Requests.list,
+         .otherUser(getuid() + 1), .policy),
+        ("ssh session", Peers.remote, .unlocked, Requests.list,
+         .remoteOrigin(OriginIndicator(pid: 700, executablePath: "/usr/libexec/sshd-session")), .remote),
+        ("cron", Peers.cron, .unlocked, Requests.get, .headlessOrigin(OriginIndicator(pid: 700, executablePath: "/usr/sbin/cron")), .remote),
+        ("launchd agent", Peers.launchAgent, .unlocked, Requests.run(), .headlessOrigin(OriginIndicator(pid: 1, executablePath: nil)), .remote),
+        ("undetermined lineage", Peers.undetermined, .unlocked, Requests.sshAuth(), .originUndetermined, .remote),
+        ("console inactive", Peers.terminal(), PolicyEnvironment(isVaultLocked: false, isConsoleSessionActive: false), Requests.list,
+         .consoleSessionInactive, .remote),
+        ("screen locked", Peers.terminal(), PolicyEnvironment(isVaultLocked: false, isScreenLocked: true), Requests.list, .screenLocked, .remote),
+        ("forwarded agent", Peers.ssh, .unlocked, Requests.sshAuth(forwarding: .forwarded), .forwardedAgent, .policy),
+        ("forwarded agent signature", Peers.ssh, .unlocked, Requests.sshSignature(forwarding: .forwarded), .forwardedAgent, .policy),
+        ("reserved name", Peers.terminal(), .unlocked,
+         Requests.run(variables: [RunVariable(name: "DYLD_INSERT_LIBRARIES", source: ItemFieldReference(itemID: itemA), origin: .explicitVariable)]),
+         .reservedVariableName("DYLD_INSERT_LIBRARIES"), .policy),
+        ("reserved PATH", Peers.terminal(), .unlocked,
+         Requests.run(variables: [RunVariable(name: "PATH", source: ItemFieldReference(itemID: itemA), origin: .envItem)]),
+         .reservedVariableName("PATH"), .policy),
+        ("D12 implicit variable", Peers.terminal(), .unlocked,
+         Requests.run(variables: [RunVariable(name: "STRIPE_API_KEY", source: ItemFieldReference(itemID: itemB, fieldKey: "secretKey"), origin: .implicitFromOtherItem)]),
+         .implicitVariable("STRIPE_API_KEY"), .policy),
+        ("D10 strict scan while locked", Peers.terminal(), .locked,
+         .scanStaged(StagedScanAccess(repositoryPath: "/Users/example/code/api", strict: true)), .vaultLockedStrictScan, .policy),
+    ]
+
+    @Test(arguments: denials.indices)
+    func deniedWithoutPrompt(_ index: Int) {
+        let (name, peer, environment, request, expected, reason) = Self.denials[index]
+        var policy = engine()
+        let decision = policy.evaluate(request, from: peer, environment: environment)
+        #expect(decision == .deny(expected), "\(name)")
+        #expect(expected.wireReason == reason, "\(name)")
+        #expect(expected.wireReason.rawValue == reason.rawValue)
+    }
+
+    @Test func remoteIsDeniedEvenWithAMatchingWindow() throws {
+        var policy = engine()
+        _ = try openWindow(&policy, Requests.list)
+        var lookalike = Peers.remote
+        // Same anchor fields as the local terminal would not help: the lineage decides first.
+        lookalike.ancestors.insert(Peers.ancestor(700, "/usr/bin/login", offset: 11), at: 1)
+        #expect(policy.evaluate(Requests.list, from: lookalike, environment: .unlocked).denial != nil)
+    }
+
+    @Test func reservedNamesPassWithAllowReserved() {
+        var policy = engine()
+        let request = Requests.run(variables: [RunVariable(name: "PATH", source: ItemFieldReference(itemID: itemA), origin: .explicitVariable)], allowReserved: true)
+        #expect(policy.evaluate(request, from: Peers.terminal(), environment: .unlocked).prompt != nil)
+    }
+
+    @Test func implicitVariablesAreDeniedEvenWithAllowReserved() {
+        var policy = engine()
+        let request = Requests.run(variables: [RunVariable(name: "X", source: ItemFieldReference(itemID: itemB), origin: .implicitFromOtherItem)], allowReserved: true)
+        #expect(policy.evaluate(request, from: Peers.terminal(), environment: .unlocked) == .deny(.implicitVariable("X")))
+    }
+
+    @Test(arguments: ["PATH", "BASH_ENV", "ENV", "IFS", "PS4", "SHELLOPTS", "PROMPT_COMMAND", "DYLD_LIBRARY_PATH", "LD_PRELOAD", "PASSSTORE_SOCKET"])
+    func reservedNames(_ name: String) {
+        #expect(ReservedVariableNames.isReserved(name))
+    }
+
+    @Test(arguments: ["PATHS", "MY_PATH", "path", "NODE_ENV", "ENVIRONMENT", "LDFLAGS"])
+    func ordinaryNames(_ name: String) {
+        #expect(!ReservedVariableNames.isReserved(name))
+    }
+
+    // MARK: Locked vault
+
+    @Test func lockedVault() {
+        var policy = engine()
+        let peer = Peers.terminal()
+        for (name, request, _) in Requests.all where name != "scanStaged" {
+            let prompt = policy.evaluate(request, from: name.hasPrefix("ssh") ? Peers.ssh : peer, environment: .locked).prompt
+            #expect(prompt?.requiresUnlock == true, "\(name)")
+        }
+        #expect(policy.evaluate(.sshIdentities, from: Peers.ssh, environment: .locked) == .needsUnlock)
+        #expect(policy.evaluate(Requests.scanStaged, from: peer, environment: .locked) == .failOpen(.vaultLockedScanSkipped))
+    }
+
+    @Test func unlockedIdentityListingNeedsNoApproval() {
+        var policy = engine()
+        #expect(policy.evaluate(.sshIdentities, from: Peers.ssh, environment: .unlocked) == .allow(.noApprovalNeeded))
+        #expect(policy.evaluate(.sshIdentities, from: Peers.remote, environment: .unlocked).denial != nil)
+    }
+
+    @Test func windowsNeverApplyWhileLocked() throws {
+        var policy = engine()
+        let id = try openWindow(&policy, Requests.list)
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked) == .allow(.window(id)))
+        // The lock event was never delivered; the locked environment alone ends the window.
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .locked).prompt?.requiresUnlock == true)
+        #expect(policy.activeWindows().isEmpty)
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked).prompt != nil)
+    }
+
+    @Test func approvingWhileLockedCanOpenAWindow() throws {
+        var policy = engine()
+        let prompt = try #require(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .locked).prompt)
+        #expect(prompt.windowOffer != nil)
+        guard case let .granted(id?) = policy.resolve(prompt, outcome: .approvedForWindow) else {
+            Issue.record("no window")
+            return
+        }
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked) == .allow(.window(id)))
+    }
+}
+
+@Suite("Approval windows")
+struct ApprovalWindowTests {
+    /// D4: which requests get a window offer, of what kind and length.
+    @Test(arguments: Requests.all.indices)
+    func offers(_ index: Int) {
+        let (name, request, kind) = Requests.all[index]
+        var policy = engine()
+        let peer = name.hasPrefix("ssh") ? Peers.ssh : Peers.terminal()
+        let prompt = policy.evaluate(request, from: peer, environment: .unlocked).prompt
+        #expect(prompt != nil, "\(name)")
+        #expect(prompt?.windowOffer?.scope.kind == kind, "\(name)")
+        if let kind {
+            #expect(prompt?.windowOffer?.duration == kind.ceiling.duration, "\(name)")
+            #expect(prompt?.windowOffer?.maximumUses == kind.ceiling.maximumUses, "\(name)")
+        }
+    }
+
+    @Test func ceilingsMatchTheDesign() {
+        #expect(WindowKind.run.ceiling == WindowLimits(duration: 600))
+        #expect(WindowKind.metadata.ceiling == WindowLimits(duration: 900))
+        #expect(WindowKind.stagedScan.ceiling == WindowLimits(duration: 3600))
+        #expect(WindowKind.sshSign.ceiling == WindowLimits(duration: 600, maximumUses: 50))
+    }
+
+    @Test func getAndCopyAreNeverWindowed() {
+        var policy = engine()
+        for request in [Requests.get, Requests.copy] {
+            let prompt = policy.evaluate(request, from: Peers.terminal(), environment: .unlocked).prompt!
+            #expect(prompt.windowOffer == nil)
+            // Asking for a window anyway grants this request only.
+            #expect(policy.resolve(prompt, outcome: .approvedForWindow) == .granted(window: nil))
+            #expect(policy.evaluate(request, from: Peers.terminal(), environment: .unlocked).prompt != nil)
+        }
+        #expect(policy.activeWindows().isEmpty)
+    }
+
+    @Test func runWindowCoversOnlyTheIdenticalRequest() throws {
+        var policy = engine()
+        let id = try openWindow(&policy, Requests.run())
+        let peer = Peers.terminal()
+        #expect(policy.evaluate(Requests.run(), from: peer, environment: .unlocked) == .allow(.window(id)))
+        // Another command in the same terminal tab, same everything else.
+        #expect(policy.evaluate(Requests.run(), from: Peers.terminal(path: "/usr/local/bin/passstore"), environment: .unlocked) == .allow(.window(id)))
+
+        let different: [(String, AccessRequest, PeerDescription)] = [
+            ("argv", Requests.run(arguments: ["npm", "run", "deploy"]), peer),
+            ("argv split differently", Requests.run(arguments: ["npm start"]), peer),
+            ("executable", Requests.run(executable: "/Users/example/.evil/npm"), peer),
+            ("cwd", Requests.run(cwd: "/Users/example/code/other"), peer),
+            ("items", Requests.run(variables: [RunVariable(name: "STRIPE_KEY", source: ItemFieldReference(itemID: itemB), origin: .envItem)]), peer),
+            ("variable names", Requests.run(variables: [
+                RunVariable(name: "STRIPE", source: ItemFieldReference(itemID: itemA), origin: .envItem),
+                RunVariable(name: "DATABASE_URL", source: ItemFieldReference(itemID: itemA), origin: .envItem),
+            ]), peer),
+            ("allowReserved", Requests.run(allowReserved: true), peer),
+            ("other terminal", Requests.run(), Peers.terminal(device: 0x1000004)),
+            ("other tab, same tty number reused", Requests.run(), Peers.terminal(loginPID: 701)),
+            ("IDE", Requests.run(), Peers.ide),
+        ]
+        for (name, request, requester) in different {
+            #expect(policy.evaluate(request, from: requester, environment: .unlocked).prompt != nil, "\(name)")
+        }
+    }
+
+    @Test func sshWindowIsBoundToKeyHostKeyAndTerminal() throws {
+        var policy = engine()
+        let id = try openWindow(&policy, Requests.sshAuth(), from: Peers.ssh)
+        #expect(policy.evaluate(Requests.sshAuth(), from: Peers.ssh, environment: .unlocked) == .allow(.window(id)))
+        // The user-assigned host name is display only.
+        #expect(policy.evaluate(Requests.sshAuth(hostName: nil), from: Peers.ssh, environment: .unlocked) == .allow(.window(id)))
+        #expect(policy.evaluate(Requests.sshAuth(hostKey: "SHA256:other"), from: Peers.ssh, environment: .unlocked).prompt != nil)
+        #expect(policy.evaluate(Requests.sshAuth(key: "SHA256:key2"), from: Peers.ssh, environment: .unlocked).prompt != nil)
+        #expect(policy.evaluate(Requests.sshAuth(hostKey: nil), from: Peers.ssh, environment: .unlocked).prompt != nil)
+        #expect(policy.evaluate(Requests.sshAuth(), from: Peers.terminal(device: 0x1000004, path: "/usr/bin/ssh"), environment: .unlocked).prompt != nil)
+        #expect(policy.evaluate(Requests.sshSignature(), from: Peers.ssh, environment: .unlocked).prompt != nil)
+    }
+
+    @Test func sshSignatureWindowIsBoundToTheNamespace() throws {
+        var policy = engine()
+        let id = try openWindow(&policy, Requests.sshSignature(), from: Peers.ssh)
+        #expect(policy.evaluate(Requests.sshSignature(), from: Peers.ssh, environment: .unlocked) == .allow(.window(id)))
+        #expect(policy.evaluate(Requests.sshSignature(namespace: "file"), from: Peers.ssh, environment: .unlocked).prompt != nil)
+    }
+
+    @Test func sshWindowEndsAfterFiftyUses() throws {
+        let clock = ManualClock()
+        var policy = engine(clock)
+        let id = try openWindow(&policy, Requests.sshAuth(), from: Peers.ssh)
+        // The approval itself was use 1. Window-covered requests count toward the global cap of
+        // 30 a minute, so the uses are spread out.
+        for use in 2...50 {
+            clock.advance(2.5)
+            #expect(policy.evaluate(Requests.sshAuth(), from: Peers.ssh, environment: .unlocked) == .allow(.window(id)), "use \(use)")
+        }
+        clock.advance(2.5)
+        #expect(policy.evaluate(Requests.sshAuth(), from: Peers.ssh, environment: .unlocked).prompt != nil)
+    }
+
+    @Test func listAndCompletionsShareAWindowPerFilter() throws {
+        var policy = engine()
+        let id = try openWindow(&policy, Requests.list)
+        #expect(policy.evaluate(Requests.completions, from: Peers.terminal(), environment: .unlocked) == .allow(.window(id)))
+        #expect(policy.evaluate(.list(ListFilter(workspace: "Work")), from: Peers.terminal(), environment: .unlocked).prompt != nil)
+        #expect(policy.evaluate(.list(ListFilter(workspace: "Work", environment: "Prod", includeArchived: true)), from: Peers.terminal(), environment: .unlocked).prompt != nil)
+    }
+
+    @Test func stagedScanWindowIsBoundToTheRepository() throws {
+        var policy = engine()
+        let id = try openWindow(&policy, Requests.scanStaged)
+        #expect(policy.evaluate(Requests.scanStaged, from: Peers.terminal(), environment: .unlocked) == .allow(.window(id)))
+        #expect(policy.evaluate(.scanStaged(StagedScanAccess(repositoryPath: "/Users/example/code/web")), from: Peers.terminal(), environment: .unlocked).prompt != nil)
+        // From a GUI git client the app is the session.
+        let fromIDE = try openWindow(&policy, Requests.scanStaged, from: Peers.ide)
+        #expect(policy.evaluate(Requests.scanStaged, from: Peers.ide, environment: .unlocked) == .allow(.window(fromIDE)))
+    }
+
+    // MARK: Expiry
+
+    @Test(arguments: WindowKind.allCases)
+    func windowsExpireAtTheirDuration(_ kind: WindowKind) throws {
+        let request: AccessRequest = switch kind {
+        case .run: Requests.run()
+        case .metadata: Requests.list
+        case .stagedScan: Requests.scanStaged
+        case .sshSign: Requests.sshAuth()
+        }
+        let peer = kind == .sshSign ? Peers.ssh : Peers.terminal()
+        let clock = ManualClock()
+        var policy = engine(clock)
+        let id = try openWindow(&policy, request, from: peer)
+        clock.advance(kind.ceiling.duration - 1)
+        #expect(policy.evaluate(request, from: peer, environment: .unlocked) == .allow(.window(id)))
+        clock.advance(1)
+        #expect(policy.evaluate(request, from: peer, environment: .unlocked).prompt != nil)
+        #expect(policy.activeWindows().isEmpty)
+    }
+
+    @Test(arguments: PolicyEvent.allCases)
+    func eventsEndEveryWindow(_ event: PolicyEvent) throws {
+        var policy = engine()
+        _ = try openWindow(&policy, Requests.run())
+        _ = try openWindow(&policy, Requests.sshAuth(), from: Peers.ssh)
+        #expect(policy.activeWindows().count == 2)
+        policy.handle(event)
+        #expect(policy.activeWindows().isEmpty)
+        #expect(policy.evaluate(Requests.run(), from: Peers.terminal(), environment: .unlocked).prompt != nil)
+        #expect(policy.evaluate(Requests.sshAuth(), from: Peers.ssh, environment: .unlocked).prompt != nil)
+    }
+
+    @Test(arguments: PolicyEvent.allCases)
+    func eventsVoidPromptsOnScreen(_ event: PolicyEvent) throws {
+        var policy = engine()
+        let prompt = try #require(policy.evaluate(Requests.run(), from: Peers.terminal(), environment: .unlocked).prompt)
+        policy.handle(event)
+        #expect(policy.resolve(prompt, outcome: .approvedForWindow) == .refused(.expired))
+        #expect(policy.resolve(prompt, outcome: .approvedOnce) == .refused(.expired))
+        #expect(policy.activeWindows().isEmpty)
+    }
+
+    @Test func aClockThatGoesBackwardsEndsWindows() throws {
+        let clock = ManualClock()
+        var policy = engine(clock)
+        _ = try openWindow(&policy, Requests.list)
+        clock.advance(-3600)
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked).prompt != nil)
+    }
+
+    // MARK: Revocation and settings
+
+    @Test func revocation() throws {
+        var policy = engine()
+        let run = try openWindow(&policy, Requests.run())
+        let list = try openWindow(&policy, Requests.list)
+        #expect(policy.activeWindows().map(\.id) == [run, list])
+        let revoked = policy.revokeWindow(run)
+        let revokedAgain = policy.revokeWindow(run)
+        #expect(revoked && !revokedAgain)
+        #expect(policy.evaluate(Requests.run(), from: Peers.terminal(), environment: .unlocked).prompt != nil)
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked) == .allow(.window(list)))
+        policy.revokeAllWindows()
+        #expect(policy.activeWindows().isEmpty)
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked).prompt != nil)
+    }
+
+    @Test func activeWindowsDescribeTheirScope() throws {
+        let clock = ManualClock()
+        var policy = engine(clock)
+        let id = try openWindow(&policy, Requests.sshAuth(), from: Peers.ssh)
+        let window = try #require(policy.activeWindows().first)
+        #expect(window.id == id)
+        #expect(window.createdAt == clock.now())
+        #expect(window.expiresAt == clock.now().addingTimeInterval(600))
+        #expect(window.uses == 1)
+        #expect(window.maximumUses == 50)
+        #expect(window.scope == .sshAuthentication(session: OriginClassifier.classify(Peers.ssh).sessionAnchor!, keyFingerprint: "SHA256:key1", hostKeyFingerprint: "SHA256:hostkey1"))
+    }
+
+    @Test func settingsCannotExceedTheDesign() {
+        var settings = PolicySettings()
+        settings.windowLimits[.run] = WindowLimits(duration: 24 * 3600)
+        settings.windowLimits[.sshSign] = WindowLimits(duration: 60, maximumUses: 1000)
+        settings.windowLimits[.metadata] = WindowLimits(duration: 0)
+        #expect(settings.effectiveLimits(for: .run) == WindowLimits(duration: 600))
+        #expect(settings.effectiveLimits(for: .sshSign) == WindowLimits(duration: 60, maximumUses: 50))
+        #expect(settings.effectiveLimits(for: .metadata) == nil)
+        settings.offersWindows = false
+        #expect(WindowKind.allCases.allSatisfy { settings.effectiveLimits(for: $0) == nil })
+    }
+
+    @Test func windowsOffMeansEveryRequestAsks() {
+        var settings = PolicySettings()
+        settings.offersWindows = false
+        var policy = engine(settings: settings)
+        let prompt = policy.evaluate(Requests.run(), from: Peers.terminal(), environment: .unlocked).prompt!
+        #expect(prompt.windowOffer == nil)
+        #expect(policy.resolve(prompt, outcome: .approvedForWindow) == .granted(window: nil))
+        #expect(policy.evaluate(Requests.run(), from: Peers.terminal(), environment: .unlocked).prompt != nil)
+    }
+
+    @Test func shorterSettingsApplyAndEndExistingWindows() throws {
+        let clock = ManualClock()
+        var policy = engine(clock)
+        _ = try openWindow(&policy, Requests.run())
+        var settings = PolicySettings()
+        settings.windowLimits[.run] = WindowLimits(duration: 60)
+        policy.updateSettings(settings)
+        #expect(policy.activeWindows().isEmpty)
+        let id = try openWindow(&policy, Requests.run())
+        clock.advance(59)
+        #expect(policy.evaluate(Requests.run(), from: Peers.terminal(), environment: .unlocked) == .allow(.window(id)))
+        clock.advance(1)
+        #expect(policy.evaluate(Requests.run(), from: Peers.terminal(), environment: .unlocked).prompt != nil)
+    }
+}
+
+@Suite("Rate limits")
+struct RateLimitTests {
+    private func deny(_ policy: inout PolicyEngine, _ outcome: ApprovalOutcome = .denied, from peer: PeerDescription = Peers.terminal()) {
+        let prompt = policy.evaluate(Requests.get, from: peer, environment: .unlocked).prompt!
+        _ = policy.resolve(prompt, outcome: outcome)
+    }
+
+    @Test func threeDenialsBlockTheSessionForFiveMinutes() {
+        let clock = ManualClock()
+        var policy = engine(clock)
+        deny(&policy)
+        clock.advance(20)
+        deny(&policy, .timedOut)
+        clock.advance(20)
+        deny(&policy)
+        let decision = policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked)
+        #expect(decision == .deny(.sessionRateLimited(until: clock.now().addingTimeInterval(300))))
+        #expect(decision.denial?.wireReason == .rateLimited)
+        // Another terminal is unaffected.
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(device: 0x1000004), environment: .unlocked).prompt != nil)
+        // Windows from the blocked session do not bypass the block either.
+        clock.advance(299)
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked).denial != nil)
+        clock.advance(1)
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked).prompt != nil)
+    }
+
+    @Test func denialsSpreadOverMoreThanAMinuteDoNotBlock() {
+        let clock = ManualClock()
+        var policy = engine(clock)
+        for _ in 0..<6 {
+            deny(&policy)
+            clock.advance(31)
+        }
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked).prompt != nil)
+    }
+
+    @Test func cancellationsAndApprovalsDoNotCount() {
+        var policy = engine()
+        for _ in 0..<5 {
+            deny(&policy, .cancelled)
+            deny(&policy, .approvedOnce)
+        }
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked).prompt != nil)
+    }
+
+    @Test func globalCap() {
+        let clock = ManualClock()
+        var policy = engine(clock)
+        for index in 0..<30 {
+            let peer = Peers.terminal(device: UInt32(0x1000100 + index))
+            #expect(policy.evaluate(Requests.list, from: peer, environment: .unlocked).prompt != nil)
+            clock.advance(1)
+        }
+        let decision = policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked)
+        #expect(decision == .deny(.globalRateLimited))
+        // The cap slides: the first request leaves the minute.
+        clock.advance(30)
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked).prompt != nil)
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked) == .deny(.globalRateLimited))
+    }
+
+    /// The design caps requests, not prompts: requests a window covers count too.
+    @Test func windowCoveredRequestsCountTowardTheCap() throws {
+        var policy = engine()
+        let id = try openWindow(&policy, Requests.run())
+        for _ in 0..<29 {
+            #expect(policy.evaluate(Requests.run(), from: Peers.terminal(), environment: .unlocked) == .allow(.window(id)))
+        }
+        #expect(policy.evaluate(Requests.run(), from: Peers.terminal(), environment: .unlocked) == .deny(.globalRateLimited))
+    }
+
+    @Test func refusedOriginsDoNotUseTheCap() {
+        var policy = engine()
+        for _ in 0..<100 {
+            #expect(policy.evaluate(Requests.list, from: Peers.remote, environment: .unlocked).denial != nil)
+            #expect(policy.evaluate(.status, from: Peers.terminal(), environment: .unlocked) == .allow(.noApprovalNeeded))
+        }
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked).prompt != nil)
+    }
+}
+
+@Suite("Policy properties")
+struct PolicyPropertyTests {
+    enum Step {
+        case evaluate(Int, Int, Bool)
+        case resolve(ApprovalOutcome)
+        case event(PolicyEvent)
+        case advance(TimeInterval)
+        case revokeAll
+    }
+
+    static let peers: [PeerDescription] = [Peers.terminal(), Peers.terminal(device: 0x1000004), Peers.ssh, Peers.ide, Peers.remote, Peers.cron, Peers.undetermined]
+
+    static func randomSteps(seed: UInt64, count: Int) -> [Step] {
+        var random = SplitMix64(seed: seed)
+        return (0..<count).map { _ in
+            switch Int.random(in: 0..<20, using: &random) {
+            case 0..<10: .evaluate(Int.random(in: 0..<Requests.all.count, using: &random), Int.random(in: 0..<peers.count, using: &random), Int.random(in: 0..<8, using: &random) == 0)
+            case 10..<15: .resolve(ApprovalOutcome.allCases.randomElement(using: &random)!)
+            case 15: .event(PolicyEvent.allCases.randomElement(using: &random)!)
+            case 16: .revokeAll
+            default: .advance(Double(Int.random(in: 0..<400, using: &random)))
+            }
+        }
+    }
+
+    enum Logged: Equatable {
+        case decision(PolicyDecision)
+        case resolution(ApprovalResolution)
+    }
+
+    /// Runs the steps, checking invariants, and returns every decision.
+    static func run(_ steps: [Step]) -> [Logged] {
+        let clock = ManualClock()
+        var policy = engine(clock)
+        var pending: [(ApprovalPrompt, AccessRequest, PeerDescription)] = []
+        var log: [Logged] = []
+        for step in steps {
+            switch step {
+            case let .evaluate(requestIndex, peerIndex, locked):
+                let request = Requests.all[requestIndex].1
+                let peer = peers[peerIndex]
+                let decision = policy.evaluate(request, from: peer, environment: locked ? .locked : .unlocked)
+                log.append(.decision(decision))
+                let origin = OriginClassifier.classify(peer)
+                switch decision {
+                case .allow(.noApprovalNeeded):
+                    Issue.record("only status and identity listing are free: \(request)")
+                case let .allow(.window(id)):
+                    #expect(!locked, "window used while locked")
+                    #expect(origin.isLocalInteractive)
+                    #expect(Requests.all[requestIndex].2 != nil, "window for a non-windowable request")
+                    let window = policy.activeWindows().first { $0.id == id }
+                    if let window {
+                        #expect(window.scope == PolicyEngine.windowScope(for: request, session: origin.sessionAnchor!))
+                        #expect(clock.now() < window.expiresAt)
+                    }
+                case let .needsApproval(prompt):
+                    #expect(origin.isLocalInteractive)
+                    #expect(prompt.requiresUnlock == locked)
+                    if prompt.windowOffer != nil { #expect(Requests.all[requestIndex].2 != nil) }
+                    pending.append((prompt, request, peer))
+                case .deny, .failOpen, .needsUnlock:
+                    break
+                }
+                if !origin.isLocalInteractive { #expect(decision.denial != nil, "non-local origin not denied") }
+            case let .resolve(outcome):
+                guard !pending.isEmpty else { continue }
+                let (prompt, _, _) = pending.removeFirst()
+                let resolution = policy.resolve(prompt, outcome: outcome)
+                log.append(.resolution(resolution))
+                if case .granted(let id?) = resolution { #expect(prompt.windowOffer != nil && outcome == .approvedForWindow, "\(id)") }
+            case let .event(event):
+                policy.handle(event)
+                #expect(policy.activeWindows().isEmpty)
+            case let .advance(seconds):
+                clock.advance(seconds)
+            case .revokeAll:
+                policy.revokeAllWindows()
+            }
+            for window in policy.activeWindows() {
+                #expect(window.expiresAt.timeIntervalSince(window.createdAt) <= window.scope.kind.ceiling.duration)
+                if let cap = window.maximumUses { #expect(window.uses < cap) }
+            }
+        }
+        return log
+    }
+
+    @Test(arguments: 0..<40)
+    func invariantsHold(_ seed: Int) {
+        _ = Self.run(Self.randomSteps(seed: UInt64(seed), count: 300))
+    }
+
+    @Test func decisionsAreDeterministic() {
+        let steps = Self.randomSteps(seed: 4242, count: 500)
+        #expect(Self.run(steps) == Self.run(steps))
+    }
+}

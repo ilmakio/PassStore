@@ -17,7 +17,12 @@ let package = Package(
     ],
     targets: [
         .target(name: "PassStoreRefs"),
-        .target(name: "PassStoreIPC", dependencies: ["PassStoreRefs"]),
+        .target(
+            name: "PassStoreIPC",
+            dependencies: ["PassStoreRefs"],
+            // `audit_token_to_pid` and friends (peer inspection) live in libbsm.
+            linkerSettings: [.linkedLibrary("bsm")]
+        ),
         .testTarget(name: "PassStoreRefsTests", dependencies: ["PassStoreRefs"]),
         .testTarget(
             name: "PassStoreIPCTests",
@@ -26,3 +31,15 @@ let package = Package(
         ),
     ]
 )
+
+// Access policy: who may get what, when an approval is needed, approval windows, rate limits
+// and the access-log entry model. Pure and clock-injected; it never touches a vault.
+package.products.append(.library(name: "PassStorePolicy", targets: ["PassStorePolicy"]))
+package.targets.append(contentsOf: [
+    .target(name: "PassStorePolicy", dependencies: ["PassStoreIPC"]),
+    .testTarget(
+        name: "PassStorePolicyTests",
+        dependencies: ["PassStorePolicy", "PassStoreIPC"],
+        exclude: ["Golden"]
+    ),
+])
