@@ -2,6 +2,17 @@
 
 All notable changes to PassStore are documented here.
 
+## [Unreleased]
+
+### Fixed
+
+- **After first-time setup, nothing in the window could be clicked.** The sidebar, the list and the
+  detail pane ignored the mouse until PassStore was quit and reopened; only the toolbar and the
+  keyboard worked. On a first launch the window built the lock screen for one frame before swapping
+  it for setup, and the swapped-out lock screen was never fully taken down: its password field
+  stayed in the window, invisible, on top of the vault, and took every click once setup finished.
+  A vault that has not been set up yet now goes straight to setup and never builds the lock screen.
+
 ## [1.4.0] - 2026-08-22
 
 ### Added
