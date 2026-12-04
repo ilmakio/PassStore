@@ -1,4 +1,6 @@
 import Darwin
+import Dispatch
+import Synchronization
 
 /// A passphrase for an encrypted key file, held as bytes this package zeroes when the last
 /// reference goes away. OpenSSH uses the passphrase's bytes as typed (UTF-8 from a terminal),
@@ -63,14 +65,44 @@ public enum OpenSSHPrivateKeyDecryptor {
     public static let maximumRounds: UInt32 = 1024
 
     /// Decrypts `encrypted` with `passphrase`. CPU-bound for tens of milliseconds to seconds,
-    /// so it always runs on the concurrent executor, never on the caller's actor; cancelling
-    /// the calling task stops the key derivation within a few milliseconds.
-    @concurrent
+    /// so it runs on `derivationQueue`, never on the caller's actor and never on Swift's
+    /// cooperative pool; cancelling the calling task stops the key derivation within a few
+    /// milliseconds.
     public static func decrypt(
         _ encrypted: EncryptedOpenSSHPrivateKey,
         passphrase: SSHKeyPassphrase
     ) async throws(SSHKeyDecryptionError) -> (key: SSHPrivateKey, comment: [UInt8]) {
-        try decryptSynchronously(encrypted, passphrase: passphrase, shouldCancel: { Task.isCancelled })
+        let cancellation = CancellationFlag()
+        let result = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                derivationQueue.async {
+                    continuation.resume(returning: Result { () throws(SSHKeyDecryptionError) in
+                        try decryptSynchronously(encrypted, passphrase: passphrase, shouldCancel: { cancellation.isSet })
+                    })
+                }
+            }
+        } onCancel: {
+            cancellation.set()
+        }
+        return try result.get()
+    }
+
+    /// Where key derivations run: GCD worker threads, outside Swift's cooperative pool.
+    ///
+    /// A derivation holds its thread for up to seconds without ever suspending. The pool has
+    /// one thread per core, and everything async in the process shares it (an agent or
+    /// terminal-access server answering clients included), so a few concurrent derivations on
+    /// it could leave nothing to answer with. Off the pool they only compete for CPU time,
+    /// which the scheduler shares.
+    static let derivationQueue = DispatchQueue(
+        label: "SSHAgentCore.key-derivation", qos: .userInitiated, attributes: .concurrent
+    )
+
+    /// Set from a task's cancellation handler, polled by a derivation on another thread.
+    private final class CancellationFlag: Sendable {
+        private let value = Atomic<Bool>(false)
+        var isSet: Bool { value.load(ordering: .relaxed) }
+        func set() { value.store(true, ordering: .relaxed) }
     }
 
     static func decryptSynchronously(
