@@ -61,7 +61,7 @@ private struct SettingsUnavailablePlaceholder: View {
                 .buttonStyle(VaultButtonStyle(.primary))
                 .accessibilityIdentifier("settings-unavailable-open-main-window")
         }
-        .frame(minWidth: 560, idealWidth: 720, maxWidth: 1200, minHeight: 420, idealHeight: 600, maxHeight: 1000)
+        .frame(minWidth: 520, idealWidth: 580, maxWidth: 1200, minHeight: 480, idealHeight: 720, maxHeight: 1400)
         .accessibilityIdentifier("settings-unavailable")
     }
 }

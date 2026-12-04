@@ -47,17 +47,6 @@ struct PassStoreCommands: Commands {
         }
     }
 
-    private var settingsCommand: some Commands {
-        CommandGroup(replacing: .appSettings) {
-            Button {
-                viewModel.presentSettings()
-            } label: {
-                Label("Settings…", systemImage: "gearshape")
-            }
-            .keyboardShortcut(",", modifiers: [.command])
-        }
-    }
-
     // MARK: - File
 
     /// Replaces the whole New group rather than appending to it.
@@ -340,7 +329,6 @@ struct PassStoreCommands: Commands {
 
     private var vaultMenu: some Commands {
         Group {
-            settingsCommand
 
             CommandMenu("Vault") {
                 Button {

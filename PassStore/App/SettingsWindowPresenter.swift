@@ -109,6 +109,9 @@ enum SettingsWindowPresenter {
         // Nothing about Settings is worth bringing back on the next launch, and the vault is
         // locked then anyway.
         window.isRestorable = false
+        // SwiftUI's Settings scene gives its window no resize handle, even with flexible content;
+        // the panes are long lists, so let the user make it taller (or wider).
+        window.styleMask.insert(.resizable)
         // Shown by some path other than `present()` — SwiftUI's own — still must not leave a
         // menu-bar-only app without a Dock icon to come back to it by. Never downgrades: the
         // window may not count as visible yet.
