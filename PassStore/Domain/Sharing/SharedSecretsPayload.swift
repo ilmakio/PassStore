@@ -35,15 +35,33 @@ nonisolated struct SharedSecretsPayload: Codable, Sendable {
     /// - master password history and private sidebar orderings (they can name clients);
     /// - per-item change history, dismissed health warnings, last-access time, trash state;
     /// - every field's previous values (old secrets the recipient was never given);
-    /// - linked file references (a path and bookmark on the sender's disk).
+    /// - linked file references (a path and bookmark on the sender's disk);
+    /// - a workspace's notes and linked folder (the same kind of path and bookmark).
     static func sanitized(_ snapshot: VaultSnapshot) -> VaultSnapshot {
         VaultSnapshot(
-            workspaces: snapshot.workspaces,
+            workspaces: snapshot.workspaces.map(sanitized),
             items: snapshot.items.map(sanitized),
             customTemplates: snapshot.customTemplates,
             masterPasswordHistory: [],
             privateSidebarTagsOrder: [],
             privateSidebarEnvironmentsOrder: []
+        )
+    }
+
+    /// A workspace travels only so the recipient can file the items in it.
+    private static func sanitized(_ workspace: WorkspaceSnapshot) -> WorkspaceSnapshot {
+        WorkspaceSnapshot(
+            id: workspace.id,
+            name: workspace.name,
+            icon: workspace.icon,
+            colorHex: workspace.colorHex,
+            notes: "",
+            isArchived: workspace.isArchived,
+            createdAt: workspace.createdAt,
+            updatedAt: workspace.updatedAt,
+            sortOrder: workspace.sortOrder,
+            environments: workspace.environments,
+            linkedFolder: nil
         )
     }
 

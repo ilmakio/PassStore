@@ -372,7 +372,8 @@ extension VaultSnapshot {
               customTemplates.count <= 10_000,
               masterPasswordHistory.count <= 10_000,
               (privateSidebarTagsOrder?.count ?? 0) <= 500,
-              (privateSidebarEnvironmentsOrder?.count ?? 0) <= 500 else {
+              (privateSidebarEnvironmentsOrder?.count ?? 0) <= 500,
+              (sharing?.contacts.count ?? 0) <= VaultSharingState.maximumContacts else {
             throw VaultCryptoError.vaultContentsTooLarge
         }
 
@@ -413,6 +414,8 @@ final class VaultMemoryStore {
     /// Newest-first record of master password changes. Kept here rather than in `VaultMetadata`
     /// because the metadata file is written unencrypted.
     var masterPasswordHistory: [MasterPasswordChangeEntry] = []
+    /// This vault's sharing identity and contacts. Nil until sharing is first used.
+    var sharing: VaultSharingState?
     private let builtInTemplates: [SecretFieldTemplateEntity]
     private var persistHandler: (() throws -> Void)?
 
@@ -515,6 +518,8 @@ final class VaultMemoryStore {
         items = []
         customTemplates = []
         masterPasswordHistory = []
+        // The identity's private keys and the contact list go with everything else.
+        sharing = nil
         persistHandler = nil
     }
 
@@ -724,7 +729,9 @@ final class VaultMemoryStore {
             workspaces: workspaceSnapshots,
             items: itemSnapshots,
             customTemplates: templateSnapshots,
-            masterPasswordHistory: masterPasswordHistory
+            masterPasswordHistory: masterPasswordHistory,
+            // Nil rather than an empty state, so a vault that never used sharing encodes as before.
+            sharing: sharing?.isEmpty == false ? sharing : nil
         )
     }
 
@@ -906,6 +913,7 @@ final class VaultMemoryStore {
             snapshot.masterPasswordHistory,
             namespace: "master-password-history"
         )
+        sharing = snapshot.sharing
 
         for workspace in workspaces {
             workspace.items = items

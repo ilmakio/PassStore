@@ -140,6 +140,12 @@ struct AppView: View {
                 EnvironmentMatrixSheet(viewModel: viewModel, workspaceID: workspaceID)
             case .copyToEnvironment:
                 CopyToEnvironmentSheet(viewModel: viewModel)
+            case .shareItems:
+                ShareItemsSheet(viewModel: viewModel)
+            case .openSharedSecrets:
+                OpenSharedSecretsSheet(viewModel: viewModel)
+            case .sharedSecretsPreview:
+                SharedSecretsPreviewSheet(viewModel: viewModel)
             }
         }
         .sheet(isPresented: $viewModel.isSettingsPresented) {
@@ -1330,6 +1336,9 @@ private struct ItemRow: View {
                 viewModel.copyConnectionString(for: item)
             }
         }
+        Button("Share with…", systemImage: "paperplane") {
+            viewModel.sharing.beginShare(itemIDs: [item.id])
+        }
         Divider()
         Button("Item History…", systemImage: "clock.arrow.circlepath") {
             viewModel.select(item)
@@ -1396,6 +1405,9 @@ private struct ItemRow: View {
         }
         Button("Copy All as JSON", systemImage: "curlybraces") {
             viewModel.bulkCopyJSON()
+        }
+        Button("Share \(count) Items with…", systemImage: "paperplane") {
+            viewModel.sharing.beginShare(itemIDs: Array(viewModel.multiSelectedIDs))
         }
         Divider()
         Button("Duplicate \(count) Items", systemImage: "plus.square.on.square") {

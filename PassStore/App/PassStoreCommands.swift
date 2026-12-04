@@ -389,6 +389,22 @@ struct PassStoreCommands: Commands {
                 Divider()
 
                 Button {
+                    viewModel.sharing.beginShareOfSelection()
+                } label: {
+                    Label("Share with…", systemImage: "paperplane")
+                }
+                .disabled(isLocked || !viewModel.sharing.canShareSelection)
+
+                Button {
+                    viewModel.sharing.beginOpenSharedSecrets()
+                } label: {
+                    Label("Open Shared Secrets…", systemImage: "tray.and.arrow.down")
+                }
+                .disabled(isLocked)
+
+                Divider()
+
+                Button {
                     guard let item = viewModel.selectedItem else { return }
                     viewModel.activeSheet = .itemHistory(item.id)
                 } label: {
