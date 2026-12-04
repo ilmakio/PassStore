@@ -487,7 +487,7 @@ struct MasterPasswordRotationTests {
 
 /// Refuses to change the mode of a directory, as a folder on a volume that does not support it
 /// would.
-private final class ChmodRefusingFileSystem: PosixVaultFileSystem {
+private final class ChmodRefusingFileSystem: PosixVaultFileSystem, @unchecked Sendable {
     override func setPermissions(_ permissions: mode_t, at url: URL) throws {
         if isDirectory(at: url) {
             throw RotationTestFailure.expected
