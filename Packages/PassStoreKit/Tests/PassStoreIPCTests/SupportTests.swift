@@ -133,7 +133,8 @@ struct ScanUploadTests {
         let blobs = try accumulator.finish()
         #expect(blobs.map(\.path) == ["a", "b"])
         #expect(blobs.map(\.data.count) == [5, 1])
-        #expect(accumulator.totalLength == 6)
+        // Data, plus each chunk's path and fixed overhead.
+        #expect(accumulator.totalLength == 6 + 3 * (1 + ScanLimits.chunkOverhead))
     }
 
     @Test func enforcesTheLimits() throws {
@@ -147,15 +148,51 @@ struct ScanUploadTests {
         #expect(throws: ScanUploadError.blobTooLarge(path: "big")) { try blob.add(chunk("big", 1, last: true)) }
 
         var total = ScanUploadAccumulator()
-        let perBlob = ScanLimits.maximumBlobLength / ScanLimits.maximumChunkLength
-        let blobs = ScanLimits.maximumTotalLength / ScanLimits.maximumBlobLength
-        for index in 0..<blobs {
-            for part in 0..<perBlob {
-                try total.add(chunk("f\(index)", ScanLimits.maximumChunkLength, last: part == perBlob - 1))
+        var accepted = 0
+        do {
+            while true {
+                try total.add(chunk("f\(accepted)", ScanLimits.maximumChunkLength, last: true))
+                accepted += 1
             }
+        } catch {
+            #expect(error == .totalTooLarge)
         }
-        #expect(total.totalLength == ScanLimits.maximumTotalLength)
-        #expect(throws: ScanUploadError.totalTooLarge) { try total.add(chunk("one-more", 1, last: true)) }
+        #expect(accepted < ScanLimits.maximumTotalLength / ScanLimits.maximumChunkLength)
+        #expect(total.totalLength <= ScanLimits.maximumTotalLength)
+    }
+
+    /// Empty chunks and long paths used to cost nothing, so a client could make the app hold
+    /// gigabytes of paths before any policy check.
+    @Test func emptyChunksAndPathsCountTowardTheTotal() throws {
+        var accumulator = ScanUploadAccumulator()
+        let longPath = String(repeating: "p", count: 4000)
+        var accepted = 0
+        do {
+            while true {
+                try accumulator.add(ScanChunk(path: "\(accepted)/" + longPath, data: Data(), last: true))
+                accepted += 1
+            }
+        } catch {
+            #expect(error == .totalTooLarge)
+        }
+        // About 32 MiB / (4 KB path + overhead): a few thousand, not hundreds of thousands.
+        #expect(accepted <= ScanLimits.maximumTotalLength / (longPath.utf8.count + ScanLimits.chunkOverhead))
+        #expect(accumulator.totalLength <= ScanLimits.maximumTotalLength)
+
+        var repeated = ScanUploadAccumulator()
+        do {
+            while true { try repeated.add(ScanChunk(path: "a", data: Data(), last: false)) }
+        } catch {
+            #expect(error == .totalTooLarge)
+        }
+    }
+
+    @Test func theNumberOfFilesIsCapped() throws {
+        var accumulator = ScanUploadAccumulator()
+        for index in 0..<ScanLimits.maximumBlobCount {
+            try accumulator.add(ScanChunk(path: "\(index)", data: Data(), last: true))
+        }
+        #expect(throws: ScanUploadError.tooManyBlobs) { try accumulator.add(ScanChunk(path: "one-more", data: Data(), last: true)) }
     }
 
     @Test func rejectsOutOfSequenceChunks() throws {

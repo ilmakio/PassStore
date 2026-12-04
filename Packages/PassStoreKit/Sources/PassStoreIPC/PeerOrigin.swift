@@ -31,10 +31,39 @@ public struct OriginIndicator: Hashable, Codable, Sendable {
     public var pid: pid_t
     /// The executable path, or `nil` for "launchd with no terminal and no app".
     public var executablePath: String?
+    /// For a headless classification: why no app counts.
+    public var cause: HeadlessCause?
 
-    public init(pid: pid_t, executablePath: String?) {
+    public init(pid: pid_t, executablePath: String?, cause: HeadlessCause? = nil) {
         self.pid = pid
         self.executablePath = executablePath
+        self.cause = cause
+    }
+}
+
+/// Why a request without a scheduler in its lineage is still headless.
+public enum HeadlessCause: String, Hashable, Codable, Sendable {
+    /// No running GUI app above the requester (a launchd job, a detached tmux or screen
+    /// server, iTerm2's session-restoration server).
+    case noRunningApplication
+    /// An app ancestor whose signature does not chain to Apple or a developer team (unsigned,
+    /// ad-hoc: a fake `.app`, a self-built terminal).
+    case unverifiedApplication
+    /// An app ancestor that is an interpreter (`Python.app`, an app binary run as Node).
+    case interpreter
+    /// A helper app between the requester and the GUI app is signed by someone else.
+    case foreignHelper
+}
+
+/// The verified GUI app a session belongs to: rate limits and connection caps also apply per
+/// app, because a new pty (`script`) makes a new terminal session.
+public struct ApplicationProcess: Hashable, Codable, Sendable {
+    public var pid: pid_t
+    public var startTime: ProcessStartTime
+
+    public init(pid: pid_t, startTime: ProcessStartTime) {
+        self.pid = pid
+        self.startTime = startTime
     }
 }
 
@@ -50,15 +79,18 @@ public struct SessionAnchor: Hashable, Codable, Sendable {
     public var kind: Kind
     public var pid: pid_t
     public var startTime: ProcessStartTime
-    /// The nearest ancestor that is an app's main executable (the terminal emulator for a
-    /// terminal session). `nil` for a terminal with no app above it, such as a tmux server.
+    /// The running GUI app the session belongs to (the terminal emulator for a terminal
+    /// session).
     public var applicationPath: String?
+    /// That app's process, when known.
+    public var application: ApplicationProcess?
 
-    public init(kind: Kind, pid: pid_t, startTime: ProcessStartTime, applicationPath: String?) {
+    public init(kind: Kind, pid: pid_t, startTime: ProcessStartTime, applicationPath: String?, application: ApplicationProcess? = nil) {
         self.kind = kind
         self.pid = pid
         self.startTime = startTime
         self.applicationPath = applicationPath
+        self.application = application
     }
 }
 
@@ -70,9 +102,22 @@ public struct SessionAnchor: Hashable, Codable, Sendable {
 /// 2. `cron` or `atrun` in the lineage is `.headless`.
 /// 3. If any path in the lineage (other than pid 1's) is unknown, or the chain does not reach launchd, the cases
 ///    above cannot be ruled out: `.undetermined`.
-/// 4. A requester with a controlling terminal is `.terminal`.
-/// 5. Without one, the nearest ancestor that is an app's main executable makes it
-///    `.application`; otherwise it is `.headless` (launchd with neither).
+/// 4. Walking up, every ancestor that is an app's main executable must be a *verified* app
+///    (signature, read by pid between two start-time reads, chaining to Apple or a developer
+///    team) and must not be an interpreter (`Python.app`, a Node or Ruby binary in a bundle).
+///    The first one that is *running as a regular GUI app* — registered with the app registry
+///    from its own bundle, launched when the process started — is the app the request comes
+///    from; helper apps below it must be signed by the same team (or all by Apple). No such
+///    app is `.headless`: a path that looks like `X.app/Contents/MacOS/X` proves nothing, an
+///    app's binary run as a tool (`ELECTRON_RUN_AS_NODE`) is not the app, and a terminal proves
+///    nothing either: `script` gives any background job a pty.
+/// 5. With a controlling terminal it is `.terminal`, otherwise `.application`.
+///
+/// What still cannot be told apart: anything a running GUI app starts (a shell in Terminal, a
+/// task or an extension in an IDE) is attributed to that app; the prompt shows the whole chain.
+///
+/// Consequence: a shell whose ancestry reaches launchd without a running GUI app (a detached
+/// tmux or screen server, a launchd job, `script` run by a cron job) is denied.
 ///
 /// The requester's own path never counts as an app: the `passstore` tool itself lives inside
 /// `PassStore.app`. Only `<name>.app/Contents/MacOS/<executable>` counts as an app, so helpers
@@ -118,10 +163,13 @@ public enum OriginClassifier {
             return .undetermined(peer.terminal.failure ?? peer.startTime.failure)
         }
 
-        let nearestApp = peer.ancestors.first { ancestor in
-            ancestor.executablePath.value.map(isApplicationMainExecutable) ?? false
+        let gui: AncestorProcess
+        switch runningApplication(of: peer) {
+        case let .found(found): gui = found
+        case let .none(indicator): return .headless(indicator)
         }
-        let appPath = nearestApp?.executablePath.value
+        guard let appPath = gui.executablePath.value else { return .headless(OriginIndicator(pid: gui.pid, executablePath: nil, cause: .noRunningApplication)) }
+        let appProcess = ApplicationProcess(pid: gui.pid, startTime: gui.startTime)
 
         if let device = terminal.device {
             // The top-most consecutive ancestor on the same terminal (usually `login` or the
@@ -133,13 +181,66 @@ public enum OriginClassifier {
                 anchorPID = ancestor.pid
                 anchorStart = ancestor.startTime
             }
-            return .terminal(SessionAnchor(kind: .terminal(device: device), pid: anchorPID, startTime: anchorStart, applicationPath: appPath))
+            return .terminal(SessionAnchor(
+                kind: .terminal(device: device), pid: anchorPID, startTime: anchorStart, applicationPath: appPath, application: appProcess
+            ))
         }
 
-        guard let nearestApp, let appPath else {
-            return .headless(OriginIndicator(pid: 1, executablePath: nil))
+        return .application(SessionAnchor(
+            kind: .application(path: appPath), pid: gui.pid, startTime: gui.startTime, applicationPath: appPath, application: appProcess
+        ))
+    }
+
+    /// Executables that run scripts: an app bundle around one is not an app the person uses.
+    public static let interpreterNames: Set<String> = [
+        "python", "python2", "python3", "pythonw", "node", "nodejs", "deno", "bun", "ruby", "perl", "php", "lua",
+        "osascript", "tclsh", "wish", "java", "sh", "bash", "zsh", "dash", "fish",
+    ]
+
+    public static func isInterpreter(_ path: String) -> Bool {
+        let name = fileName(path).lowercased()
+        if interpreterNames.contains(name) { return true }
+        if name.hasPrefix("python") { return true }
+        guard let bundle = applicationBundle(ofMainExecutable: path) else { return false }
+        return fileName(bundle).lowercased().hasPrefix("python")
+    }
+
+    /// The running GUI app above the requester (rule 4), or why there is none.
+    enum RunningApplicationSearch {
+        case found(AncestorProcess)
+        case none(OriginIndicator)
+    }
+
+    static func runningApplication(of peer: PeerDescription) -> RunningApplicationSearch {
+        var helpers: [AncestorProcess] = []
+        for ancestor in peer.ancestors {
+            guard let path = ancestor.executablePath.value, isApplicationMainExecutable(path) else { continue }
+            guard ancestor.isVerifiedApplication else {
+                return .none(OriginIndicator(pid: ancestor.pid, executablePath: path, cause: .unverifiedApplication))
+            }
+            if isInterpreter(path) {
+                return .none(OriginIndicator(pid: ancestor.pid, executablePath: path, cause: .interpreter))
+            }
+            guard ancestor.isRunningGUIApplication else {
+                helpers.append(ancestor)
+                continue
+            }
+            for helper in helpers where !sameSigner(helper, ancestor) {
+                return .none(OriginIndicator(pid: helper.pid, executablePath: helper.executablePath.value, cause: .foreignHelper))
+            }
+            return .found(ancestor)
         }
-        return .application(SessionAnchor(kind: .application(path: appPath), pid: nearestApp.pid, startTime: nearestApp.startTime, applicationPath: appPath))
+        let last = helpers.last
+        return .none(OriginIndicator(pid: last?.pid ?? 1, executablePath: last?.executablePath.value, cause: .noRunningApplication))
+    }
+
+    static func sameSigner(_ a: AncestorProcess, _ b: AncestorProcess) -> Bool {
+        guard let first = a.codeIdentity.value, let second = b.codeIdentity.value else { return false }
+        switch (first.anchor, second.anchor) {
+        case (.apple, .apple): return true
+        case (.developerTeam, .developerTeam): return first.teamIdentifier != nil && first.teamIdentifier == second.teamIdentifier
+        default: return false
+        }
     }
 
     /// `…/<name>.app/Contents/MacOS/<executable>`.

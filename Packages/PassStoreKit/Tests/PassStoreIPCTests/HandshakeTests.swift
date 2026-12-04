@@ -123,6 +123,6 @@ struct HandshakeTests {
             Issue.record("this build must accept its own tool")
             return
         }
-        #expect(Handshake.evaluate(reply, for: clientHello) == .compatible(proto: 1, capabilities: [], warning: nil))
+        #expect(Handshake.evaluate(reply, for: clientHello) == .compatible(proto: 2, capabilities: [], warning: nil))
     }
 }

@@ -97,6 +97,50 @@ struct PeerCodeSigningSystemTests {
     }
 }
 
+extension PeerCodeSigningSystemTests {
+    /// Release builds add `releaseDistributionClause`: a debuggable (`get-task-allow`) or
+    /// non-Developer-ID build of the tool is refused even if the rest matches.
+    @Test func theReleaseClauseRefusesDebuggableAndNonDeveloperIDBuilds() throws {
+        let socket = try TemporarySocket()
+        defer { socket.close() }
+        #if arch(arm64)
+        let architecture = "arm64e"
+        #else
+        let architecture = "x86_64"
+        #endif
+        let entitlements = socket.directory + "/e.plist"
+        try Data("""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>
+        """.utf8).write(to: URL(fileURLWithPath: entitlements))
+        defer { unlink(entitlements) }
+
+        for debuggable in [false, true] {
+            let copy = socket.directory + "/probe-\(debuggable)"
+            defer { unlink(copy) }
+            try #require(run("/usr/bin/lipo", ["/usr/bin/nc", "-thin", architecture, "-output", copy]) == 0)
+            let sign = ["--sign", "-", "--force", "--identifier", "dev.example.passstore-probe"]
+                + (debuggable ? ["--entitlements", entitlements] : []) + [copy]
+            try #require(run("/usr/bin/codesign", sign) == 0)
+
+            let child = try Child(copy, ["-U", socket.path])
+            defer { child.stop() }
+            let connection = try socket.accept()
+            defer { close(connection) }
+            let token = try PeerAuditToken.ofPeer(socket: connection)
+            let pin = try DevelopmentPin.ofCode(atPath: copy)
+            let pinned = PeerCodeRequirement.developmentCDHash(pin.cdhash).requirementText
+            let noTaskAllow = pinned + " and !(entitlement[\"com.apple.security.get-task-allow\"] exists)"
+
+            #expect(CodeSigning.check(token, satisfiesRequirementText: pinned) == .satisfied)
+            #expect((CodeSigning.check(token, satisfiesRequirementText: noTaskAllow) == .satisfied) == !debuggable)
+            // Ad-hoc is not Developer ID, whatever else matches.
+            #expect(CodeSigning.check(token, satisfiesRequirementText: pinned + " and " + PeerCodeRequirement.releaseDistributionClause) != .satisfied)
+        }
+    }
+}
+
 private func run(_ executable: String, _ arguments: [String]) throws -> Int32 {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: executable)

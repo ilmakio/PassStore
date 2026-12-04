@@ -61,4 +61,56 @@ struct SecretScanBlobTests {
         #expect(report.isClean)
         #expect(report.filesScanned == 1)
     }
+
+    // MARK: N6: work is bytes × secrets, reported and cancellable
+
+    @Test func workIsCountedInBytesTimesSecretsNotLines() {
+        let longLine = Data(repeating: UInt8(ascii: "a"), count: 1_000_000)
+        let shortLines = Data(String(repeating: "abcdefghij\n", count: 1_000).utf8)
+        // One line without breaks costs its full length, per secret.
+        #expect(SecretScanner.workUnits(of: longLine, needleCount: 200) == 1_000_000 * 200)
+        // Short lines cost at least the per-line minimum.
+        #expect(SecretScanner.workUnits(of: shortLines, needleCount: 200) == 1_000 * SecretScanner.minimumLineCost * 200)
+        // The default bound: eight 4 MiB blobs without line breaks against 200 secrets (the
+        // reviewer's 112-second case) are far over it.
+        let reviewerCase = 8 * SecretScanner.maximumFileBytes * 200
+        #expect(reviewerCase > 4_000_000_000)
+    }
+
+    @Test func theScanReportsAllItsWorkToTheCounter() {
+        let data = Data((String(repeating: "x", count: 300_000) + "\nKEY=example-api-key-not-real-0001\n").utf8)
+        var reported = 0
+        let report = SecretScanner.scan(
+            blobs: [SecretScanBlob(path: "a", data: data)], needles: Self.needles,
+            progress: { reported += $0; return true }
+        )
+        #expect(reported == SecretScanner.workUnits(of: data, needleCount: Self.needles.count))
+        #expect(report.findings.count == 1)
+    }
+
+    /// Cancellation latency in work units, not seconds: once the counter says stop, the scan
+    /// stops within one report (after one secret on a long line, or 64 KiB of short ones).
+    @Test func aStopIsHonouredWithinOneReport() {
+        let line = Data(repeating: UInt8(ascii: "a"), count: 2_000_000)
+        let blobs = (0..<4).map { SecretScanBlob(path: "f\($0)", data: line) }
+        let stopAfter = 3_000_000
+        var reported = 0
+        var largestReport = 0
+        let report = SecretScanner.scan(blobs: blobs, needles: Self.needles, progress: { units in
+            reported += units
+            largestReport = max(largestReport, units)
+            return reported < stopAfter
+        })
+        #expect(report.wasTruncated)
+        #expect(reported - stopAfter < largestReport)
+        #expect(largestReport <= max(65_536, line.count))
+        #expect(reported < SecretScanner.workUnits(of: line, needleCount: Self.needles.count) * blobs.count)
+    }
+
+    /// Raw-byte matching: a line break inside a CRLF file splits the line as a person reads it.
+    @Test func crlfFilesAreSplitIntoLines() {
+        let data = Data("first\r\nKEY=example-api-key-not-real-0001\r\n".utf8)
+        let report = SecretScanner.scan(blobs: [SecretScanBlob(path: "w.env", data: data)], needles: Self.needles)
+        #expect(report.findings.map(\.line) == [2])
+    }
 }

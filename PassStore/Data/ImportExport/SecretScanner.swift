@@ -243,13 +243,15 @@ nonisolated enum SecretScanner {
             guard filesScanned < maximumFilesScanned else { truncated = true; break }
             filesScanned += 1
 
-            guard let contents = readTextFile(at: url) else { continue }
+            guard let contents = readTextData(at: url) else { continue }
             findings += Self.findings(
                 in: contents,
                 relativePath: Self.relativePath(of: url, under: rootPath),
                 absolutePath: url.standardizedFileURL.path,
-                needles: needles
-            )
+                needles: Self.needleBytes(needles),
+                needleInfo: needles,
+                progress: { _ in !isCancelled() }
+            ) ?? []
         }
 
         return SecretScanReport(
@@ -266,14 +268,18 @@ nonisolated enum SecretScanner {
     /// A NUL byte in the first block is the same test `grep` uses, and for the same reason: a
     /// binary that happens to contain the bytes of a secret is not a leak anybody can act on.
     static func readTextFile(at url: URL) -> String? {
+        readTextData(at: url).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    static func readTextData(at url: URL) -> Data? {
         guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else { return nil }
-        return textContents(of: data)
+        return isText(data) ? data : nil
     }
 
     /// The text test both scans share: no NUL in the first block, valid UTF-8.
-    static func textContents(of data: Data) -> String? {
-        guard !data.prefix(8_000).contains(0) else { return nil }
-        return String(data: data, encoding: .utf8)
+    static func isText(_ data: Data) -> Bool {
+        guard !data.prefix(8_000).contains(0) else { return false }
+        return String(data: data, encoding: .utf8) != nil
     }
 
     /// Scans contents handed over in memory — the staged blobs `passstore scan --staged` reads
@@ -281,20 +287,37 @@ nonisolated enum SecretScanner {
     /// same binary test, the same line matching. Nothing touches the file system; `path` is only
     /// a label, reported as both the relative and the absolute path.
     ///
-    /// What to do when the vault is locked (fail open or strict) is the caller's concern.
-    static func scan(blobs: [SecretScanBlob], needles: [SecretScanNeedle]) -> SecretScanReport {
+    /// What to do when the vault is locked (fail open or strict) is the caller's concern, and so
+    /// is running it off the main actor and bounding it (`workUnits`). `progress` is told the
+    /// work done (in `workUnits`' units) after every secret on a long line and at least every
+    /// 64 KiB of short lines; returning false stops the scan, as does `isCancelled`.
+    static func scan(
+        blobs: [SecretScanBlob],
+        needles: [SecretScanNeedle],
+        isCancelled: () -> Bool = { false },
+        progress: (Int) -> Bool = { _ in true }
+    ) -> SecretScanReport {
         guard !needles.isEmpty else {
             return SecretScanReport(root: "", findings: [], filesScanned: 0, secretsChecked: 0, wasTruncated: false)
         }
+        let bytes = needleBytes(needles)
         var findings: [SecretScanFinding] = []
         var filesScanned = 0
         var truncated = false
         for blob in blobs {
+            if isCancelled() { truncated = true; break }
             guard blob.data.count <= maximumFileBytes else { continue }
             guard filesScanned < maximumFilesScanned else { truncated = true; break }
             filesScanned += 1
-            guard let contents = textContents(of: blob.data) else { continue }
-            findings += Self.findings(in: contents, relativePath: blob.path, absolutePath: blob.path, needles: needles)
+            guard isText(blob.data) else { continue }
+            guard let found = Self.findings(
+                in: blob.data, relativePath: blob.path, absolutePath: blob.path,
+                needles: bytes, needleInfo: needles, progress: { isCancelled() ? false : progress($0) }
+            ) else {
+                truncated = true
+                break
+            }
+            findings += found
         }
         return SecretScanReport(
             root: "",
@@ -305,32 +328,97 @@ nonisolated enum SecretScanner {
         )
     }
 
-    /// Every line of `contents` that contains one of `needles`.
-    private static func findings(
-        in contents: String,
-        relativePath: String,
-        absolutePath: String,
-        needles: [SecretScanNeedle]
-    ) -> [SecretScanFinding] {
-        var findings: [SecretScanFinding] = []
-        for (index, line) in contents.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
-            guard line.count >= minimumNeedleLength else { continue }
-            let haystack = String(line)
-            for needle in needles where haystack.contains(needle.value) {
-                findings.append(
-                    SecretScanFinding(
-                        itemID: needle.itemID,
-                        itemTitle: needle.itemTitle,
-                        fieldKey: needle.fieldKey,
-                        fieldLabel: needle.fieldLabel,
-                        relativePath: relativePath,
-                        absolutePath: absolutePath,
-                        line: index + 1
-                    )
-                )
+    /// The least a line counts for in `workUnits`, whatever its length: the per-line cost.
+    static let minimumLineCost = 16
+
+    /// The work a scan of `data` costs: for every line long enough to hold a secret, its
+    /// length (at least `minimumLineCost`) times the number of secrets. Bytes × secrets, not
+    /// lines: one 4 MiB line costs as much as 4 MiB of short lines.
+    static func workUnits(of data: Data, needleCount: Int) -> Int {
+        guard needleCount > 0 else { return 0 }
+        var total = 0
+        forEachLine(in: data) { _, _, length in
+            if length >= minimumNeedleLength { total += max(length, minimumLineCost) * needleCount }
+            return true
+        }
+        return total
+    }
+
+    /// Lines in `data` as the matching splits them (line feeds plus one).
+    static func lineCount(of data: Data) -> Int {
+        var count = 0
+        forEachLine(in: data) { _, _, _ in
+            count += 1
+            return true
+        }
+        return count
+    }
+
+    private static func needleBytes(_ needles: [SecretScanNeedle]) -> [[UInt8]] {
+        needles.map { Array($0.value.utf8) }
+    }
+
+    /// Calls `body` with each line's 0-based index, start offset and length (without the line
+    /// feed). Stops when it returns false.
+    private static func forEachLine(in data: Data, _ body: (Int, Int, Int) -> Bool) {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { _ = body(0, 0, 0); return }
+            var start = 0
+            var index = 0
+            while true {
+                let remaining = raw.count - start
+                let feed = remaining > 0 ? memchr(base + start, 0x0A, remaining) : nil
+                let end = feed.map { UnsafeRawPointer($0) - base } ?? raw.count
+                guard body(index, start, end - start) else { return }
+                guard feed != nil else { return }
+                start = end + 1
+                index += 1
             }
         }
-        return findings
+    }
+
+    /// Every line of `contents` that contains one of `needles`, matched on raw UTF-8 bytes.
+    /// Nil when `progress` asked to stop.
+    private static func findings(
+        in contents: Data,
+        relativePath: String,
+        absolutePath: String,
+        needles: [[UInt8]],
+        needleInfo: [SecretScanNeedle],
+        progress: (Int) -> Bool
+    ) -> [SecretScanFinding]? {
+        var findings: [SecretScanFinding] = []
+        var pending = 0
+        var stopped = false
+        contents.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            forEachLine(in: contents) { index, start, length in
+                guard length >= minimumNeedleLength else { return true }
+                let line = base + start
+                let cost = max(length, minimumLineCost)
+                for (offset, needle) in needles.enumerated() {
+                    let hit = needle.withUnsafeBytes { bytes in
+                        memmem(line, length, bytes.baseAddress!, bytes.count) != nil
+                    }
+                    if hit {
+                        let info = needleInfo[offset]
+                        findings.append(SecretScanFinding(
+                            itemID: info.itemID, itemTitle: info.itemTitle, fieldKey: info.fieldKey, fieldLabel: info.fieldLabel,
+                            relativePath: relativePath, absolutePath: absolutePath, line: index + 1
+                        ))
+                    }
+                    pending += cost
+                    // Report after each secret on a long line, every 64 KiB of short ones.
+                    if pending >= 65_536 {
+                        guard progress(pending) else { stopped = true; return false }
+                        pending = 0
+                    }
+                }
+                return true
+            }
+        }
+        if !stopped, pending > 0, !progress(pending) { stopped = true }
+        return stopped ? nil : findings
     }
 
     private static func sorted(_ findings: [SecretScanFinding]) -> [SecretScanFinding] {
