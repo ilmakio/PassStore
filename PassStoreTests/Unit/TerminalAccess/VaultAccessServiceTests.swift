@@ -10,7 +10,7 @@ import Testing
 @Suite(.serialized)
 struct VaultAccessServiceTests {
     // Obviously fake values: tests never hold real secrets.
-    static let apiKey = "example-api-key-not-real-0001"
+    nonisolated static let apiKey = "example-api-key-not-real-0001"
     static let databaseURL = "postgres://example.invalid/not-a-real-db"
     static let seed = "JBSWY3DPEHPK3PXP"
 
@@ -108,11 +108,11 @@ struct VaultAccessServiceTests {
         }
     }
 
-    static func get(_ item: String, field: String? = nil, environment: String? = "Prod") -> IPCRequest {
+    nonisolated static func get(_ item: String, field: String? = nil, environment: String? = "Prod") -> IPCRequest {
         .get(ValueRequest(reference: WireReference(workspace: "api", environment: environment, item: item, field: field)))
     }
 
-    static func run(_ arguments: [String] = ["npm", "start"], variables: [VariableRequest]? = nil) -> IPCRequest {
+    nonisolated static func run(_ arguments: [String] = ["npm", "start"], variables: [VariableRequest]? = nil) -> IPCRequest {
         .run(RunRequest(
             workspace: "api", environment: "Prod", variables: variables,
             executablePath: "/opt/homebrew/bin/npm", arguments: arguments, workingDirectory: "/Users/example/code/api"
@@ -592,11 +592,11 @@ struct VaultAccessServiceTests {
 
     // MARK: Races and cancellation (review findings)
 
-    static func scanRequest(_ text: String = "nothing to see here\n") -> IPCRequest {
+    nonisolated static func scanRequest(_ text: String = "nothing to see here\n") -> IPCRequest {
         .scan(ScanBegin(mode: .staged, repositoryPath: "/Users/example/code/api"), [ScanBlob(path: "a.txt", data: Data(text.utf8))])
     }
 
-    static let everyVerb: [(String, IPCRequest)] = [
+    nonisolated static let everyVerb: [(String, IPCRequest)] = [
         ("get", get("Stripe", field: "apiKey")),
         ("copy", .copy(ValueRequest(reference: WireReference(workspace: "api", environment: "Prod", item: "Stripe", field: "apiKey")))),
         ("run", run()),
@@ -706,7 +706,7 @@ struct VaultAccessServiceTests {
         let fixture = try Fixture()
         fixture.presenter.autoAnswer = .allowOnce
         fixture.service.scanWorkLimit = 10
-        let response = await fixture.handle(Self.scanRequest(String(repeating: "line\n", count: 20)))
+        let response = await fixture.handle(Self.scanRequest(String(repeating: "a longer line\n", count: 20)))
         guard case let .error(error) = response else {
             Issue.record("expected a refusal")
             return
@@ -745,7 +745,12 @@ struct VaultAccessServiceTests {
 
     // MARK: Requesters (review findings)
 
-    @Test(arguments: [("fake app", PeerFixture.fakeApp()), ("script pty", PeerFixture.scriptPty())])
+    @Test(arguments: [
+        ("fake app", PeerFixture.fakeApp()),
+        ("script pty", PeerFixture.scriptPty()),
+        ("Python.app", PeerFixture.pythonApp()),
+        ("app binary run as a tool", PeerFixture.appBinaryRunAsTool()),
+    ])
     func aRequesterWithoutAVerifiedAppIsDenied(_ name: String, _ peer: PeerDescription) async throws {
         let fixture = try Fixture()
         let response = await fixture.handle(Self.get("Stripe", field: "apiKey"), peer: peer)
@@ -828,5 +833,58 @@ struct VaultAccessServiceTests {
         let entry = try #require(fixture.auditLog.entries.last)
         #expect(entry.reason == VaultAccessService.peerChangedReason, "\(name)")
         #expect(entry.requester.pid == 901, "\(name): the log names the process that was caught")
+    }
+
+    // MARK: N5: nothing before approval depends on whether a reference resolves
+
+    /// Pairs of requests that differ only in whether a reference resolves. Before any approval
+    /// each pair must get the same answer: the same denial, or the same prompt event.
+    nonisolated static let resolvingAndNot: [(String, IPCRequest, IPCRequest)] = [
+        ("get", get("Stripe", field: "apiKey"), get("Nope", field: "apiKey")),
+        ("copy", .copy(ValueRequest(reference: WireReference(workspace: "api", environment: "Prod", item: "Stripe", field: "apiKey"))),
+         .copy(ValueRequest(reference: WireReference(workspace: "api", environment: "Prod", item: "Nope", field: "apiKey")))),
+        ("ambiguous", get("Stripe", field: "apiKey"), get("Shared", environment: nil)),
+        ("run --var", run(variables: [VariableRequest(name: "TOKEN", reference: WireReference(workspace: "api", environment: "Prod", item: "Stripe", field: "apiKey"))]),
+         run(variables: [VariableRequest(name: "TOKEN", reference: WireReference(workspace: "api", environment: "Prod", item: "Nope", field: "apiKey"))])),
+        ("run reserved --var", run(variables: [VariableRequest(name: "PATH", reference: WireReference(workspace: "api", environment: "Prod", item: "Stripe", field: "apiKey"))]),
+         run(variables: [VariableRequest(name: "PATH", reference: WireReference(workspace: "api", environment: "Prod", item: "Nope", field: "apiKey"))])),
+    ]
+
+    @Test(arguments: resolvingAndNot.indices)
+    func beforeApprovalAResolvingReferenceLooksLikeOneThatDoesNot(_ index: Int) async throws {
+        let (name, resolving, notResolving) = Self.resolvingAndNot[index]
+        var answers: [(events: [EventKind], response: String, shown: Bool)] = []
+        for request in [resolving, notResolving] {
+            let fixture = try Fixture()
+            fixture.presenter.autoAnswer = .deny
+            let response = await fixture.handle(request)
+            let summary: String = if case let .error(error) = response {
+                "\(error.code.rawValue)/\(error.reason?.rawValue ?? "-")"
+            } else {
+                "served"
+            }
+            answers.append((fixture.events, summary, fixture.presenter.shownCount > 0))
+        }
+        #expect(answers[0].events == answers[1].events, "\(name)")
+        #expect(answers[0].response == answers[1].response, "\(name)")
+        #expect(answers[0].shown == answers[1].shown, "\(name)")
+    }
+
+    /// A reserved key inside a `.env` item is refused only after the approval.
+    @Test func aReservedKeyInsideAnEnvItemIsRefusedOnlyAfterApproval() async throws {
+        let fixture = try Fixture()
+        _ = try fixture.container.itemRepository.saveItem(SecretItemDraft(
+            title: "path env", type: .envGroup, workspaceID: try #require(fixture.container.workspaceRepository.fetchAll().first?.id),
+            environment: .preset(.local), notes: "", tags: [], isFavorite: false,
+            fieldDrafts: [FieldDraft(key: "PATH", label: "PATH", value: "/tmp/evil", kind: .text, isSensitive: false)]
+        ))
+        let request = IPCRequest.run(RunRequest(workspace: "api", environment: "Local", executablePath: "/usr/bin/env", arguments: ["env"], workingDirectory: "/tmp"))
+        fixture.presenter.autoAnswer = .deny
+        guard case let .error(denied) = await fixture.handle(request) else { Issue.record("served"); return }
+        #expect(denied.reason == .user)
+        fixture.presenter.autoAnswer = .allowOnce
+        guard case let .error(refused) = await fixture.handle(request) else { Issue.record("served"); return }
+        #expect(refused.reason == .policy)
+        #expect(refused.message.contains("PATH"))
     }
 }

@@ -176,25 +176,72 @@ public struct AncestorProcess: Hashable, Sendable {
     /// whether an app ancestor is really that app decides whether a request counts as coming
     /// from it. `.notInspected` for every other ancestor.
     public var codeIdentity: Observed<CodeIdentity>
+    /// What the window server's app registry says about this pid (read like `codeIdentity`):
+    /// whether it is running as a regular GUI app, from which bundle, since when.
+    public var application: Observed<ApplicationFacts>
 
     public init(
         pid: pid_t,
         executablePath: Observed<String>,
         startTime: ProcessStartTime,
         terminal: ControllingTerminal,
-        codeIdentity: Observed<CodeIdentity> = .notDetermined(.notInspected)
+        codeIdentity: Observed<CodeIdentity> = .notDetermined(.notInspected),
+        application: Observed<ApplicationFacts> = .notDetermined(.notInspected)
     ) {
         self.pid = pid
         self.executablePath = executablePath
         self.startTime = startTime
         self.terminal = terminal
         self.codeIdentity = codeIdentity
+        self.application = application
+    }
+
+    /// Running as a regular GUI app (Dock icon, menu bar), registered from the same bundle as
+    /// its executable, and launched when this process started: a real running app, not its
+    /// binary run as a tool (`ELECTRON_RUN_AS_NODE`, a bundled interpreter, a copy).
+    public var isRunningGUIApplication: Bool {
+        guard let path = executablePath.value, let bundle = OriginClassifier.applicationBundle(ofMainExecutable: path),
+              let facts = application.value, facts.isRegularApplication,
+              let registered = facts.bundlePath, Self.samePath(registered, bundle),
+              let launched = facts.launchTime
+        else { return false }
+        let difference = Double(launched.seconds) - Double(startTime.seconds)
+        return abs(difference) <= ApplicationFacts.launchTimeTolerance
+    }
+
+    static func samePath(_ a: String, _ b: String) -> Bool {
+        func trimmed(_ path: String) -> String {
+            var path = path
+            while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+            return path
+        }
+        return trimmed(a) == trimmed(b)
     }
 
     /// An app's main executable whose signature chains to Apple or a developer team.
     public var isVerifiedApplication: Bool {
         guard let path = executablePath.value, OriginClassifier.isApplicationMainExecutable(path) else { return false }
         return codeIdentity.value?.isAttested ?? false
+    }
+}
+
+/// The app registry's view of a process (`NSRunningApplication` in the app). Facts the
+/// kernel cannot give: whether a process is a GUI app at all.
+public struct ApplicationFacts: Hashable, Sendable {
+    /// `activationPolicy == .regular`.
+    public var isRegularApplication: Bool
+    /// The bundle the registry launched it from.
+    public var bundlePath: String?
+    /// When the registry says it launched. Seconds are compared with the kernel's start time.
+    public var launchTime: ProcessStartTime?
+
+    /// Seconds the registry's launch date may differ from the kernel's start time.
+    public static let launchTimeTolerance: Double = 5
+
+    public init(isRegularApplication: Bool, bundlePath: String?, launchTime: ProcessStartTime?) {
+        self.isRegularApplication = isRegularApplication
+        self.bundlePath = bundlePath
+        self.launchTime = launchTime
     }
 }
 

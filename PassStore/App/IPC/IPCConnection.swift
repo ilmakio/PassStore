@@ -126,6 +126,12 @@ nonisolated final class IPCConnection: @unchecked Sendable {
         HangUpWatch(descriptor: descriptor, onHangUp: onHangUp)
     }
 
+    /// Whether bytes are already waiting to be read, without reading them.
+    func hasPendingInput() -> Bool {
+        var poller = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+        return poll(&poller, 1, 0) > 0 && poller.revents & Int16(POLLIN) != 0
+    }
+
     /// Whether the peer is still there, without waiting: false once it has closed its end.
     func isPeerConnected() -> Bool {
         guard !lock.withLock({ isClosed }) else { return false }

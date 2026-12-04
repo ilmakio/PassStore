@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 // MARK: - Open string vocabularies
 
@@ -345,6 +346,54 @@ public enum ClientMessage: Hashable, Sendable {
 
 // MARK: - App → client
 
+/// Protocol 2: the first frame on every connection, sent by the app before it reads anything.
+///
+/// ## Why the app speaks first
+///
+/// The app identifies the tool by the peer's audit token (`PeerBinding`). The kernel reports
+/// whichever process used the socket last, in the image it runs now, and credits bytes written
+/// before an `exec` to the new image. If the tool spoke first, an impostor could connect, write
+/// the hello and the request, then `exec` a genuinely signed program (keeping the descriptor
+/// open in a forked child) before the app looked: the app would see the signed program, and
+/// the child would read the answer.
+///
+/// With a challenge, nothing useful can be written before the app has looked: every frame must
+/// carry a nonce that does not exist until the app has captured the peer's token, and a
+/// connection with bytes already waiting at that moment is refused. Learning the nonce means
+/// reading it from the socket, which makes the reader the process the kernel reports; that
+/// reader must then be the very image the app captured, or the re-verification after `hello`
+/// fails.
+///
+/// What remains: a process that shares the descriptor and only *waits* (`poll`/`select`) does
+/// not change what the kernel reports, and can read an answer once it arrives. Only the tool's
+/// own descriptor hygiene prevents that.
+public struct ServerChallenge: Codable, Hashable, Sendable {
+    /// Random bytes from the system's CSPRNG, base64 on the wire.
+    public var nonce: Data
+
+    public init(nonce: Data) {
+        self.nonce = nonce
+    }
+
+    /// Bytes in a fresh nonce: 256 bits.
+    public static let nonceLength = 32
+
+    /// A fresh challenge, or nil if the system could not provide random bytes.
+    public static func random() -> ServerChallenge? {
+        var bytes = [UInt8](repeating: 0, count: nonceLength)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { return nil }
+        return ServerChallenge(nonce: Data(bytes))
+    }
+
+    /// Compares in time independent of where the bytes differ.
+    public func matches(_ echoed: Data?) -> Bool {
+        guard let echoed, echoed.count == nonce.count else { return false }
+        var difference: UInt8 = 0
+        for (a, b) in zip(nonce, echoed) { difference |= a ^ b }
+        return difference == 0
+    }
+}
+
 /// The app's answer to `ClientHello`. Frozen like `ClientHello`.
 public struct ServerHello: Codable, Hashable, Sendable {
     /// The version the rest of the connection uses: the tool's own when it is in range,
@@ -485,6 +534,8 @@ public struct ErrorResponse: Codable, Hashable, Sendable {
 
 /// Every message the app sends to the tool.
 public enum ServerMessage: Hashable, Sendable {
+    /// Protocol 2: always the first frame (see `ServerChallenge`).
+    case challenge(ServerChallenge)
     case hello(ServerHello)
     case event(Event)
     case status(StatusResult)

@@ -52,13 +52,37 @@ final class TestIPCClient: @unchecked Sendable {
 
     deinit { Darwin.close(descriptor) }
 
+    /// The connection's challenge, once read (`readChallenge`, `hello`).
+    private(set) var challenge: Data?
+
+    /// Sends `message`, echoing the challenge once it has been read (protocol 2).
     func send(_ message: ClientMessage) throws {
-        let frame = try MessageCodec.frame(message)
+        let frame = try challenge.map { try MessageCodec.frame(message, challenge: $0) } ?? MessageCodec.frame(message)
+        try sendRaw(frame)
+    }
+
+    /// Sends `message` with `challenge` as given (or none): for clients that get it wrong.
+    func send(_ message: ClientMessage, challenge: Data?) throws {
+        try sendRaw(challenge.map { try MessageCodec.frame(message, challenge: $0) } ?? MessageCodec.frame(message))
+    }
+
+    func sendRaw(_ frame: [UInt8]) throws {
         let written = frame.withUnsafeBytes { write(descriptor, $0.baseAddress, $0.count) }
         guard written == frame.count else { throw POSIXError(.EPIPE) }
     }
 
+    /// Waits for the app's first frame, its challenge. Blocks the calling thread (bounded).
+    @discardableResult
+    func readChallenge(timeout: TimeInterval = 10) throws -> Data {
+        let received = queue.sync { receiveBlocking(timeout: timeout) }
+        guard case let .message(.challenge(challenge)) = received else { throw POSIXError(.EPROTO) }
+        self.challenge = challenge.nonce
+        return challenge.nonce
+    }
+
+    /// Protocol 2: read the challenge, then send the hello echoing it.
     func hello(proto: Int = ProtocolVersion.current) throws {
+        try readChallenge()
         try send(.hello(ClientHello(proto: proto, cliVersion: "2.0.0", cliBuild: "1")))
     }
 
@@ -152,6 +176,11 @@ final class ScriptedHandler: IPCRequestHandling {
     }
 
     private(set) var brokenBindings: [(connection: IPCConnectionID, inspected: PeerDescription?, current: PeerDescription?, verb: AccessVerb?)] = []
+    private(set) var refusals: [(connection: IPCConnectionID, observed: PeerDescription?, reason: String)] = []
+
+    func connectionRefused(_ connection: IPCConnectionID, observed: PeerDescription?, reason: String) {
+        refusals.append((connection, observed, reason))
+    }
 
     func peerBindingBroken(_ connection: IPCConnectionID, inspected: PeerDescription?, current: PeerDescription?, verb: AccessVerb?) {
         brokenBindings.append((connection, inspected, current, verb))
@@ -325,7 +354,12 @@ enum PeerFixture {
 
     /// App-shaped ancestors are signed (Apple for `/System/…`, a developer team otherwise)
     /// unless `verified` is false: a fake `.app` someone put in a cache folder.
-    static func ancestor(_ pid: pid_t, _ path: String, terminal: ControllingTerminal = .none, offset: UInt64, verified: Bool = true) -> AncestorProcess {
+    static func ancestor(_ pid: pid_t, _ path: String, terminal: ControllingTerminal = .none, offset: UInt64, verified: Bool = true, running: Bool = true) -> AncestorProcess {
+        let startTime = ProcessStartTime(seconds: start.seconds - offset, microseconds: 0)
+        var application: Observed<ApplicationFacts> = .notDetermined(.notInspected)
+        if running, let bundle = OriginClassifier.applicationBundle(ofMainExecutable: path) {
+            application = .observed(ApplicationFacts(isRegularApplication: true, bundlePath: bundle, launchTime: startTime))
+        }
         var identity: Observed<CodeIdentity> = .notDetermined(.notInspected)
         if OriginClassifier.isApplicationMainExecutable(path) {
             let isApple = path.hasPrefix("/System/")
@@ -340,9 +374,10 @@ enum PeerFixture {
         return AncestorProcess(
             pid: pid,
             executablePath: .observed(path),
-            startTime: ProcessStartTime(seconds: start.seconds - offset, microseconds: 0),
+            startTime: startTime,
             terminal: terminal,
-            codeIdentity: identity
+            codeIdentity: identity,
+            application: application
         )
     }
 
@@ -389,6 +424,25 @@ enum PeerFixture {
         ], terminal: .none)
     }
 
+    /// Apple's Command Line Tools `Python.app`, under `script`, reparented to launchd.
+    static func pythonApp() -> PeerDescription {
+        peer(ancestors: [
+            ancestor(800, "/usr/bin/script", terminal: tty, offset: 10),
+            ancestor(700, "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python", offset: 20),
+            ancestor(1, "/sbin/launchd", offset: 100_000)
+        ])
+    }
+
+    /// VS Code's binary run as Node by a background job (`ELECTRON_RUN_AS_NODE=1`): signed by
+    /// its team, but not running as the app.
+    static func appBinaryRunAsTool() -> PeerDescription {
+        peer(ancestors: [
+            ancestor(800, "/bin/sh", offset: 10),
+            ancestor(530, "/Applications/Visual Studio Code.app/Contents/MacOS/Code", offset: 20, running: false),
+            ancestor(1, "/sbin/launchd", offset: 100_000)
+        ], terminal: .none)
+    }
+
     /// `script -q /dev/null passstore …` run by a launchd job: a pty, no app.
     static func scriptPty() -> PeerDescription {
         peer(ancestors: [
@@ -410,16 +464,17 @@ enum PeerFixture {
 
 // MARK: - Impostors (real processes)
 
-/// A `perl` client for the fork-and-exec scenario, speaking real frames given as hex.
-/// `$ARGV[0]` is the socket path, `$ARGV[1]`/`$ARGV[2]` the hello and request frames, `$ARGV[3]`
-/// a file the script may write what it received to. Killed when released.
+/// A `perl` client for the fork-and-exec scenarios, speaking protocol 2: `$ARGV[0]` is the
+/// socket path, `$ARGV[1]`/`$ARGV[2]` the hello and the request as JSON payloads (the script
+/// adds the challenge it read and the length prefix), `$ARGV[3]` a file it writes what it
+/// received to. Killed when released.
 final class PerlClient {
     let process = Process()
 
-    init(script: String, socket: UnixSocketPath, frames: [ClientMessage], output: String = "/dev/null") throws {
+    init(script: String, socket: UnixSocketPath, messages: [ClientMessage], output: String = "/dev/null") throws {
         process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-        let hex = try frames.map { try MessageCodec.frame($0).map { String(format: "%02x", $0) }.joined() }
-        process.arguments = ["-MIO::Socket::UNIX", "-e", script, socket.path] + hex + [output]
+        let payloads = try messages.map { String(decoding: try MessageCodec.encode($0), as: UTF8.self) }
+        process.arguments = ["-MIO::Socket::UNIX", "-e", Self.prelude + script, socket.path] + payloads + [output]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
@@ -431,33 +486,55 @@ final class PerlClient {
         process.waitUntilExit()
     }
 
+    /// Reads one frame's payload; frames a JSON payload with the challenge added.
+    static let prelude = """
+        sub readframe { my ($s) = @_; my $h = ''; while (length($h) < 4) { my $n = sysread($s, my $b, 4 - length($h)); return undef unless $n; $h .= $b; }
+          my $len = unpack('N', $h); my $p = ''; while (length($p) < $len) { my $n = sysread($s, my $b, $len - length($p)); return undef unless $n; $p .= $b; } return $p; }
+        sub nonce { my ($p) = @_; return ($p =~ /"nonce":"([^"]+)"/) ? $1 : ''; }
+        sub framed { my ($json, $nonce) = @_; $json =~ s/^[{]/{"challenge":"$nonce",/ if length($nonce); return pack('N', length($json)) . $json; }
+        sub drain { my ($s, $file) = @_; my $all = ''; while (sysread($s, my $chunk, 65536)) { $all .= $chunk; } open(my $out, '>', $file); print $out $all; close($out); }
+
+        """
+
     /// Connect, fork, `exec /bin/sleep` (Apple-signed: the "genuine" program) in the parent;
-    /// the child waits for that `exec`, then sends the hello and the request. The parent waits
-    /// a moment first, so the server's check at connect sees a running image rather than one
-    /// caught mid-`exec` (which it refuses at once: a different, earlier refusal).
+    /// the child waits for that `exec`, reads the challenge and sends the hello and request.
     static let forkThenExecParent = """
         my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; $s->autoflush(1);
         my $parent = $$;
         if (fork()) { select(undef, undef, undef, 0.3); exec('/bin/sleep', '30'); }
         for (1..500) { last if `/bin/ps -o comm= -p $parent` =~ /sleep/; select(undef, undef, undef, 0.01); }
-        # Leave the server time to make its connect-time check (it does so on accept).
-        select(undef, undef, undef, 0.3);
-        print $s pack('H*', $ARGV[1]);
-        print $s pack('H*', $ARGV[2]);
-        my $reply; sysread($s, $reply, 65536);
-        select(undef, undef, undef, 30);
+        # Wait for the challenge with select(), which does not make the child the peer the
+        # kernel reports (a read would): the app's capture sees the exec'd parent.
+        my $rin = ''; vec($rin, fileno($s), 1) = 1; select(my $rout = $rin, undef, undef, 30);
+        my $n = nonce(readframe($s));
+        print $s framed($ARGV[1], $n);
+        print $s framed($ARGV[2], $n);
+        drain($s, $ARGV[3]);
         """
 
-    /// The parent sends the hello and reads the reply; a forked child sends the request.
+    /// The parent reads the challenge, sends the hello and reads the reply; a forked child
+    /// sends the request and records what it gets.
     static let helloFromParentRequestFromChild = """
         my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; $s->autoflush(1);
-        print $s pack('H*', $ARGV[1]);
-        my $reply; sysread($s, $reply, 65536);
+        my $n = nonce(readframe($s));
+        print $s framed($ARGV[1], $n);
+        readframe($s);
         if (fork()) { select(undef, undef, undef, 30); exit 0; }
-        print $s pack('H*', $ARGV[2]);
-        my $answer = ''; while (sysread($s, my $chunk, 65536)) { $answer .= $chunk; }
-        open(my $out, '>', $ARGV[3]); print $out $answer; close($out);
-        select(undef, undef, undef, 30);
+        print $s framed($ARGV[2], $n);
+        drain($s, $ARGV[3]);
+        """
+
+    /// N1, the reviewer's attack: write the hello and the request at once (no challenge can be
+    /// known yet), keep the socket open across `exec` in a forked child, `exec /bin/sleep` in
+    /// the parent; the child waits, then reads whatever comes back.
+    static let writeThenExecParent = """
+        $^F = 255;
+        my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; $s->autoflush(1);
+        print $s framed($ARGV[1], '');
+        print $s framed($ARGV[2], '');
+        if (fork()) { exec('/bin/sleep', '30'); }
+        select(undef, undef, undef, 0.5);
+        drain($s, $ARGV[3]);
         """
 }
 

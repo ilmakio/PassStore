@@ -1,9 +1,14 @@
 /// Protocol versions of the `cli.sock` protocol.
+///
+/// - 1: the tool spoke first (`hello`, then the request).
+/// - 2: the app speaks first. Right after `accept` it sends `challenge` (a fresh random nonce);
+///   the tool must not write before it has read it, and its `hello` and every message after
+///   carry that nonce in a top-level `challenge` field. See `ServerChallenge` for why.
 public enum ProtocolVersion {
     /// The version this build of the tool speaks.
-    public static let current = 1
+    public static let current = 2
     /// The versions this build of the app serves.
-    public static let supported: ClosedRange<Int> = 1...1
+    public static let supported: ClosedRange<Int> = 2...2
 }
 
 /// A build's version strings, as shown to the user.

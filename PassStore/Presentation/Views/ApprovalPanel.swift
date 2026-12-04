@@ -133,8 +133,13 @@ private struct ApprovalRequestView: View {
                     }
                 }
                 .frame(maxHeight: 180)
-                if command.isTruncated {
-                    VaultNote(text: "The command is too long to show in full, so it can only be allowed once.", tone: .warning)
+                if command.withholdsWindow {
+                    VaultNote(
+                        text: command.isTruncated
+                            ? "The command is too long to show in full, so it can only be allowed once."
+                            : "The command contains characters PassStore had to spell out, so it can only be allowed once.",
+                        tone: .warning
+                    )
                 }
             }
 
@@ -270,74 +275,170 @@ nonisolated enum ApprovalText {
     static let maximumShownArguments = 100
     /// Characters of one argument's visible form shown before it is cut.
     static let maximumShownArgumentLength = 1_000
+    /// A run of one character longer than this is shown counted (`⟨900 × U+2800⟩`).
+    static let collapsedRunLength = 4
+    /// A collapsed run at least this long is suspicious: no window.
+    static let suspiciousRunLength = 16
+    /// Combining marks shown on one base character; more are spelled out.
+    static let maximumCombiningMarks = 2
 
-    /// Every argument on its own line (`[0] npm`), shell-quoted where needed, with whitespace
-    /// runs and invisible characters spelled out (`visible(_:)`). `isTruncated` is true when
-    /// anything was left out; the panel then says so and offers no window.
-    static func commandLines(_ run: RunAccess) -> (lines: [String], isTruncated: Bool) {
-        var lines: [String] = []
-        var truncated = false
+    /// Characters that draw nothing although their category is "printable": braille blank,
+    /// Hangul fillers, and the like. Spelled out, and suspicious.
+    static let blankLookingScalars: Set<UInt32> = [0x2800, 0x3164, 0x115F, 0x1160, 0xFFA0, 0x1D159, 0x17B4, 0x17B5]
+
+    /// The command as the panel shows it: every argument on its own line (`[0] npm`), each as
+    /// `visibleArgument` renders it.
+    struct CommandLines: Equatable {
+        var lines: [String]
+        /// Something was left out (too many arguments, an argument too long).
+        var isTruncated: Bool
+        /// Something had to be spelled out that a person would not type (an invisible or
+        /// blank-looking character, a long run of one character).
+        var isSuspicious: Bool
+        /// Either: the panel says so, and no window is offered.
+        var withholdsWindow: Bool { isTruncated || isSuspicious }
+    }
+
+    static func commandLines(_ run: RunAccess) -> CommandLines {
+        var result = CommandLines(lines: [], isTruncated: false, isSuspicious: false)
+        for text in [run.executablePath, run.workingDirectory] where visibleArgument(text).isSuspicious {
+            result.isSuspicious = true
+        }
         for (index, argument) in run.arguments.prefix(maximumShownArguments).enumerated() {
-            var shown = visible(argument)
+            let rendered = visibleArgument(argument)
+            var shown = rendered.text
+            if rendered.isSuspicious { result.isSuspicious = true }
             if shown.count > maximumShownArgumentLength {
                 shown = String(shown.prefix(maximumShownArgumentLength)) + " … (cut)"
-                truncated = true
+                result.isTruncated = true
             }
-            lines.append("[\(index)] \(shown)")
+            result.lines.append("[\(index)] \(shown)")
         }
         if run.arguments.count > maximumShownArguments {
             let hidden = run.arguments.count - maximumShownArguments
-            lines.append("… \(hidden) more argument\(hidden == 1 ? "" : "s") not shown")
-            truncated = true
+            result.lines.append("… \(hidden) more argument\(hidden == 1 ? "" : "s") not shown")
+            result.isTruncated = true
         }
-        return (lines, truncated)
+        return result
     }
 
-    static func isCommandTruncated(_ subject: PromptSubject) -> Bool {
+    /// Whether the prompt for `subject` must not offer a window.
+    static func withholdsWindow(_ subject: PromptSubject) -> Bool {
         guard case let .run(run) = subject else { return false }
-        return commandLines(run).isTruncated
+        return commandLines(run).withholdsWindow
     }
 
-    /// One argument as it can be read unambiguously: bare if it is plain, otherwise in single
-    /// quotes (`'\''` for a quote). Inside, a run of two or more spaces reads `⟨3 spaces⟩`, a tab
-    /// `⟨tab⟩`, a line break `⟨newline⟩`, and any other control, formatting, bidirectional,
-    /// non-ASCII space, private-use or unassigned character `⟨U+202E⟩`. `⟨` and `⟩` themselves
-    /// are escaped, so the notation cannot be forged.
     static func visible(_ argument: String) -> String {
+        visibleArgument(argument).text
+    }
+
+    /// One argument as it can be read unambiguously, nothing drawing blank. A pure function.
+    ///
+    /// - Bare when it is only ASCII letters, digits and `-_./:=@%+,`; otherwise in single
+    ///   quotes (`'\''` for a quote).
+    /// - Default-deny: a character outside printable ASCII is shown as itself only if it is a
+    ///   letter, digit, punctuation or symbol (Unicode general categories L, N, P, S), is not a
+    ///   default-ignorable code point and is not known to draw blank (`blankLookingScalars`).
+    ///   Anything else — control, format (bidirectional), non-ASCII space, private use,
+    ///   unassigned, default-ignorable, blank-looking — reads `⟨U+XXXX⟩`. Combining marks are
+    ///   shown up to `maximumCombiningMarks` per base, then spelled out.
+    /// - A tab reads `⟨tab⟩`, a line break `⟨newline⟩`, a run of spaces `⟨N spaces⟩`, and any
+    ///   other run of one character longer than `collapsedRunLength` `⟨N × c⟩`.
+    /// - `⟨`, `⟩` and `×` are themselves spelled out, so the notation cannot be forged.
+    ///
+    /// `isSuspicious` is set by anything spelled out as a code point and by any run of
+    /// `suspiciousRunLength` or more. Look-alike letters from other scripts cannot be caught
+    /// this way and are not: they draw as themselves, never as blank.
+    static func visibleArgument(_ argument: String) -> (text: String, isSuspicious: Bool) {
         let plain = !argument.isEmpty && argument.unicodeScalars.allSatisfy { scalar in
             scalar.isASCII && (CharacterSet.alphanumerics.contains(scalar) || "-_./:=@%+,".unicodeScalars.contains(scalar))
         }
-        if plain { return argument }
+        var suspicious = false
+        // Tokens: each scalar's rendering, with runs of one scalar counted.
+        var runs: [(scalar: Unicode.Scalar, count: Int)] = []
+        for scalar in argument.unicodeScalars {
+            if let last = runs.last, last.scalar == scalar {
+                runs[runs.count - 1].count += 1
+            } else {
+                runs.append((scalar, 1))
+            }
+        }
+        if plain, runs.allSatisfy({ $0.count <= collapsedRunLength }) { return (argument, false) }
 
         var body = ""
-        var spaces = 0
-        func flushSpaces() {
-            if spaces == 1 { body += " " } else if spaces > 1 { body += "⟨\(spaces) spaces⟩" }
-            spaces = 0
-        }
-        for scalar in argument.unicodeScalars {
-            if scalar == " " {
-                spaces += 1
-                continue
-            }
-            flushSpaces()
+        var marksOnBase = 0
+        for run in runs {
+            let scalar = run.scalar
+            let category = scalar.properties.generalCategory
+            let isMark = category == .nonspacingMark || category == .enclosingMark || category == .spacingMark
+            let token: String
+            var tokenIsSuspicious = false
             switch scalar {
-            case "\t": body += "⟨tab⟩"
-            case "\n": body += "⟨newline⟩"
-            case "'": body += "'\\''"
-            case "⟨", "⟩": body += codePoint(scalar)
+            case " ": token = " "
+            case "\t": token = "⟨tab⟩"
+            case "\n": token = "⟨newline⟩"
+            case "'": token = "'\\''"
+            case "⟨", "⟩", "×": token = codePoint(scalar)
             default:
-                switch scalar.properties.generalCategory {
-                case .control, .format, .lineSeparator, .paragraphSeparator, .spaceSeparator,
-                     .privateUse, .unassigned, .surrogate:
-                    body += codePoint(scalar)
-                default:
-                    body.unicodeScalars.append(scalar)
+                if scalar.isASCII {
+                    if scalar.value < 0x20 || scalar.value == 0x7F {
+                        token = codePoint(scalar)
+                        tokenIsSuspicious = true
+                    } else {
+                        token = String(Character(scalar))
+                    }
+                } else if isShownAsItself(scalar) {
+                    token = String(Character(scalar))
+                } else {
+                    token = codePoint(scalar)
+                    tokenIsSuspicious = true
                 }
             }
+
+            if isMark, !tokenIsSuspicious {
+                // Marks stack on the base before them: cap them.
+                let allowed = max(0, maximumCombiningMarks - marksOnBase)
+                let shown = min(allowed, run.count)
+                body += String(repeating: token, count: shown)
+                marksOnBase += shown
+                if run.count > shown {
+                    body += "⟨\(run.count - shown) × \(codePoint(scalar))⟩"
+                    suspicious = true
+                }
+                continue
+            }
+            marksOnBase = 0
+            if tokenIsSuspicious { suspicious = true }
+
+            if scalar == " " {
+                body += run.count == 1 ? " " : "⟨\(run.count) spaces⟩"
+            } else if run.count > collapsedRunLength {
+                body += "⟨\(run.count) × \(token)⟩"
+            } else {
+                body += String(repeating: token, count: run.count)
+            }
+            if run.count >= suspiciousRunLength { suspicious = true }
         }
-        flushSpaces()
-        return "'" + body + "'"
+        return ("'" + body + "'", suspicious)
+    }
+
+    /// Default-deny allow-list for non-ASCII characters.
+    static func isShownAsItself(_ scalar: Unicode.Scalar) -> Bool {
+        let properties = scalar.properties
+        guard !properties.isDefaultIgnorableCodePoint, !blankLookingScalars.contains(scalar.value),
+              !properties.isWhitespace
+        else { return false }
+        switch properties.generalCategory {
+        case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter,
+             .decimalNumber, .letterNumber, .otherNumber,
+             .connectorPunctuation, .dashPunctuation, .openPunctuation, .closePunctuation,
+             .initialPunctuation, .finalPunctuation, .otherPunctuation,
+             .mathSymbol, .currencySymbol, .modifierSymbol, .otherSymbol,
+             .nonspacingMark, .enclosingMark, .spacingMark:
+            return true
+        default:
+            return false
+        }
     }
 
     private static func codePoint(_ scalar: Unicode.Scalar) -> String {

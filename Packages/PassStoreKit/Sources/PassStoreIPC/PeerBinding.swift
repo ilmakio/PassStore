@@ -28,15 +28,20 @@ import Foundation
 /// very image captured by `capture` — same pid *and* pid version, so neither a process that
 /// `exec`'d nor a later process that reused the pid — and that this image satisfies the code
 /// requirement now. Call it after each message you act on (once it has been read) and
-/// immediately before releasing anything in answer: another process already waiting in a read
-/// on a shared descriptor is caught by the second call.
+/// immediately before releasing anything in answer: another process already blocked in
+/// `read`/`recv` on a shared descriptor is caught by the second call.
 ///
 /// ## What it does not prove
 ///
-/// - **Who reads afterwards.** A process holding a copy of the descriptor that starts reading
-///   only after the check can still read what is written. Only the inspected program's own
-///   discipline (never letting a child inherit the descriptor: `FD_CLOEXEC`, no fork with it
-///   open) keeps responses to it.
+/// - **Who reads afterwards.** A process holding a copy of the descriptor that only *waits*
+///   (`poll`, `select`, `kqueue`) does not change what the kernel reports, and nor does one
+///   that starts reading after the check: either can read what is written. Only the inspected
+///   program's own discipline (never letting a child inherit the descriptor: `FD_CLOEXEC`,
+///   `POSIX_SPAWN_CLOEXEC_DEFAULT`, no fork with it open) keeps responses to it.
+/// - **Bytes written before an `exec`.** The kernel credits them to the new image. A protocol
+///   in which the inspected side writes first can therefore be passed by writing, then
+///   `exec`ing a signed program: the `cli.sock` protocol has the app speak first with a fresh
+///   challenge every message must echo (`ServerChallenge`).
 /// - **That every byte came from that image.** If another holder of the descriptor writes and
 ///   the inspected image then uses the socket again, the token names the inspected image
 ///   again. The inspected program would have to cooperate, so treat any byte beyond what the

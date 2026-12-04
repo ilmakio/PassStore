@@ -132,7 +132,7 @@ final class TerminalAccessController {
         makeSetup: @escaping () -> Result<TerminalAccessSetup, TerminalAccessUnavailable> = TerminalAccessSetupResolver.live,
         makePresenter: @escaping @MainActor () -> any ApprovalPresenting = { ApprovalPanelPresenter() },
         makeAuthenticator: @escaping @MainActor () -> any ApprovalAuthenticating = { LocalAuthenticationApprovalAuthenticator() },
-        describer: any IPCPeerDescribing = PeerInspector(),
+        describer: any IPCPeerDescribing = PeerInspector(source: AppProcessInfoSource()),
         readSessionState: @escaping () -> SystemSessionState = SystemSessionMonitor.currentSessionState
     ) {
         self.monitor = SystemSessionMonitor(readState: readSessionState)

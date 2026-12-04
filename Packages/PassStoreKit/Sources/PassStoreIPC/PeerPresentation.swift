@@ -48,14 +48,24 @@ public struct PeerDescriptionFormatter: Sendable {
                 break
             }
             if let path = ancestor.executablePath.value, let bundle = OriginClassifier.applicationBundle(ofMainExecutable: path) {
-                // The app the request is attributed to: its full path and who signed it, and
-                // its friendly name only when the signature backs it.
-                chain.append(ancestor.isVerifiedApplication
-                    ? displayName(ancestor.executablePath, pid: ancestor.pid)
-                    : "unverified app at \(abbreviate(bundle))")
-                appDetail = "App: \(abbreviate(bundle)) (pid \(ancestor.pid)). \(identityLine(ancestor.codeIdentity))"
-                reachedApp = true
-                break
+                if !ancestor.isVerifiedApplication || OriginClassifier.isInterpreter(path) {
+                    // Not an app the request can be attributed to: say what it is and stop.
+                    chain.append("unverified app at \(abbreviate(bundle))")
+                    appDetail = "Not a verified app: \(abbreviate(bundle)) (pid \(ancestor.pid)). \(identityLine(ancestor.codeIdentity))"
+                    reachedApp = true
+                    break
+                }
+                if ancestor.isRunningGUIApplication {
+                    // The app the request is attributed to: its full path and who signed it, and
+                    // its friendly name only because the signature and the running app back it.
+                    chain.append(displayName(ancestor.executablePath, pid: ancestor.pid))
+                    appDetail = "App: \(abbreviate(bundle)) (pid \(ancestor.pid)). \(identityLine(ancestor.codeIdentity))"
+                    reachedApp = true
+                    break
+                }
+                // A helper inside an app, or an app's binary not running as the app: by file name.
+                chain.append(OriginClassifier.fileName(path))
+                continue
             }
             chain.append(displayName(ancestor.executablePath, pid: ancestor.pid))
         }
@@ -91,7 +101,7 @@ public struct PeerDescriptionFormatter: Sendable {
             details.insert("The requester's executable could not be determined (\(failure.explanation)); pid \(peer.pid).", at: 0)
         }
 
-        details.insert(appDetail ?? "No signed app was found above the requester.", at: 1)
+        details.insert(appDetail ?? "No running, signed app was found above the requester.", at: 1)
 
         return PeerPresentation(
             requesterLine: parts.joined(separator: " · "),

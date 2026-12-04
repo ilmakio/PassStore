@@ -126,11 +126,12 @@ struct IPCServerLimitTests {
     private func makeServer(
         _ directory: TemporarySocketDirectory,
         _ handler: ScriptedHandler,
+        describer: any IPCPeerDescribing = FixedDescriber(),
         configure: (inout IPCServer.Configuration) -> Void
     ) throws -> IPCServer {
         var configuration = IPCServer.Configuration(socketPath: try directory.socketPath, app: BuildIdentity(version: "2.0.0", build: "1"))
         configure(&configuration)
-        let server = IPCServer(configuration: configuration, verifier: AcceptingVerifier(), describer: FixedDescriber(), handler: handler)
+        let server = IPCServer(configuration: configuration, verifier: AcceptingVerifier(), describer: describer, handler: handler)
         try server.start()
         return server
     }
@@ -242,5 +243,51 @@ struct IPCServerLimitTests {
         #expect(await eventuallyAcrossThreads { handler.cancelled.count == 1 })
         #expect(await eventuallyAcrossThreads { server.connectionCount == 0 })
         #expect(await eventuallyAcrossThreads { handler.finished.count == 1 })
+    }
+
+    /// N7: a new pty per request makes a new terminal session every time; the app above them
+    /// all has a cap of its own.
+    @Test func connectionsAreCappedPerAppAcrossPtys() async throws {
+        let directory = try TemporarySocketDirectory()
+        defer { directory.remove() }
+        let handler = ScriptedHandler()
+        handler.holdsRequests = true
+        final class Ptys: IPCPeerDescribing, @unchecked Sendable {
+            private let lock = NSLock()
+            private var next: UInt32 = 0
+            func describe(_ token: PeerAuditToken) -> PeerDescription {
+                let device = lock.withLock { () -> UInt32 in next += 1; return 0x1000100 + next }
+                let tty = ControllingTerminal.device(device, name: "ttys\(device)")
+                return PeerFixture.peer(ancestors: [
+                    PeerFixture.ancestor(800 + pid_t(device & 0xFF), "/usr/bin/script", terminal: tty, offset: 10),
+                    PeerFixture.ancestor(500, "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal", offset: 5000),
+                    PeerFixture.ancestor(1, "/sbin/launchd", offset: 100_000),
+                ], terminal: tty)
+            }
+        }
+        let server = try makeServer(directory, handler, describer: Ptys()) {
+            $0.maximumConnectionsPerSession = 3
+            $0.maximumConnectionsPerApplication = 2
+        }
+        defer { server.stop() }
+
+        var held: [TestIPCClient] = []
+        for _ in 0..<2 {
+            let client = try TestIPCClient(path: try directory.socketPath)
+            try client.hello()
+            try client.send(.status(StatusRequest()))
+            _ = await client.receive()
+            #expect(await client.receive() == .message(.event(Event(kind: .awaitingApproval))))
+            held.append(client)
+        }
+        let third = try TestIPCClient(path: try directory.socketPath)
+        try third.hello()
+        let messages = await third.receiveAll()
+        guard case let .error(error)? = messages.last else {
+            Issue.record("expected a refusal: \(messages)")
+            return
+        }
+        #expect(error.reason == .rateLimited)
+        handler.releaseAll()
     }
 }
