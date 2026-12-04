@@ -38,9 +38,26 @@ jobs:
             -scheme PassStore \
             -destination 'platform=macOS' \
             -only-testing:PassStoreTests \
+            -resultBundlePath "$RUNNER_TEMP/UnitTests.xcresult" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=''
+
+      - name: Show unit test failures
+        if: failure()
+        run: |
+          bundle="$RUNNER_TEMP/UnitTests.xcresult"
+          [ -d "$bundle" ] || exit 0
+          xcrun xcresulttool get test-results summary --path "$bundle" \
+            | jq -r '.testFailures[]? | "\(.testIdentifierString): \(.failureText)"'
+
+      - name: Upload unit test results
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-results-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/UnitTests.xcresult
+          retention-days: 5
 
       - name: Test PassStoreKit package
         run: swift test --package-path Packages/PassStoreKit
