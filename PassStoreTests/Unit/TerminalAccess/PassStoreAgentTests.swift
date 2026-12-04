@@ -759,6 +759,20 @@ struct PassStoreAgentBundleTests {
         #expect(entitlements["com.apple.security.application-groups"] == nil)
     }
 
+    /// R7: the App Store variant's entitlements are the app's, without the agent's service. The
+    /// build setting `PASSSTORE_APP_STORE = YES` selects them, and
+    /// `scripts/xcode/strip-agent-for-app-store.sh` removes the agent and its plist.
+    @Test func theAppStoreVariantMayNotLookUpTheAgent() throws {
+        var direct = try Self.plist(at: Self.repository.appendingPathComponent("PassStore/PassStore.entitlements"))
+        let appStore = try Self.plist(at: Self.repository.appendingPathComponent("PassStore/PassStore-AppStore.entitlements"))
+        let key = "com.apple.security.temporary-exception.mach-lookup.global-name"
+        let names = try #require(appStore[key] as? [String])
+        #expect(!names.contains { $0.contains(".agent.") })
+        // Nothing else differs, so the two files cannot drift apart unnoticed.
+        direct[key] = (direct[key] as? [String])?.filter { !$0.hasSuffix(".agent.app") }
+        #expect(NSDictionary(dictionary: direct).isEqual(to: appStore))
+    }
+
     /// The agent runs unsandboxed with no entitlements at all; its hardened runtime is a build
     /// setting, checked on signed builds by `scripts/xcode/verify-embedded-helpers.sh`.
     @Test func theAgentHasNoEntitlements() throws {

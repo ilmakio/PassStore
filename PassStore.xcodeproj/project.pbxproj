@@ -206,6 +206,7 @@
 				C0E0EB0B2F7D57E100456378 /* Resources */,
 				F7AAA00D2F7D580000456378 /* Embed PassStore Agent */,
 				F7AAA0132F7D580000456378 /* Embed PassStore Agent launchd plist */,
+				F7AAA0172F7D580000456378 /* Remove PassStore Agent (App Store variant) */,
 				F1BBB1012F7D590000456378 /* Resign Sparkle helpers (sandbox doc) */,
 				F7AAA00F2F7D580000456378 /* Verify embedded helpers */,
 			);
@@ -395,6 +396,25 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
 			shellScript = "cd \"$SRCROOT\" && /bin/bash scripts/xcode/resign-sparkle-after-embed.sh\n";
+		};
+		F7AAA0172F7D580000456378 /* Remove PassStore Agent (App Store variant) */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Remove PassStore Agent (App Store variant)";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "cd \"$SRCROOT\" && /bin/bash scripts/xcode/strip-agent-for-app-store.sh\n";
 		};
 		F7AAA00F2F7D580000456378 /* Verify embedded helpers */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -593,7 +613,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = PassStore;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
-				CODE_SIGN_ENTITLEMENTS = PassStore/PassStore.entitlements;
+				CODE_SIGN_ENTITLEMENTS = "$(PASSSTORE_ENTITLEMENTS_$(PASSSTORE_APP_STORE))";
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
@@ -628,6 +648,10 @@
 				);
 				MARKETING_VERSION = 1.4.0;
 				OTHER_CODE_SIGN_FLAGS = "";
+				PASSSTORE_APP_STORE = NO;
+				PASSSTORE_ENTITLEMENTS_NO = PassStore/PassStore.entitlements;
+				PASSSTORE_ENTITLEMENTS_YES = "PassStore/PassStore-AppStore.entitlements";
+				PASSSTORE_SWIFT_CONDITION_YES = PASSSTORE_APP_STORE;
 				PASSSTORE_SPARKLE_PUBLIC_ED_KEY = "gGKML5DsXo2Z5gPhFm9ma2M0+s/KY3Cw82A6J1tYryY=";
 				PRODUCT_BUNDLE_IDENTIFIER = app.makio.PassStore;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -635,6 +659,7 @@
 				"PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*]" = "";
 				REGISTER_APP_GROUPS = YES;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(PASSSTORE_SWIFT_CONDITION_$(PASSSTORE_APP_STORE))";
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -649,7 +674,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = PassStore;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
-				CODE_SIGN_ENTITLEMENTS = PassStore/PassStore.entitlements;
+				CODE_SIGN_ENTITLEMENTS = "$(PASSSTORE_ENTITLEMENTS_$(PASSSTORE_APP_STORE))";
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
@@ -684,6 +709,10 @@
 				);
 				MARKETING_VERSION = 1.4.0;
 				OTHER_CODE_SIGN_FLAGS = "";
+				PASSSTORE_APP_STORE = NO;
+				PASSSTORE_ENTITLEMENTS_NO = PassStore/PassStore.entitlements;
+				PASSSTORE_ENTITLEMENTS_YES = "PassStore/PassStore-AppStore.entitlements";
+				PASSSTORE_SWIFT_CONDITION_YES = PASSSTORE_APP_STORE;
 				PASSSTORE_SPARKLE_PUBLIC_ED_KEY = "gGKML5DsXo2Z5gPhFm9ma2M0+s/KY3Cw82A6J1tYryY=";
 				PRODUCT_BUNDLE_IDENTIFIER = app.makio.PassStore;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -691,6 +720,7 @@
 				"PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*]" = "";
 				REGISTER_APP_GROUPS = YES;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(PASSSTORE_SWIFT_CONDITION_$(PASSSTORE_APP_STORE))";
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
