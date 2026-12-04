@@ -41,6 +41,9 @@ nonisolated enum VaultFileSystemError: LocalizedError, Equatable {
     /// Something else took the temporary file's name between the check and the rename, so the
     /// destination now holds a file this process did not write.
     case replacedDuringRename(String)
+    /// An exclusive write found the destination taken: something else created it after the
+    /// caller last saw it missing. Nothing was written over it.
+    case destinationExists(String)
 
     var errorDescription: String? {
         switch self {
@@ -48,6 +51,8 @@ nonisolated enum VaultFileSystemError: LocalizedError, Equatable {
             "A temporary vault file was changed by something else while it was being written, so it was not used."
         case let .replacedDuringRename(name):
             "\(name) was replaced by something else while PassStore was saving it. Check who else can write to the vault's folder."
+        case let .destinationExists(name):
+            "\(name) appeared in the vault's folder while PassStore was saving, so it was not written over."
         }
     }
 }
@@ -70,8 +75,13 @@ nonisolated struct PreparedFile: Sendable {
 nonisolated protocol VaultFileSystem: AnyObject, Sendable {
     func fileExists(at url: URL) -> Bool
     func isDirectory(at url: URL) -> Bool
-    /// `lstat`: the entry itself, without following a symbolic link. Nil if there is none.
+    /// `lstat`: the entry itself, without following a symbolic link. Nil if there is none, and
+    /// also when it cannot be looked at: use `entryStatus` wherever "missing" decides something.
     func linkStatus(at url: URL) -> VaultFileStatus?
+    /// `lstat`, telling "there is no such entry" (nil: `ENOENT`, `ENOTDIR`) from "it could not be
+    /// looked at" (`EIO`, `EACCES`, `ELOOP`, a timed-out network volume…, thrown). A save that
+    /// takes a missing file as leave to write must never mistake the second for the first.
+    func entryStatus(at url: URL) throws -> VaultFileStatus?
     func modificationDate(at url: URL) -> Date?
     /// Names of the entries in a directory.
     func contentsOfDirectory(at url: URL) throws -> [String]
@@ -155,11 +165,21 @@ extension VaultFileSystem {
     /// file that was prepared — someone swapped the temporary file's name in between — the
     /// rename has still happened, and this throws `replacedDuringRename` so the save fails
     /// loudly instead of reporting someone else's file as the vault.
-    nonisolated func moveIntoPlace(_ file: PreparedFile, at destination: URL) throws {
+    ///
+    /// `exclusively`: the destination must not exist (`renameExclusively`); if it does, nothing
+    /// is written over it and this throws `destinationExists`.
+    nonisolated func moveIntoPlace(_ file: PreparedFile, at destination: URL, exclusively: Bool = false) throws {
         do {
-            try rename(file.url, to: destination)
+            if exclusively {
+                try renameExclusively(file.url, to: destination)
+            } else {
+                try rename(file.url, to: destination)
+            }
         } catch {
             discard(file)
+            if exclusively, (error as NSError).domain == NSPOSIXErrorDomain, (error as NSError).code == Int(EEXIST) {
+                throw VaultFileSystemError.destinationExists(destination.lastPathComponent)
+            }
             throw error
         }
         let landed = linkStatus(at: destination)?.identity
@@ -189,13 +209,22 @@ extension VaultFileSystem {
     ///
     /// A caller writing several files whose renames need not reach the disk in any particular
     /// order passes `synchronizingDirectory: false` and flushes the folder once afterwards.
+    ///
+    /// `exclusively`: for a destination the caller expects to be missing (a new vault, "Save It
+    /// Again"). The rename is `RENAME_EXCL` (design §3), so a file that appeared after the caller
+    /// looked is never written over; this then throws `destinationExists`.
     nonisolated func writeDurably(
         _ data: Data,
         to destination: URL,
         permissions: mode_t = 0o600,
-        synchronizingDirectory: Bool = true
+        synchronizingDirectory: Bool = true,
+        exclusively: Bool = false
     ) throws {
-        try moveIntoPlace(try prepareTemporaryFile(data, for: destination, permissions: permissions), at: destination)
+        try moveIntoPlace(
+            try prepareTemporaryFile(data, for: destination, permissions: permissions),
+            at: destination,
+            exclusively: exclusively
+        )
         if synchronizingDirectory {
             // A volume that cannot flush a directory still has the file itself on disk; the
             // rename is merely less certain to survive a power cut there.
@@ -244,8 +273,16 @@ nonisolated class PosixVaultFileSystem: VaultFileSystem, @unchecked Sendable {
     }
 
     func linkStatus(at url: URL) -> VaultFileStatus? {
+        (try? entryStatus(at: url)) ?? nil
+    }
+
+    func entryStatus(at url: URL) throws -> VaultFileStatus? {
         var info = Darwin.stat()
-        guard lstat(url.path, &info) == 0 else { return nil }
+        guard lstat(url.path, &info) == 0 else {
+            let code = errno
+            if code == ENOENT || code == ENOTDIR { return nil }
+            throw Self.posixError(code)
+        }
         return Self.status(info)
     }
 
@@ -351,7 +388,7 @@ nonisolated class PosixVaultFileSystem: VaultFileSystem, @unchecked Sendable {
         // exFAT and FAT report ENOTSUP when the destination is free (and EEXIST when it is not).
         // There the check and the rename cannot be one step; that race is the best they allow.
         guard code == ENOTSUP else { throw Self.posixError(code) }
-        if linkStatus(at: destination) != nil { throw Self.posixError(EEXIST) }
+        if try entryStatus(at: destination) != nil { throw Self.posixError(EEXIST) }
         try rename(source, to: destination)
     }
 

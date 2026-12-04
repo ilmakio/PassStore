@@ -1,4 +1,5 @@
 import Foundation
+import SystemConfiguration
 import Testing
 @testable import PassStore
 
@@ -80,7 +81,23 @@ struct VaultLocationTests {
         let writer = try #require(metadata.lastWriterID)
         #expect(UUID(uuidString: writer) != nil)
         // The plaintext metadata file must not carry anything that identifies the Mac.
-        #expect(!writer.contains(ProcessInfo.processInfo.hostName))
+        let names = Self.namesOfThisMac()
+        #expect(!names.isEmpty)
+        for name in names {
+            #expect(!writer.localizedCaseInsensitiveContains(name), "the writer id names this Mac (\(name))")
+        }
+    }
+
+    /// The names this Mac goes by, read without the network. Not `ProcessInfo.hostName`: it
+    /// resolves every address of the Mac in reverse through DNS and blocks until that ends,
+    /// which on CI runners took a full minute, on the main actor every other test here needs.
+    private static func namesOfThisMac() -> [String] {
+        var buffer = [CChar](repeating: 0, count: Int(MAXHOSTNAMELEN) + 1)
+        let kernel = gethostname(&buffer, buffer.count) == 0 ? String(cString: buffer) : nil
+        let computer = SCDynamicStoreCopyComputerName(nil, nil) as String?
+        let local = SCDynamicStoreCopyLocalHostName(nil) as String?
+        let names = [kernel, kernel?.components(separatedBy: ".").first, computer, local]
+        return Array(Set(names.compactMap { $0 }.filter { !$0.isEmpty }))
     }
 
     /// A vault written by 1.3 or earlier has no counter at all, and must still open.

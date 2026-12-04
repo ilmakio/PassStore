@@ -54,6 +54,16 @@ enum VaultCryptoError: LocalizedError, Equatable {
     case vaultDataFileMissing
     /// The Touch ID item holds a key the vault no longer uses: the key was changed on another Mac.
     case vaultKeyChangedElsewhere
+    /// The format 2 vault file this session saves to is no longer in its folder (design §5.3).
+    case vaultFileMissing
+    /// The vault's password slots were changed on another Mac (same key). Touch ID cannot prove
+    /// them, so a session that writes needs the master password once.
+    case vaultSlotsChangedElsewhere
+    /// A new vault was not written: a vault file appeared in the folder while it was being
+    /// created, and was left alone.
+    case vaultCreatedElsewhere
+    /// The operation exists for format 1 vaults only so far (rollback copy, password change).
+    case unavailableInVaultFormatV2
 
     var errorDescription: String? {
         switch self {
@@ -113,6 +123,14 @@ enum VaultCryptoError: LocalizedError, Equatable {
             "This folder's vault was upgraded on another Mac, but its data file (vault.v2) is not here. If the folder is still syncing, wait and try again."
         case .vaultKeyChangedElsewhere:
             "The vault key changed on another Mac. Unlock with your master password."
+        case .vaultFileMissing:
+            "The vault file is no longer in its folder. Nothing was saved."
+        case .vaultSlotsChangedElsewhere:
+            "The vault's password settings changed on another Mac. Unlock with your master password."
+        case .vaultCreatedElsewhere:
+            "Another vault appeared in this folder while yours was being created, so nothing was written over it. Unlock that vault, or choose another folder."
+        case .unavailableInVaultFormatV2:
+            "This is not available yet for a vault in the PassStore 2 format."
         }
     }
 }
@@ -1934,11 +1952,57 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
 
 extension FileEncryptedVaultStore: FormatV2VaultSource {
     func inspectFolder() -> VaultFolderInspection {
-        VaultFolderClassifier(fileSystem: fileSystem, directory: currentDirectory).inspect()
+        folderClassifier().inspect()
+    }
+
+    func folderClassifier() -> VaultFolderClassifier {
+        VaultFolderClassifier(fileSystem: fileSystem, directory: currentDirectory)
     }
 
     func formatV2Preamble() -> VaultFormatV2.Preamble? {
-        VaultFolderClassifier(fileSystem: fileSystem, directory: currentDirectory).probeFormatV2Preamble()
+        folderClassifier().probeFormatV2Preamble()
+    }
+
+    func formatV2DataFileIsMissing() -> Bool {
+        folderClassifier().dataFileIsMissing()
+    }
+
+    // MARK: Format 2 writing
+
+    func readFormatV2Header() throws -> VaultFormatV2.Container? {
+        try folderClassifier().readFormatV2Header()
+    }
+
+    func readFormatV2Container() throws -> VaultFormatV2.Container? {
+        let classifier = folderClassifier()
+        let url = currentDirectory.appendingPathComponent(VaultArtifacts.formatV2, isDirectory: false)
+        // Only a confirmed "no such file" is missing; an `lstat` that fails is thrown.
+        guard try fileSystem.entryStatus(at: url) != nil else { return nil }
+        return try classifier.readVaultContainer()
+    }
+
+    func writeFormatV2Vault(_ bytes: Data, creating: Bool) throws {
+        // The folder rules of a format 1 save: owner-only, created durably when missing, and a
+        // folder the owner chose may refuse a mode change without failing the save.
+        try createDirectoryIfMissing(directoryURL)
+        if isInManagedDirectory {
+            try fileSystem.setPermissions(0o700, at: directoryURL)
+        } else {
+            try? fileSystem.setPermissions(0o700, at: directoryURL)
+        }
+        try fileSystem.writeDurably(
+            bytes,
+            to: directoryURL.appendingPathComponent(VaultArtifacts.formatV2, isDirectory: false),
+            exclusively: creating
+        )
+    }
+
+    func writeFormatV2Stub(_ bytes: Data, replacing expected: VaultFolderPackageState) throws {
+        cachedPrimaryPackage = nil
+        guard try folderClassifier().readPackageState() == expected else {
+            throw VaultCryptoError.vaultChangedElsewhere
+        }
+        try fileSystem.writeDurably(bytes, to: primaryPackageURL, exclusively: expected == .absent)
     }
 }
 
@@ -1995,7 +2059,8 @@ final class InMemoryEncryptedVaultStore: EncryptedVaultStore {
     }
 }
 
-private extension JSONEncoder {
+/// Also used by the format 2 writer, whose payload is the same snapshot encoding.
+extension JSONEncoder {
     nonisolated static var vaultEncoder: JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
