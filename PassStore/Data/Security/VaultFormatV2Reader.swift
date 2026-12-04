@@ -56,8 +56,24 @@ nonisolated struct VaultFormatV2Reader: Sendable {
         return try finish(opened)
     }
 
-    /// Decodes an opened file and wipes its plaintext, whatever happens. Internal for tests.
-    func finish(_ opened: VaultFormatV2.OpenedVault) throws -> Opened {
+    /// Opens with the key an open session holds ("Use the Other Version", "Keep My Version").
+    /// A file under another key or vault fails with `vaultKeyChangedElsewhere`. The session's key
+    /// is never wiped here, whatever fails.
+    func open(_ container: VaultFormatV2.Container, with vault: VaultFormatV2.UnlockedVault) throws -> Opened {
+        let opened: VaultFormatV2.OpenedVault
+        do {
+            opened = try VaultFormatV2.open(container, with: vault)
+        } catch VaultFormatV2Error.keyMismatch {
+            throw VaultCryptoError.vaultKeyChangedElsewhere
+        } catch {
+            throw Self.sessionError(error)
+        }
+        return try finish(opened, wipingKeyOnFailure: false)
+    }
+
+    /// Decodes an opened file and wipes its plaintext, whatever happens, and its key if decoding
+    /// fails (unless the key belongs to a session). Internal for tests.
+    func finish(_ opened: VaultFormatV2.OpenedVault, wipingKeyOnFailure: Bool = true) throws -> Opened {
         defer { opened.plaintext.wipe() }
         do {
             // A level-2 feature this build does not know refuses the vault before its contents
@@ -72,7 +88,7 @@ nonisolated struct VaultFormatV2Reader: Sendable {
                 access: access
             )
         } catch {
-            opened.key.wipe()
+            if wipingKeyOnFailure { opened.key.wipe() }
             throw Self.sessionError(error)
         }
     }
@@ -155,6 +171,9 @@ nonisolated struct VaultFormatV2SeenRecord: Codable, Equatable, Sendable {
     /// The last `recentLimit` write identities accepted here, newest last, the current one
     /// included.
     var recent: [Identity]
+    /// The write the accepted version replaced, when it names one. Absent in records written
+    /// before it existed.
+    var parentWrite: Identity?
 
     struct Identity: Codable, Equatable, Hashable, Sendable {
         var epoch: UInt32
@@ -174,6 +193,9 @@ nonisolated struct VaultFormatV2SeenRecord: Codable, Equatable, Sendable {
         var recent = (previous?.recent ?? []).filter { $0 != identity }
         recent.append(identity)
         self.recent = Array(recent.suffix(Self.recentLimit))
+        parentWrite = header.parentWrite.map {
+            Identity(epoch: header.keyEpoch, generation: $0.generation, payloadSalt: $0.payloadSalt)
+        }
     }
 
     /// Design §5.2, applied to an **authenticated** header.
@@ -197,6 +219,7 @@ nonisolated struct VaultFormatV2SeenRecord: Codable, Equatable, Sendable {
             && (writerID.map { $0.count == VaultFormatV2.identifierLength } ?? true)
             && recent.count <= Self.recentLimit
             && recent.allSatisfy { $0.payloadSalt.count == VaultFormatV2.payloadSaltLength }
+            && (parentWrite.map { $0.payloadSalt.count == VaultFormatV2.payloadSaltLength } ?? true)
     }
 }
 

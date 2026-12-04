@@ -73,9 +73,28 @@ protocol FormatV2VaultSource: AnyObject {
     /// Classifies the folder the store points at, keeping the parsed `vault.v2` so the bytes
     /// that were classified are the bytes that get opened.
     func inspectFolder() -> VaultFolderInspection
+    /// A classifier for the folder the store points at. A full inspection reads all of
+    /// `vault.v2`, so the session runs it off the main actor with this.
+    func folderClassifier() -> VaultFolderClassifier
     /// The unauthenticated preamble of `vault.v2`, from its first bytes only, or nil when there
     /// is no readable `vault.v2`. Cheap enough for the lock screen's Touch ID button.
     func formatV2Preamble() -> VaultFormatV2.Preamble?
+    /// True when `vault.package` is the stub and `vault.v2` is missing (P5). Reads at most the
+    /// stub, so the lock screen can ask.
+    func formatV2DataFileIsMissing() -> Bool
+
+    // Writing (design §3). Each write is durable: temporary file, flush, rename, folder flush.
+
+    /// `vault.v2` parsed as far as its header, from its first bytes only: what a save compares
+    /// with the version it is based on (S1). Nil when there is no `vault.v2`; throws when there
+    /// is one that is not a readable vault file, which is never treated as missing.
+    func readFormatV2Header() throws -> VaultFormatV2.Container?
+    /// All of `vault.v2`, parsed but not authenticated. Nil when there is none.
+    func readFormatV2Container() throws -> VaultFormatV2.Container?
+    /// Replaces `vault.v2` (S2, the commit of a save).
+    func writeFormatV2Vault(_ bytes: Data) throws
+    /// Replaces `vault.package` with the 1.x stub.
+    func writeFormatV2Stub(_ bytes: Data) throws
 }
 
 nonisolated struct VaultFolderInspection: Sendable {
@@ -250,6 +269,25 @@ nonisolated struct VaultFolderClassifier {
         return probeVaultHeader(at: url)
     }
 
+    /// `vault.v2` parsed as far as its header, from its first `headerProbeLength` bytes. Nil
+    /// when there is no entry by that name; throws when there is one that is not a readable
+    /// vault file (a link, a FIFO, a rollback copy, something truncated or newer).
+    func readFormatV2Header() throws -> VaultFormatV2.Container? {
+        let url = directory.appendingPathComponent(VaultArtifacts.formatV2, isDirectory: false)
+        guard fileSystem.linkStatus(at: url) != nil else { return nil }
+        let data = try fileSystem.readData(at: url, upToCount: Self.headerProbeLength)
+        if let container = Self.vaultHeader(fromPrefix: data) { return container }
+        // Not the start of a vault file: say why, the way reading all of it would.
+        let parsed = try VaultFormatV2.Container.parse(data)
+        throw parsed.kind == .vault ? VaultFormatV2Error.malformed(.truncated) : VaultFormatV2Error.wrongFileKind
+    }
+
+    /// P5: `vault.package` is the stub and there is no `vault.v2` beside it.
+    func dataFileIsMissing() -> Bool {
+        let url = directory.appendingPathComponent(VaultArtifacts.formatV2, isDirectory: false)
+        return fileSystem.linkStatus(at: url) == nil && readStubIfAny() != nil
+    }
+
     /// `vault.v2`, read with the same 256 MiB cap as every vault file and parsed. Structurally
     /// valid, not authenticated.
     func readVaultContainer() throws -> VaultFormatV2.Container {
@@ -328,6 +366,12 @@ nonisolated struct VaultFolderClassifier {
     /// parser accepts (it only needs the nonce and tag lengths to be present), and nothing beyond
     /// the preamble is used.
     static func vaultPreamble(fromPrefix data: Data) -> VaultFormatV2.Preamble? {
+        vaultHeader(fromPrefix: data)?.preamble
+    }
+
+    /// The same, keeping the parsed header: its `headerBytes` are the file's, exactly. The
+    /// ciphertext and tag of the result are not the file's and must not be used.
+    static func vaultHeader(fromPrefix data: Data) -> VaultFormatV2.Container? {
         guard VaultFormatV2.kind(of: data) == .vault, data.count >= VaultFormatV2.prefixLength else { return nil }
         let bytes = [UInt8](data.prefix(VaultFormatV2.prefixLength))
         let headerLength = Int(bytes[12]) << 24 | Int(bytes[13]) << 16 | Int(bytes[14]) << 8 | Int(bytes[15])
@@ -335,6 +379,6 @@ nonisolated struct VaultFolderClassifier {
         let needed = VaultFormatV2.prefixLength + headerLength + VaultFormatV2.nonceLength + VaultFormatV2.tagLength
         guard data.count >= needed,
               let container = try? VaultFormatV2.Container.parse(data.prefix(needed)) else { return nil }
-        return container.preamble
+        return container
     }
 }

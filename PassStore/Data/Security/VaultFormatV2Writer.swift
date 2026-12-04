@@ -1,0 +1,217 @@
+import CryptoKit
+import Foundation
+
+/// Builds the next `vault.v2` of an open vault (design §3, step S0) and tells whether the file on
+/// disk may be replaced by it (S1, §5.3). Nothing here reads or writes files; the session does,
+/// in the order the design gives.
+nonisolated struct VaultFormatV2Writer: Sendable {
+    /// This install, written into every header (`writerID`).
+    let writerID: UUID
+
+    /// `installIdentifier` is a UUID string (`VaultLocationStore.installIdentifier`). Anything
+    /// else still gets a stable writer ID, the first 16 bytes of its SHA-256, so "saved on this
+    /// Mac" keeps working.
+    init(installIdentifier: String) {
+        if let uuid = UUID(uuidString: installIdentifier) {
+            writerID = uuid
+        } else {
+            let digest = Array(SHA256.hash(data: Data(installIdentifier.utf8)))
+            writerID = UUID(uuid: (digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+                                   digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15]))
+        }
+    }
+
+    var writerIDBytes: Data { withUnsafeBytes(of: writerID.uuid) { Data($0) } }
+
+    /// The first write of a new vault.
+    func firstWrite(savedAt: Date) -> VaultFormatV2.VaultWrite {
+        VaultFormatV2.VaultWrite(
+            generation: 1,
+            writerID: writerID,
+            savedAtMilliseconds: VaultFormatV2.milliseconds(since1970: savedAt)
+        )
+    }
+
+    /// The write that replaces `loaded`: one generation above `loaded` and `generationFloor`,
+    /// based on `parent` (by default `loaded` itself). Features, the migration record and unknown
+    /// non-critical records are carried forward unchanged; `previousKeyID` and `slotsRemoved`
+    /// belong to the first write of an epoch only and are not.
+    func nextWrite(
+        after loaded: VaultFormatV2.Header,
+        parent: VaultFormatV2.WriteIdentity? = nil,
+        generationFloor: UInt64 = 0,
+        savedAt: Date
+    ) throws -> VaultFormatV2.VaultWrite {
+        let (generation, overflow) = max(loaded.generation, generationFloor).addingReportingOverflow(1)
+        guard !overflow else { throw VaultCryptoError.vaultFileDamaged }
+        return VaultFormatV2.VaultWrite(
+            generation: generation,
+            writerID: writerID,
+            savedAtMilliseconds: VaultFormatV2.milliseconds(since1970: savedAt),
+            features: loaded.features,
+            parentWrite: parent ?? loaded.writeIdentity,
+            migratedFrom: loaded.migratedFrom,
+            preservedRecords: loaded.unknownRecords
+        )
+    }
+
+    /// Encodes `snapshot` the way the reader decodes it and seals it. The encoded plaintext is
+    /// wiped before this returns.
+    func seal(
+        _ snapshot: VaultSnapshot,
+        write: VaultFormatV2.VaultWrite,
+        using vault: VaultFormatV2.UnlockedVault
+    ) throws -> VaultFormatV2.SealedFile {
+        try snapshot.validateResourceLimits()
+        var plaintext = try JSONEncoder.vaultEncoder.encode(snapshot)
+        defer { VaultCryptoService.overwrite(&plaintext) }
+        do {
+            return try VaultFormatV2.sealVault(plaintext, write: write, using: vault)
+        } catch {
+            throw VaultFormatV2Reader.sessionError(error)
+        }
+    }
+
+    /// S1 and §5.3: whether `vault.v2` may be replaced by a write with `header`, based on
+    /// `expected` (the header bytes of the version the write replaces; nil when the file is
+    /// expected to be missing).
+    ///
+    /// Uses the file's **unauthenticated** header, which can only ever make a save stop: any
+    /// difference is a conflict for the owner to resolve. The writer invariant comes first: never
+    /// write over another vault, a higher epoch, or the same epoch under another key, so that an
+    /// out-of-date Mac cannot bring a retired key back.
+    static func conflict(
+        onDisk: VaultFormatV2.Container?,
+        expected: Data?,
+        writing header: VaultFormatV2.Header
+    ) -> VaultForeignChange? {
+        guard let onDisk else { return expected == nil ? nil : .fileMissing }
+        if refusesToReplace(onDisk.preamble, writing: header) { return .keyChangedElsewhere }
+        return onDisk.headerBytes == expected ? nil : .changedElsewhere
+    }
+
+    /// True when a file with `preamble` must not be replaced by a write with `header`.
+    static func refusesToReplace(_ preamble: VaultFormatV2.Preamble, writing header: VaultFormatV2.Header) -> Bool {
+        guard preamble.vaultID == header.vaultID else { return true }
+        if preamble.keyEpoch > header.keyEpoch { return true }
+        return preamble.keyEpoch == header.keyEpoch && !VaultFormatV2.constantTimeEquals(preamble.keyID, header.keyID)
+    }
+
+    /// A new vault (random vaultID and key, epoch 1, one password slot), with errors as the
+    /// session reports them. Argon2id runs on the calling thread.
+    static func createVault(password: String, policy: VaultFormatV2.KDFPolicy) throws -> VaultFormatV2.UnlockedVault {
+        do {
+            return try VaultFormatV2.create(password: password, policy: policy)
+        } catch {
+            throw VaultFormatV2Reader.sessionError(error)
+        }
+    }
+}
+
+/// Why a save was refused because of what is on disk (design §5.3), so the UI can offer the ways
+/// out instead of only reporting a failure.
+enum VaultForeignChange: Equatable, Sendable {
+    /// Another copy of PassStore wrote the vault after this session read it (P1).
+    case changedElsewhere
+    /// The vault file in the folder uses another key: its master password was changed on another
+    /// Mac, or another vault was put in its place. Nothing this session holds may be written over
+    /// it.
+    case keyChangedElsewhere
+    /// `vault.v2` is no longer in its folder.
+    case fileMissing
+
+    var error: VaultCryptoError {
+        switch self {
+        case .changedElsewhere: .vaultChangedElsewhere
+        case .keyChangedElsewhere: .vaultKeyChangedElsewhere
+        case .fileMissing: .vaultFileMissing
+        }
+    }
+}
+
+/// An authenticated version of the vault that is not newer than the one this Mac last accepted
+/// (design §5.2), waiting for the owner to use it or not. Nothing is written and this Mac's record
+/// stays as it is until they do.
+struct VaultVersionDecision: Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+        /// P1: the same point in the vault's history as the version this Mac last opened, but a
+        /// different write.
+        case differentVersion
+        /// P3: an older write under the same key. `seenHere` when this Mac has opened exactly
+        /// this version before.
+        case olderVersion(seenHere: Bool)
+        /// P3, strong wording: a copy from before the vault's key was changed. Using it needs a
+        /// key rotation, which this build cannot make, so it can only be declined.
+        case olderKey
+    }
+
+    let kind: Kind
+    /// The offered version's own (writer's) clock.
+    let savedAt: Date
+    let savedOnThisMac: Bool
+    /// When the version this Mac last accepted was saved.
+    let lastOpenedSavedAt: Date?
+    /// The offered version is exactly the one this Mac's own last save replaced: that save may
+    /// have been lost to a power cut. The owner still decides.
+    let possiblePowerLoss: Bool
+    /// Found while unlocking (declining keeps the vault locked), or when the owner chose "Use the
+    /// Other Version" (declining keeps the session as it is).
+    let isAtUnlock: Bool
+
+    init(
+        freshness: VaultFormatV2Freshness,
+        header: VaultFormatV2.Header,
+        record: VaultFormatV2SeenRecord?,
+        writerID: Data,
+        isAtUnlock: Bool
+    ) {
+        switch freshness {
+        case .accept, .differentVersion: kind = .differentVersion
+        case let .olderVersion(seenHere): kind = .olderVersion(seenHere: seenHere)
+        case .olderKey: kind = .olderKey
+        }
+        savedAt = header.savedAt
+        savedOnThisMac = header.writerID == writerID
+        lastOpenedSavedAt = record.map { Date(timeIntervalSince1970: Double($0.savedAtMilliseconds) / 1_000) }
+        let identity = VaultFormatV2SeenRecord.Identity(
+            epoch: header.keyEpoch,
+            generation: header.generation,
+            payloadSalt: header.payloadSalt
+        )
+        possiblePowerLoss = record.map { $0.writerID == writerID && $0.parentWrite == identity } ?? false
+        self.isAtUnlock = isAtUnlock
+    }
+
+    var canUseIt: Bool { kind != .olderKey }
+
+    var title: String {
+        switch kind {
+        case .differentVersion: "This is a different version of the vault"
+        case .olderVersion, .olderKey: "This vault is older than the one this Mac last opened"
+        }
+    }
+
+    var message: String {
+        let saved = savedAt.formatted(date: .abbreviated, time: .shortened)
+        let origin = savedOnThisMac ? "this Mac" : "another Mac"
+        let lastOpened = lastOpenedSavedAt.map { " This Mac has already opened a version saved on \($0.formatted(date: .abbreviated, time: .shortened))." } ?? ""
+        let why = "A sync service or a restored backup can put an older copy back — so can someone with access to the folder."
+        var parts: [String]
+        switch kind {
+        case .differentVersion:
+            parts = ["This copy was saved on \(saved) (\(origin)) at the same point as the version this Mac opened last, but with different contents.\(lastOpened) Another Mac may have saved changes at the same time."]
+        case let .olderVersion(seenHere):
+            parts = ["This copy was saved on \(saved) (\(origin)).\(lastOpened) \(why)"]
+            if seenHere { parts.append("This Mac has opened this exact version before.") }
+        case .olderKey:
+            parts = [
+                "This copy was saved on \(saved) (\(origin)), before the vault's master password was changed.\(lastOpened) \(why)",
+                "PassStore cannot use it. Put the current vault file back in the folder, then unlock again."
+            ]
+        }
+        if possiblePowerLoss {
+            parts.append("It is the version this Mac's last save replaced, so that save may have been lost when the Mac shut down unexpectedly.")
+        }
+        return parts.joined(separator: " ")
+    }
+}

@@ -3934,16 +3934,51 @@ final class VaultViewModel {
         container.sessionManager.dismissForeignChangeNotice()
     }
 
-    /// Discards this session's edits and takes the version on disk.
+    /// Why the last save was refused, while that is unresolved.
+    var foreignVaultChange: VaultForeignChange? { container.sessionManager.foreignChange }
+
+    /// Discards this session's edits and takes the version on disk. A format 2 version older
+    /// than the one this Mac last opened is offered for confirmation first
+    /// (`vaultVersionDecision`).
     func reloadVaultFromDisk() {
         do {
             try container.sessionManager.reloadFromDisk()
+            guard container.sessionManager.pendingVersionDecision == nil else { return }
             reload()
             lastActionMessage = "Reloaded the vault from disk."
         } catch {
-            clearUnlockedState()
+            // A failure that locked the vault takes its contents with it; one that did not
+            // (a damaged or missing file) leaves the session, and this window, as they were.
+            if container.sessionManager.lockState != .unlocked { clearUnlockedState() }
             presentFailure("Couldn’t Reload Vault", message: error.localizedDescription)
         }
+    }
+
+    /// "Lock" in the conflict alerts that have no way to save (file missing, key changed).
+    /// Unsaved changes are discarded.
+    func lockAfterForeignVaultChange() {
+        container.sessionManager.lock()
+    }
+
+    // MARK: - Older and parallel versions (format 2)
+
+    /// A version of the vault older than, or parallel to, the one this Mac last opened, waiting
+    /// for the owner: at unlock, or after "Use the Other Version".
+    var vaultVersionDecision: VaultVersionDecision? { container.sessionManager.pendingVersionDecision }
+
+    func useOfferedVaultVersion() {
+        let session = container.sessionManager
+        let wasUnlocked = session.lockState == .unlocked
+        session.useOfferedVaultVersion()
+        // At unlock, the lock state change reloads this window. After "Use the Other Version"
+        // the session stays unlocked, with other contents.
+        guard wasUnlocked, session.lockState == .unlocked else { return }
+        reload()
+        lastActionMessage = "Reloaded the vault from disk."
+    }
+
+    func declineOfferedVaultVersion() {
+        container.sessionManager.declineOfferedVaultVersion()
     }
 
     /// Keeps this session's edits and writes over the version on disk.
@@ -6214,6 +6249,12 @@ final class MenuBarViewModel {
         if await vault.container.sessionManager.unlockWithBiometrics() {
             vault.reload()
         }
+    }
+
+    /// Touch ID opened a version of the vault older than, or parallel to, the one this Mac last
+    /// opened; the main window asks what to do with it.
+    var isWaitingForVersionDecision: Bool {
+        vault.container.sessionManager.pendingVersionDecision != nil
     }
 
     // MARK: - Commands

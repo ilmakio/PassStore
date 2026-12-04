@@ -203,16 +203,45 @@ struct AppView: View {
         }
         // A vault in a synced folder can be open on two Macs. Whichever saves second lands here,
         // and gets to say which version survives — rather than finding out afterwards that it did
-        // not.
-        .alert("This vault changed somewhere else", isPresented: Binding(
-            get: { viewModel.hasForeignVaultChange },
-            set: { if !$0 { viewModel.dismissForeignVaultChangeNotice() } }
-        )) {
-            Button("Keep My Version") { viewModel.overwriteVaultOnDisk() }
-            Button("Use the Other Version", role: .destructive) { viewModel.reloadVaultFromDisk() }
+        // not. A format 2 vault can also have gone, or changed key (design §5.3).
+        .alert(
+            Self.foreignChangeTitle(viewModel.foreignVaultChange),
+            isPresented: Binding(
+                get: { viewModel.hasForeignVaultChange },
+                set: { if !$0 { viewModel.dismissForeignVaultChangeNotice() } }
+            ),
+            presenting: viewModel.foreignVaultChange
+        ) { change in
+            switch change {
+            case .changedElsewhere:
+                Button("Keep My Version") { viewModel.overwriteVaultOnDisk() }
+                Button("Use the Other Version", role: .destructive) { viewModel.reloadVaultFromDisk() }
+            case .fileMissing:
+                Button("Save It Again") { viewModel.overwriteVaultOnDisk() }
+                Button("Lock", role: .destructive) { viewModel.lockAfterForeignVaultChange() }
+            case .keyChangedElsewhere:
+                Button("Lock", role: .destructive) { viewModel.lockAfterForeignVaultChange() }
+            }
             Button("Decide Later", role: .cancel) { viewModel.dismissForeignVaultChangeNotice() }
-        } message: {
-            Text("Another copy of PassStore wrote this vault after you unlocked it. Keeping your version replaces theirs; using theirs discards the changes you have made since unlocking.")
+        } message: { change in
+            Text(Self.foreignChangeMessage(change))
+        }
+        // §5.2: a version older than, or parallel to, the one this Mac opened last. On the lock
+        // screen, or after "Use the Other Version". Declining is the default.
+        .alert(
+            viewModel.vaultVersionDecision?.title ?? "",
+            isPresented: Binding(
+                get: { viewModel.vaultVersionDecision != nil },
+                set: { if !$0 { viewModel.declineOfferedVaultVersion() } }
+            ),
+            presenting: viewModel.vaultVersionDecision
+        ) { decision in
+            if decision.canUseIt {
+                Button("Use This Version", role: .destructive) { viewModel.useOfferedVaultVersion() }
+            }
+            Button(decision.isAtUnlock ? "Lock" : "Cancel", role: .cancel) { viewModel.declineOfferedVaultVersion() }
+        } message: { decision in
+            Text(decision.message)
         }
         .confirmationDialog(
             viewModel.workspacePendingDeletion.map { "Delete “\($0.name)”?" } ?? "Delete workspace?",
@@ -252,6 +281,25 @@ struct AppView: View {
 
     private var isVaultLocked: Bool {
         viewModel.container.sessionManager.lockState != .unlocked
+    }
+
+    private static func foreignChangeTitle(_ change: VaultForeignChange?) -> String {
+        switch change {
+        case .changedElsewhere, nil: "This vault changed somewhere else"
+        case .fileMissing: "The vault file is no longer in its folder"
+        case .keyChangedElsewhere: "This vault’s master password was changed on another Mac"
+        }
+    }
+
+    private static func foreignChangeMessage(_ change: VaultForeignChange) -> String {
+        switch change {
+        case .changedElsewhere:
+            "Another copy of PassStore wrote this vault after you unlocked it. Keeping your version replaces theirs; using theirs discards the changes you have made since unlocking."
+        case .fileMissing:
+            "It was moved, deleted, or a sync service has not put it back yet. Saving it again writes your version back into the folder; locking discards the changes you have made since unlocking."
+        case .keyChangedElsewhere:
+            "The vault in the folder no longer opens with the key you unlocked with, so PassStore will not save over it. Lock, then unlock with the current master password. The changes you have made since unlocking are not saved."
+        }
     }
 
     @ViewBuilder
@@ -699,6 +747,25 @@ private struct ItemListView: View {
 
     private var isVaultLocked: Bool {
         viewModel.container.sessionManager.lockState != .unlocked
+    }
+
+    private static func foreignChangeTitle(_ change: VaultForeignChange?) -> String {
+        switch change {
+        case .changedElsewhere, nil: "This vault changed somewhere else"
+        case .fileMissing: "The vault file is no longer in its folder"
+        case .keyChangedElsewhere: "This vault’s master password was changed on another Mac"
+        }
+    }
+
+    private static func foreignChangeMessage(_ change: VaultForeignChange) -> String {
+        switch change {
+        case .changedElsewhere:
+            "Another copy of PassStore wrote this vault after you unlocked it. Keeping your version replaces theirs; using theirs discards the changes you have made since unlocking."
+        case .fileMissing:
+            "It was moved, deleted, or a sync service has not put it back yet. Saving it again writes your version back into the folder; locking discards the changes you have made since unlocking."
+        case .keyChangedElsewhere:
+            "The vault in the folder no longer opens with the key you unlocked with, so PassStore will not save over it. Lock, then unlock with the current master password. The changes you have made since unlocking are not saved."
+        }
     }
 
     var body: some View {
@@ -2232,6 +2299,25 @@ private struct ItemDetailView: View {
 
     private var isVaultLocked: Bool {
         viewModel.container.sessionManager.lockState != .unlocked
+    }
+
+    private static func foreignChangeTitle(_ change: VaultForeignChange?) -> String {
+        switch change {
+        case .changedElsewhere, nil: "This vault changed somewhere else"
+        case .fileMissing: "The vault file is no longer in its folder"
+        case .keyChangedElsewhere: "This vault’s master password was changed on another Mac"
+        }
+    }
+
+    private static func foreignChangeMessage(_ change: VaultForeignChange) -> String {
+        switch change {
+        case .changedElsewhere:
+            "Another copy of PassStore wrote this vault after you unlocked it. Keeping your version replaces theirs; using theirs discards the changes you have made since unlocking."
+        case .fileMissing:
+            "It was moved, deleted, or a sync service has not put it back yet. Saving it again writes your version back into the folder; locking discards the changes you have made since unlocking."
+        case .keyChangedElsewhere:
+            "The vault in the folder no longer opens with the key you unlocked with, so PassStore will not save over it. Lock, then unlock with the current master password. The changes you have made since unlocking are not saved."
+        }
     }
 
     @ViewBuilder
@@ -3814,7 +3900,8 @@ private struct LockedVaultOverlay: View {
 
             LockedVaultView(
                 sessionManager: viewModel.container.sessionManager,
-                settings: viewModel.container.settings
+                settings: viewModel.container.settings,
+                chooseAnotherFolder: { viewModel.openVaultInChosenFolder() }
             )
             .vaultHeroContent()
         }
@@ -3824,6 +3911,8 @@ private struct LockedVaultOverlay: View {
 private struct LockedVaultView: View {
     @Bindable var sessionManager: VaultSessionManager
     @Bindable var settings: AppSettingsStore
+    /// P5's way out: open the vault in another folder.
+    let chooseAnotherFolder: () -> Void
 
     @State private var password = ""
     @State private var isConfirmingReset = false
@@ -3835,6 +3924,11 @@ private struct LockedVaultView: View {
     @Environment(\.controlActiveState) private var controlActiveState
 
     private var isSetup: Bool { sessionManager.lockState == .setupRequired }
+
+    /// P5: the folder says the vault was upgraded, but its data file is not there (yet).
+    private var isDataFileMissing: Bool {
+        sessionManager.lockState == .locked && sessionManager.isFormatV2DataFileMissing
+    }
 
     private var showTouchIDBadge: Bool {
         sessionManager.lockState == .locked
@@ -3864,7 +3958,7 @@ private struct LockedVaultView: View {
                     .vaultHeroField(isFocused: isPasswordFocused)
                     .frame(width: 300)
                     .focused($isPasswordFocused)
-                    .disabled(sessionManager.isBusy)
+                    .disabled(sessionManager.isBusy || isDataFileMissing)
                     .onSubmit { submit() }
                     .accessibilityLabel(isSetup ? "New master password" : "Master password")
                     .accessibilityIdentifier("lock-password-field")
@@ -3959,7 +4053,10 @@ private struct LockedVaultView: View {
             }
             .frame(maxWidth: .infinity)
             .accessibilityIdentifier("lock-busy")
-        } else if let message = sessionManager.lastErrorMessage, !message.isEmpty {
+        } else if let message = isDataFileMissing
+                    ? VaultCryptoError.vaultDataFileMissing.localizedDescription
+                    : sessionManager.lastErrorMessage,
+                  !message.isEmpty {
             Text(message)
                 .foregroundStyle(.red)
                 .font(.vaultFootnote)
@@ -3974,7 +4071,24 @@ private struct LockedVaultView: View {
         }
     }
 
+    @ViewBuilder
     private var actions: some View {
+        if isDataFileMissing {
+            HStack(spacing: VaultSpacing.m) {
+                Button("Try Again") { sessionManager.recheckVaultFolder() }
+                    .buttonStyle(VaultButtonStyle(.primary))
+                    .keyboardShortcut(.defaultAction)
+                    .accessibilityIdentifier("lock-data-missing-retry")
+                Button("Choose Another Folder…") { chooseAnotherFolder() }
+                    .buttonStyle(VaultButtonStyle(.secondary))
+                    .accessibilityIdentifier("lock-data-missing-choose-folder")
+            }
+        } else {
+            unlockActions
+        }
+    }
+
+    private var unlockActions: some View {
         HStack(spacing: VaultSpacing.m) {
             // The default action and the visually prominent button are the same button now.
             // They used to be different ones, so Return did not do what the UI implied.
