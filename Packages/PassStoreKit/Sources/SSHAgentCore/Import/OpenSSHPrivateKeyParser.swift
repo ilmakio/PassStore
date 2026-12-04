@@ -21,8 +21,8 @@ public enum SSHKeyImportError: Error, Hashable, Sendable {
     case key(SSHKeyError)
 }
 
-/// The cipher and KDF of an encrypted key, as named in its header. Decrypting is PR 3's work;
-/// this is everything needed to start it.
+/// The cipher and KDF of an encrypted key, as named in its header, and its encrypted bytes:
+/// everything `OpenSSHPrivateKeyDecryptor.decrypt` needs besides the passphrase.
 public struct EncryptedOpenSSHPrivateKey: Hashable, Sendable {
     public enum KDF: Hashable, Sendable {
         /// `bcrypt` with its salt and round count (`PROTOCOL.key` §2).
@@ -48,8 +48,8 @@ public struct EncryptedOpenSSHPrivateKey: Hashable, Sendable {
 /// The result of reading an OpenSSH private key file.
 public enum OpenSSHPrivateKeyFile: Sendable {
     case unencrypted(key: SSHPrivateKey, comment: [UInt8])
-    /// The typed seam for passphrase-protected keys: cipher, KDF and the encrypted bytes. After
-    /// decrypting, pass the plaintext to `OpenSSHPrivateKeyParser.parsePrivateSection`.
+    /// A passphrase-protected key: cipher, KDF and the encrypted bytes. Decrypt it with
+    /// `OpenSSHPrivateKeyDecryptor.decrypt`, which checks the plaintext like an unencrypted key.
     case encrypted(EncryptedOpenSSHPrivateKey)
 }
 
