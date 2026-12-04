@@ -4,9 +4,8 @@
 
 | Version | Supported |
 |---------|-----------|
-| 1.2.x   | Yes       |
-| 1.1.x   | Yes       |
-| 1.0.x   | No        |
+| 1.4.x   | Yes       |
+| < 1.4   | No        |
 
 ## Reporting a Vulnerability
 
@@ -68,6 +67,19 @@ The canonical **user-facing** security write-up (threat model, session, clipboar
 
 - ⌘⌥P is registered with the window server (`RegisterEventHotKey`). PassStore does not request Accessibility permission and does not observe keystrokes outside its own windows. Before 1.2.0 it installed a global `NSEvent` monitor, which required Accessibility and delivered every keystroke from every application to the app.
 
+**Sharing (after 1.4.0)**
+
+- A share is sealed for one recipient with RFC 9180 HPKE in base mode, using CryptoKit's X-Wing suite (ML-KEM-768 + X25519 KEM, HKDF-SHA256, AES-256-GCM). The HPKE `info` binds the format version, suite and recipient key id; the whole header, including the encapsulated key and the ciphertext length, is the AEAD associated data. The plaintext is padded to a multiple of 1 KiB. Format: `PassStore/Domain/Sharing/SealedShareFormat.swift`.
+- Base-mode HPKE only proves the sender knew the recipient's public key, which is public. Authorship comes from an optional ML-DSA-65 signature over the header and the payload, placed inside the ciphertext (sign-then-encrypt): an eavesdropper cannot see who sent the share or replace the signature, and because the signed header names the recipient and the encapsulated key, a recipient cannot re-encrypt a signed share for someone else and keep the signature valid. A share marked as signed whose signature does not verify is rejected, never treated as anonymous. Every opening failure surfaces as one error.
+- The recipient key id is in the clear, so a share reveals whom it is addressed to (as a fingerprint prefix), but not who sent it or its exact size.
+- An anonymous share is confidential but unauthenticated: anyone holding your public key could have made it. A verified contact's signed share updates an existing item in place only if that contact is the item's recorded origin, or, for an item with no recorded origin, after you confirm that item. Every other incoming item that collides with an existing one is added as a separate copy (`PassStore/Presentation/ViewModels/SharingImportPlan.swift`).
+- Your sharing identity (X-Wing and ML-DSA-65 private keys) and your contacts are stored inside the encrypted vault, not in the Keychain or `UserDefaults`.
+
+**Key pair items (after 1.4.0)**
+
+- Key pairs are generated with CryptoKit: Ed25519, ML-DSA-65/87, ML-KEM-768/1024 and X-Wing (`PassStore/Domain/Generators/KeyPairGenerators.swift`). The private key is a vault field like any other secret. The app states each algorithm's limits: Ed25519 is not post-quantum; GitHub and GitLab do not accept ML-DSA keys for SSH; ML-KEM and X-Wing cannot sign, so they cannot be login keys; X-Wing is still an Internet-Draft with no standard key file format.
+- Saving a private key to a file writes it `0600` and warns that the file is outside the vault's protection.
+
 **Clipboard and session**
 
 - A copied value is written with `NSPasteboard.ContentsOptions.currentHostOnly`, so it is not offered to Universal Clipboard, and carries the `org.nspasteboard.ConcealedType` and `TransientType` markers that clipboard managers honour by convention. It is cleared after the chosen interval, on lock, and on quit, in each case only if the clipboard still holds what PassStore put there. Secret values are not selectable as text, so ⌘C cannot bypass these rules.
@@ -80,7 +92,16 @@ The canonical **user-facing** security write-up (threat model, session, clipboar
 
 **Network**
 
-- Vault operations do not transmit vault data. Direct-download builds may use [Sparkle](https://sparkle-project.org/) to fetch an update feed (see `Info.plist`); that is unrelated to encrypting or syncing secrets.
+- Vault operations do not transmit vault data. Direct-download builds use [Sparkle](https://sparkle-project.org/) to fetch an update feed once a day (see `Info.plist`); that is unrelated to encrypting or syncing secrets. Settings › General › Software Updates turns the automatic check off; Check Now still works. A scheduled check that finds an update shows a notice in the app rather than opening Sparkle's window, except for critical updates.
+- Shares travel however you send them; PassStore itself does not upload them anywhere.
+
+**Post-quantum**
+
+- **Stored secrets use symmetric cryptography only.** The vault key is a random 256-bit key; it is wrapped by a key derived from the master password with Argon2id (PBKDF2-HMAC-SHA256 for legacy vaults until their first unlock), and the vault and the wrapped key are encrypted with AES-256-GCM (`PassStore/Data/Security/VaultPersistence.swift`). `.pstore` backups follow the same pattern with their own random key and export password (`PassStore/Data/ImportExport/VaultTransfer.swift`). There is no public-key exchange in this path, so there is nothing to record now and decrypt later with a quantum computer. Grover's algorithm roughly halves the effective strength of a symmetric key, leaving a 256-bit key at roughly 128 bits. Protection still depends on the master password and the export password: a weak password is as easy to guess with or without a quantum computer.
+- **The Touch ID copy of the vault key** is the same symmetric key, stored in the Keychain under biometric access control (`PassStore/Data/Storage/SecretStores.swift`).
+- **Not post-quantum:** Sparkle verifies updates with EdDSA (Ed25519) signatures, and the update feed is fetched over ordinary TLS, whose certificates are classical and whose key exchange is post-quantum only if the system and the server happen to negotiate a hybrid one (PassStore does not require it). Someone able to break those could attack the update channel, for example by offering a forged update; they would not be able to decrypt a vault or a backup with it.
+- **Sharing** uses the X-Wing hybrid KEM, which is designed to stay secure as long as either ML-KEM-768 or X25519 does, and optional ML-DSA-65 signatures (see Sharing above). **Key pair generation** offers NIST post-quantum algorithms alongside Ed25519, with the interoperability limits above.
+- None of this has been independently audited or certified. It relies on Apple CryptoKit's implementations of these algorithms.
 
 **Code references**
 
@@ -90,3 +111,5 @@ The canonical **user-facing** security write-up (threat model, session, clipboar
 | Session, auto-lock, clipboard | `PassStore/Data/Security/VaultSecurity.swift` |
 | Keychain vault key | `PassStore/Data/Storage/SecretStores.swift` |
 | `.pstore` export/import | `PassStore/Data/ImportExport/VaultTransfer.swift` |
+| Sharing format and service | `PassStore/Domain/Sharing/SealedShareFormat.swift`, `PassStore/Data/Sharing/SecretSharingService.swift` |
+| Key pair generation | `PassStore/Domain/Generators/KeyPairGenerators.swift` |

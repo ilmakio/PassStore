@@ -739,6 +739,8 @@ private struct ItemListView: View {
                     MultiSelectionBar(viewModel: viewModel)
                 } else if let message = viewModel.lastActionMessage {
                     StatusFooter(message: message, viewModel: viewModel)
+                } else if viewModel.backup.showsReminder {
+                    BackupReminderFooter(backup: viewModel.backup)
                 }
             }
             .itemListKeyboardShortcuts(

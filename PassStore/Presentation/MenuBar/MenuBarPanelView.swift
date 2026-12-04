@@ -7,14 +7,10 @@ struct MenuBarPanelView: View {
     /// bring back the main window once the user has closed it.
     let onOpenMainWindow: () -> Void
 
-    private var isLocked: Bool {
-        viewModel.vault.container.sessionManager.lockState != .unlocked
-    }
-
     var body: some View {
         Group {
-            if isLocked {
-                lockedContent
+            if let lockedEntry = viewModel.lockedEntry {
+                lockedContent(lockedEntry)
             } else {
                 unlockedContent
             }
@@ -36,13 +32,15 @@ struct MenuBarPanelView: View {
             }
 #endif
 
-            Divider()
+            // "Open PassStore to Unlock" already is this entry while locked without Touch ID.
+            if viewModel.lockedEntry != .openToUnlock, viewModel.lockedEntry != .openToSetUp {
+                Divider()
 
-            Button {
-                NSApp.activate(ignoringOtherApps: true)
-                onOpenMainWindow()
-            } label: {
-                Label("Open Main Window", systemImage: "macwindow")
+                Button {
+                    openMainWindow()
+                } label: {
+                    Label("Open PassStore", systemImage: "macwindow")
+                }
             }
 
             // Works with the main window closed: Settings is a window of its own.
@@ -54,46 +52,97 @@ struct MenuBarPanelView: View {
         }
     }
 
-    @ViewBuilder
-    private var lockedContent: some View {
-        Text("PassStore is locked.")
+    private func openMainWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        onOpenMainWindow()
+    }
 
-        // Unlocking used to require finding and opening the main window first, even when the
-        // Mac could do it with a fingerprint.
-        if viewModel.canUnlockWithBiometrics {
+    @ViewBuilder
+    private func lockedContent(_ entry: MenuBarLockedEntry) -> some View {
+        // Never a title while locked: the lists are not built at all.
+        switch entry {
+        case .unlockWithTouchID:
+            Text("PassStore is locked.")
+
+            // Unlocking used to require finding and opening the main window first, even when the
+            // Mac could do it with a fingerprint.
             Button {
                 Task { await viewModel.unlockWithBiometrics() }
             } label: {
                 Label("Unlock with Touch ID", systemImage: "touchid")
             }
+            .disabled(!viewModel.canUnlockWithBiometrics)
+        case .openToUnlock:
+            Text("PassStore is locked.")
+
+            Button {
+                openMainWindow()
+            } label: {
+                Label("Open PassStore to Unlock", systemImage: "lock.open")
+            }
+        case .openToSetUp:
+            Text("PassStore is not set up yet.")
+
+            Button {
+                openMainWindow()
+            } label: {
+                Label("Open PassStore to Set Up", systemImage: "macwindow")
+            }
         }
     }
 
+    /// A menu-style extra is an `NSMenu`: a text field in it cannot take keyboard focus reliably,
+    /// so search is the command palette, one click away, rather than a field that half works.
     @ViewBuilder
     private var unlockedContent: some View {
-        if viewModel.quickItems.isEmpty {
-            Text("No favorites yet — star an item to reach it from here.")
-        } else {
-            ForEach(viewModel.quickItems, id: \.id) { item in
-                // Only the id is captured: the copy resolves the value when it happens.
-                let itemID = item.id
-                MenuBarItemRow(
-                    title: MenuBarItemRow.title(for: item),
-                    fields: viewModel.quickFieldEntries(for: item),
-                    onCopy: { fieldID in
-                        viewModel.copy(fieldID: fieldID, fromItemID: itemID)
-                    }
-                )
+        let favorites = viewModel.favoriteEntries
+        let recents = viewModel.recentEntries
+
+        Section("Favorites") {
+            if favorites.isEmpty {
+                Text("No favorites yet — star an item to reach it from here.")
+            } else {
+                ForEach(favorites) { entry in
+                    row(for: entry)
+                }
+            }
+        }
+
+        if !recents.isEmpty {
+            Section("Recent") {
+                ForEach(recents) { entry in
+                    row(for: entry)
+                }
             }
         }
 
         Divider()
 
         Button {
-            viewModel.vault.container.sessionManager.lock()
+            viewModel.openCommandPalette(presentingMainWindow: openMainWindow)
+        } label: {
+            Label("Open Command Palette…", systemImage: "magnifyingglass")
+        }
+        .disabled(!viewModel.canOpenCommandPalette)
+
+        Button {
+            viewModel.lock()
         } label: {
             Label("Lock Vault", systemImage: "lock.fill")
         }
+        .disabled(!viewModel.canLock)
+    }
+
+    private func row(for entry: MenuBarItemEntry) -> some View {
+        // Only the id is captured: the copy resolves the value when it happens.
+        let itemID = entry.id
+        return MenuBarItemRow(
+            title: entry.title,
+            fields: entry.fields,
+            onCopy: { fieldID in
+                viewModel.copy(fieldID: fieldID, fromItemID: itemID)
+            }
+        )
     }
 }
 
@@ -119,12 +168,5 @@ private struct MenuBarItemRow: View {
     private static func glyph(for field: MenuBarQuickField) -> String {
         if field.kind == .totp { return "clock.badge.checkmark" }
         return field.isSensitive ? "lock.doc" : "doc.on.doc"
-    }
-
-    static func title(for item: SecretItemEntity) -> String {
-        if let workspace = item.workspace?.name {
-            return "\(item.title) (\(workspace))"
-        }
-        return item.title
     }
 }

@@ -2287,6 +2287,8 @@ private struct DataSettingsPane: View {
 
                 SharingSettingsSection(viewModel: viewModel)
 
+                BackupSettingsSection(settings: settings, backup: viewModel.backup)
+
                 VaultSection("Erase everything", systemImage: "exclamationmark.triangle", tint: .red) {
                     VaultNote(
                         text: "Deletes every secret stored on this Mac and returns PassStore to first-run setup. Useful when handing the machine on, or to start again from a backup.",
@@ -2706,29 +2708,36 @@ struct VaultHealthSheet: View {
             ForEach(Array(findings.enumerated()), id: \.element.id) { index, finding in
                 HStack(alignment: .top, spacing: 8) {
                     Button {
-                        viewModel.selectItem(id: finding.itemID)
-                        dismiss()
+                        if let itemID = finding.itemID {
+                            viewModel.selectItem(id: itemID)
+                            dismiss()
+                        } else {
+                            // The backup finding: replaces this sheet with Export Backup.
+                            viewModel.activeSheet = .export
+                        }
                     } label: {
                         findingRow(finding, showsChevron: true)
                     }
                     .buttonStyle(.plain)
-                    .help("Reveal this item in the list")
+                    .help(finding.kind.isVaultWide ? "Export an encrypted backup now" : "Reveal this item in the list")
                     .accessibilityIdentifier("health-finding-\(finding.id)")
 
-                    Button {
-                        viewModel.ignoreHealthFinding(finding)
-                        report = viewModel.vaultHealthReport()
-                    } label: {
-                        Image(systemName: "bell.slash")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 22, height: 22)
-                            .contentShape(Rectangle())
+                    if !finding.kind.isVaultWide {
+                        Button {
+                            viewModel.ignoreHealthFinding(finding)
+                            report = viewModel.vaultHealthReport()
+                        } label: {
+                            Image(systemName: "bell.slash")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(ignoreHelp(for: finding.kind))
+                        .accessibilityLabel("Ignore this finding")
+                        .accessibilityIdentifier("health-ignore-\(finding.id)")
                     }
-                    .buttonStyle(.plain)
-                    .help(ignoreHelp(for: finding.kind))
-                    .accessibilityLabel("Ignore this finding")
-                    .accessibilityIdentifier("health-ignore-\(finding.id)")
                 }
 
                 if index != findings.count - 1 {
@@ -2811,7 +2820,7 @@ struct VaultHealthSheet: View {
         switch kind {
         // An expired credential has already stopped working, so it reads as loudly as reuse.
         case .reused, .expired: .red
-        case .weak, .expiring: .orange
+        case .weak, .expiring, .backupOverdue: .orange
         case .stale: .vaultAccentStrong
         }
     }
