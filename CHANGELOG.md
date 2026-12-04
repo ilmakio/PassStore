@@ -49,6 +49,13 @@ All notable changes to PassStore are documented here.
   (restoring a backup); changing a setting afterwards retires those, and is never reverted by any
   other undo. A failed import or a failed emptying of Recently Deleted no longer throws away the
   step that was there before it.
+- **A passphrase PassStore generated is no longer called weak.** Nine words on the passphrase list
+  — among them `secret`, `master` and `welcome` — are also on the strength meter's list of common
+  passwords, and the meter judged a phrase by its first word alone, so about one generated phrase in
+  three hundred showed up in the health report as weak. In a passphrase every word is already
+  counted, so a common word now counts against it only when the whole phrase is made of them. The
+  meter also asked a long secret for more distinct characters the longer it got, without limit:
+  every hex secret of 48 bytes or more was "weak", and so, now and then, was a long passphrase.
 
 ### Security
 

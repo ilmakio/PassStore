@@ -1,0 +1,2 @@
+# Golden agent traffic is compared byte for byte: never normalise line endings.
+* -text
