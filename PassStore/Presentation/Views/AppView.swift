@@ -28,15 +28,15 @@ struct AppView: View {
                 // minimise buttons away on the one screen you might well want them on.
                 SidebarView(viewModel: viewModel)
                     .navigationSplitViewColumnWidth(min: 196, ideal: 220, max: 260)
-                    .modifier(HiddenSidebarToggle(isHidden: isVaultLocked || showOnboarding))
+                    .modifier(HiddenSidebarToggle(isHidden: isVaultLocked || presentsOnboarding))
             } content: {
-                ItemListView(viewModel: viewModel)
+                itemListView
                     .navigationSplitViewColumnWidth(min: 240, ideal: 300, max: 420)
             } detail: {
                 ItemDetailView(viewModel: viewModel)
             }
             .navigationSplitViewStyle(.balanced)
-            .disabled(isVaultLocked || showOnboarding)
+            .disabled(isVaultLocked || presentsOnboarding)
             // Attached here rather than on the enclosing ZStack: that already owns a
             // confirmationDialog for workspace deletion and two on one view conflict.
             .confirmationDialog(
@@ -58,7 +58,7 @@ struct AppView: View {
                 Text(viewModel.itemDeletionMessage)
             }
 
-            if showOnboarding {
+            if presentsOnboarding {
                 OnboardingView(
                     sessionManager: viewModel.container.sessionManager,
                     settings: viewModel.container.settings,
@@ -73,7 +73,7 @@ struct AppView: View {
                     .zIndex(1)
             }
 
-            if viewModel.isCommandPalettePresented, !isVaultLocked, !showOnboarding {
+            if viewModel.isCommandPalettePresented, !isVaultLocked, !presentsOnboarding {
                 CommandPaletteOverlay(viewModel: viewModel)
                     .transition(.opacity)
                     .zIndex(2)
@@ -182,7 +182,7 @@ struct AppView: View {
         } message: {
             Text("Everything in Recently Deleted is destroyed, along with every secret it holds. ⌘Z can still put it back until the vault locks.")
         }
-        .alert("PassStore", isPresented: Binding(
+        .alert(viewModel.alertTitle ?? "PassStore", isPresented: Binding(
             get: { viewModel.alertMessage != nil },
             set: { if !$0 { viewModel.alertMessage = nil } }
         )) {
@@ -220,6 +220,9 @@ struct AppView: View {
         } message: {
             Text(workspaceDeletionMessage)
         }
+        .onChange(of: presentsOnboarding, initial: true) { _, isPresented in
+            viewModel.isOnboardingPresented = isPresented
+        }
         .onAppear {
             if viewModel.container.sessionManager.lockState == .setupRequired {
                 showOnboarding = true
@@ -237,6 +240,26 @@ struct AppView: View {
 
     private var isVaultLocked: Bool {
         viewModel.container.sessionManager.lockState != .unlocked
+    }
+
+    @ViewBuilder
+    private var itemListView: some View {
+#if !PASSSTORE_APP_STORE
+        ItemListView(viewModel: viewModel, updateCoordinator: PassStoreSparkleCoordinator.shared)
+#else
+        ItemListView(viewModel: viewModel)
+#endif
+    }
+
+    /// Whether setup is on screen instead of the lock screen.
+    ///
+    /// `showOnboarding` is only set once the view has appeared, so on a first launch the very
+    /// first frame used to build the lock screen and then swap it for setup. The swapped-out
+    /// lock screen was never fully torn down: its password field stayed in the window,
+    /// invisible, on top of the vault, and swallowed every click once setup finished. A vault
+    /// that has not been set up never shows the lock screen at all.
+    private var presentsOnboarding: Bool {
+        showOnboarding || viewModel.container.sessionManager.lockState == .setupRequired
     }
 
     private var workspaceDeletionMessage: String {
@@ -597,6 +620,7 @@ private struct SidebarView: View {
                 .fixedSize()
                 .foregroundStyle(.secondary)
                 .help("New Workspace")
+                .accessibilityLabel("New Workspace")
                 .accessibilityIdentifier("sidebar-new-workspace")
                 Spacer()
             }
@@ -646,6 +670,9 @@ private enum WorkspaceRowID {
 
 private struct ItemListView: View {
     @Bindable var viewModel: VaultViewModel
+#if !PASSSTORE_APP_STORE
+    @Bindable var updateCoordinator: PassStoreSparkleCoordinator
+#endif
     private enum FocusArea: Hashable { case search, list }
     @FocusState private var focusedArea: FocusArea?
 
@@ -676,6 +703,10 @@ private struct ItemListView: View {
                             }
                                 .listRowBackground(rowBackground(for: item))
                         }
+
+                        if viewModel.searchMatchesOutsideView > 0 {
+                            searchAllItemsRow
+                        }
                     }
                     .listStyle(.inset)
                     .focusable()
@@ -705,7 +736,8 @@ private struct ItemListView: View {
                     guard viewModel.isMultiSelecting else { return false }
                     viewModel.clearMultiSelection()
                     return true
-                }
+                },
+                onReturn: { viewModel.editSelectionFromKeyboard() }
             )
             .onChange(of: viewModel.searchFocusRequests) { _, _ in
                 focusedArea = .search
@@ -782,16 +814,31 @@ private struct ItemListView: View {
                 .accessibilityIdentifier("empty-vault-import-env")
             }
         } else if viewModel.hasActiveFilters {
+            let elsewhere = viewModel.searchMatchesOutsideView
             ContentUnavailableView {
                 Label("No Matches", systemImage: "magnifyingglass")
             } description: {
-                Text("No items match the current search and filters.")
-            } actions: {
-                Button("Clear Filters") {
-                    viewModel.clearFilters()
+                if elsewhere > 0 {
+                    Text("Nothing here matches, but \(elsewhere) item\(elsewhere == 1 ? " in All Items does" : "s in All Items do").")
+                } else {
+                    Text("No items match the current search and filters.")
                 }
-                .buttonStyle(VaultButtonStyle(.secondary))
-                .accessibilityIdentifier("empty-list-clear-filters")
+            } actions: {
+                HStack(spacing: VaultSpacing.s) {
+                    Button("Clear Filters") {
+                        viewModel.clearFilters()
+                    }
+                    .buttonStyle(VaultButtonStyle(.secondary))
+                    .accessibilityIdentifier("empty-list-clear-filters")
+
+                    if elsewhere > 0 {
+                        Button("Search All Items") {
+                            viewModel.searchAllItems()
+                        }
+                        .buttonStyle(VaultButtonStyle(.secondary))
+                        .accessibilityIdentifier("empty-list-search-all-items")
+                    }
+                }
             }
         } else {
             ContentUnavailableView {
@@ -802,8 +849,30 @@ private struct ItemListView: View {
         }
     }
 
+    /// Under a scoped search: the matches this view is hiding, one click from being shown.
+    private var searchAllItemsRow: some View {
+        Button {
+            viewModel.searchAllItems()
+        } label: {
+            Label("\(viewModel.searchMatchesOutsideView) more in All Items", systemImage: "magnifyingglass")
+        }
+        .buttonStyle(.vaultLink)
+        .font(.vaultFootnote)
+        .listRowBackground(Color.clear)
+        .help("Search everything except Archived and Recently Deleted")
+        .accessibilityIdentifier("item-list-search-all-items")
+    }
+
     private var listHeader: some View {
         VStack(alignment: .leading, spacing: VaultSpacing.s) {
+#if !PASSSTORE_APP_STORE
+            if let update = updateCoordinator.availableUpdate {
+                UpdateAvailableNotice(update: update) {
+                    updateCoordinator.presentUpdateCheck()
+                }
+            }
+#endif
+
             searchField
 
             if let workspaceID = viewModel.environmentBarWorkspaceID {
@@ -899,6 +968,8 @@ private struct ItemListView: View {
                     .font(.system(size: 8, weight: .bold))
             }
             .buttonStyle(.plain)
+            .help("Remove this filter")
+            .accessibilityLabel("Remove filter \(title)")
         }
         // Primary text on a tinted capsule: the brand yellow is far too light to be readable
         // as text on a near-white background.
@@ -1091,7 +1162,7 @@ private struct ItemRow: View {
                         Image(systemName: "star.fill")
                             .font(.system(size: 9))
                             .foregroundStyle(Color.vaultAccentStrong)
-                            .accessibilityLabel("Favourite")
+                            .accessibilityLabel("Favorite")
                     }
 
                     // An expiry is only worth a glyph once it is close enough to act on.
@@ -1237,30 +1308,30 @@ private struct ItemRow: View {
             viewModel.edit(item)
         }
         Button(
-            item.isFavorite ? "Remove Favorite" : "Add to Favorites",
+            item.isFavorite ? "Remove from Favorites" : "Add to Favorites",
             systemImage: item.isFavorite ? "star.slash" : "star"
         ) {
             viewModel.toggleFavorite(for: item)
         }
         Divider()
-        Button("Copy .env", systemImage: "doc.on.doc") {
+        Button("Copy as .env", systemImage: "doc.on.doc") {
             viewModel.copyEnv(for: item)
         }
         if item.envLayout != nil {
-            Button("Copy .env Values Only", systemImage: "list.bullet.rectangle") {
+            Button("Copy as .env (Values Only)", systemImage: "list.bullet.rectangle") {
                 viewModel.copyEnvValuesOnly(for: item)
             }
         }
-        Button("Copy JSON", systemImage: "curlybraces") {
+        Button("Copy as JSON", systemImage: "curlybraces") {
             viewModel.copyJSON(for: item)
         }
         if item.type == .database {
-            Button("Copy Connection", systemImage: "externaldrive.connected.to.line.below") {
+            Button("Copy Connection String", systemImage: "externaldrive.connected.to.line.below") {
                 viewModel.copyConnectionString(for: item)
             }
         }
         Divider()
-        Button("View History…", systemImage: "clock.arrow.circlepath") {
+        Button("Item History…", systemImage: "clock.arrow.circlepath") {
             viewModel.select(item)
             viewModel.activeSheet = .itemHistory(item.id)
         }
@@ -1269,13 +1340,13 @@ private struct ItemRow: View {
         }
         environmentTransferMenus(for: [item.id])
         Button(
-            item.isArchived ? "Restore" : "Archive",
+            item.isArchived ? "Restore from Archive" : "Archive",
             systemImage: item.isArchived ? "tray.and.arrow.up" : "archivebox"
         ) {
             item.isArchived ? viewModel.restore(item) : viewModel.archive(item)
         }
         Divider()
-        Button("Delete…", systemImage: "trash", role: .destructive) {
+        Button("Move to Recently Deleted", systemImage: "trash", role: .destructive) {
             viewModel.requestDeletion(of: item)
         }
     }
@@ -1335,7 +1406,7 @@ private struct ItemRow: View {
             viewModel.bulkArchive()
         }
         Divider()
-        Button("Delete \(count) Items…", systemImage: "trash", role: .destructive) {
+        Button("Move \(count) Items to Recently Deleted", systemImage: "trash", role: .destructive) {
             viewModel.requestDeletionOfMultiSelection()
         }
     }
@@ -1343,7 +1414,7 @@ private struct ItemRow: View {
 
 // MARK: - List keyboard handling
 
-/// Bare ↑ / ↓ / Escape for the item list.
+/// Bare ↑ / ↓ / Escape / Return for the item list.
 ///
 /// SwiftUI's `onKeyPress` only fires for a focused view, and the list deliberately no longer
 /// owns an AppKit selection — that is what was painting a solid accent block over every
@@ -1355,6 +1426,8 @@ private struct ItemListKeyboardShortcuts: ViewModifier {
     let isEnabled: () -> Bool
     let onMove: (Int) -> Void
     let onEscape: () -> Bool
+    /// Return opens the selected item in the editor; false leaves the key alone.
+    let onReturn: () -> Bool
 
     @State private var monitor: Any?
 
@@ -1362,6 +1435,8 @@ private struct ItemListKeyboardShortcuts: ViewModifier {
         static let upArrow: UInt16 = 126
         static let downArrow: UInt16 = 125
         static let escape: UInt16 = 53
+        static let returnKey: UInt16 = 36
+        static let keypadEnter: UInt16 = 76
     }
 
     func body(content: Content) -> some View {
@@ -1383,6 +1458,8 @@ private struct ItemListKeyboardShortcuts: ViewModifier {
                 return nil
             case Key.escape:
                 return onEscape() ? nil : event
+            case Key.returnKey, Key.keypadEnter:
+                return onReturn() ? nil : event
             default:
                 return event
             }
@@ -1403,6 +1480,9 @@ private struct ItemListKeyboardShortcuts: ViewModifier {
         let chordModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
         guard event.modifierFlags.intersection(chordModifiers).isEmpty else { return false }
         guard let window = event.window, window.attachedSheet == nil else { return false }
+        // An alert or confirmation is a sheet window of its own, and Return there means its
+        // default button, not "edit the row behind it".
+        guard !window.isSheet, NSApp.modalWindow == nil else { return false }
         // Typing anywhere keeps its own arrow and Escape behaviour. A focused `TextField`
         // reports its field editor, which is an `NSTextView`.
         if window.firstResponder is NSTextView { return false }
@@ -1414,11 +1494,68 @@ private extension View {
     func itemListKeyboardShortcuts(
         isEnabled: @escaping () -> Bool,
         onMove: @escaping (Int) -> Void,
-        onEscape: @escaping () -> Bool
+        onEscape: @escaping () -> Bool,
+        onReturn: @escaping () -> Bool
     ) -> some View {
-        modifier(ItemListKeyboardShortcuts(isEnabled: isEnabled, onMove: onMove, onEscape: onEscape))
+        modifier(ItemListKeyboardShortcuts(isEnabled: isEnabled, onMove: onMove, onEscape: onEscape, onReturn: onReturn))
     }
 }
+
+// MARK: - Update notice
+
+#if !PASSSTORE_APP_STORE
+/// Persistent reminder at the top of the item list. It stays until the user acts on the update in
+/// Sparkle's window or a later check no longer finds it, so a background check is not forgotten.
+/// It shows only the version, never anything from the vault, so it is fine while locked.
+private struct UpdateAvailableNotice: View {
+    let update: PassStoreAvailableUpdate
+    let onUpdate: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: VaultSpacing.s) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.title3)
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: VaultSpacing.hair) {
+                Text("Update available: PassStore \(update.displayVersion)")
+                    .font(.vaultFieldLabel)
+                    .foregroundStyle(.primary)
+
+                Text(update.isInformationOnly
+                     ? "Open the update details to learn more."
+                     : "Download and install it when you are ready.")
+                    .font(.vaultFootnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: VaultSpacing.s)
+
+            Button(
+                update.isInformationOnly ? "View Update Details…" : "Download and Install…",
+                action: onUpdate
+            )
+                .buttonStyle(VaultButtonStyle(.secondary))
+                .controlSize(.small)
+                .accessibilityIdentifier("update-available-action")
+        }
+        .padding(.horizontal, VaultSpacing.m)
+        .padding(.vertical, VaultSpacing.s)
+        .background(
+            RoundedRectangle(cornerRadius: VaultRadius.control, style: .continuous)
+                .fill(Color.orange.opacity(0.10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: VaultRadius.control, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.24), lineWidth: 0.5)
+                )
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("update-available-notice")
+    }
+}
+#endif
 
 // MARK: - Status footer
 
@@ -1446,8 +1583,10 @@ private struct StatusFooter: View {
 
                 Spacer(minLength: VaultSpacing.s)
 
-                if let undoLabel = viewModel.undoActionLabel {
-                    Button("Undo") { viewModel.undoLastDestructiveAction() }
+                // Only for the action this message reports, so the button never reaches an
+                // older, unrelated step.
+                if let undoLabel = viewModel.statusUndoLabel {
+                    Button("Undo \(undoLabel)") { viewModel.undoStatusAction() }
                         .buttonStyle(.vaultLink)
                         .font(.vaultRowSubtitle)
                         .help("Undo \(undoLabel.lowercased()) (⌘Z)")
@@ -1516,6 +1655,8 @@ private struct MultiSelectionBar: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .help("Clear Selection")
+                .accessibilityLabel("Clear Selection")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -2200,6 +2341,8 @@ private struct ItemDetailView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .accessibilityIdentifier("detail-item-\(uiIdentifierSlug(item.title))")
+                    // A pinned reveal does not outlive a lock, even for the item selected again after it.
+                    .id(viewModel.lockGeneration)
                 } else if let workspaceID = viewModel.selectedDestination.workspaceID,
                           let workspace = viewModel.workspace(for: workspaceID) {
                     // Standing in a workspace with nothing selected used to say "Select a
@@ -2220,10 +2363,15 @@ private struct ItemDetailView: View {
                         } label: {
                             Label("Edit", systemImage: "square.and.pencil")
                         }
+                        // Same chord as Vault › Edit Item. A shortcut in the window is matched before
+                        // the menu bar's, so it is only claimed when this button would do exactly
+                        // what the menu does; a multi-selection's ⌘E stays with the menu.
+                        .keyboardShortcut(viewModel.canEditSingleItem ? KeyboardShortcut("e", modifiers: [.command]) : nil)
+                        .help("Edit Item (⌘E)")
                         .accessibilityIdentifier("toolbar-detail-edit")
 
                         Menu {
-                            Button("Copy .env", systemImage: "doc.on.doc") {
+                            Button("Copy as .env", systemImage: "doc.on.doc") {
                                 viewModel.copyEnv()
                             }
                             .accessibilityIdentifier("detail-action-env")
@@ -2231,19 +2379,19 @@ private struct ItemDetailView: View {
                             // Only worth offering where the two differ: an item with stored
                             // formatting is the one whose copy carries comments.
                             if item.envLayout != nil {
-                                Button("Copy .env Values Only", systemImage: "list.bullet.rectangle") {
+                                Button("Copy as .env (Values Only)", systemImage: "list.bullet.rectangle") {
                                     viewModel.copyEnvValuesOnly()
                                 }
                                 .accessibilityIdentifier("detail-action-env-values")
                             }
 
-                            Button("Copy JSON", systemImage: "curlybraces") {
+                            Button("Copy as JSON", systemImage: "curlybraces") {
                                 viewModel.copyJSON()
                             }
                             .accessibilityIdentifier("detail-action-json")
 
                             if item.type == .database {
-                                Button("Copy Connection", systemImage: "externaldrive.connected.to.line.below") {
+                                Button("Copy Connection String", systemImage: "externaldrive.connected.to.line.below") {
                                     viewModel.copyConnectionString()
                                 }
                                 .accessibilityIdentifier("detail-action-connection")
@@ -2254,7 +2402,7 @@ private struct ItemDetailView: View {
                         .accessibilityIdentifier("toolbar-detail-copy")
 
                         Menu {
-                            Button("View History…", systemImage: "clock.arrow.circlepath") {
+                            Button("Item History…", systemImage: "clock.arrow.circlepath") {
                                 viewModel.activeSheet = .itemHistory(item.id)
                             }
                             .keyboardShortcut("y", modifiers: [.command])
@@ -2266,7 +2414,7 @@ private struct ItemDetailView: View {
                                 viewModel.duplicateSelectedItem()
                             }
                             Button(
-                                item.isArchived ? "Restore" : "Archive",
+                                item.isArchived ? "Restore from Archive" : "Archive",
                                 systemImage: item.isArchived ? "tray.and.arrow.up" : "archivebox"
                             ) {
                                 if item.isArchived {
@@ -2276,7 +2424,12 @@ private struct ItemDetailView: View {
                                 }
                             }
                             Divider()
-                            Button("Delete…", systemImage: "trash", role: .destructive) {
+                            // Only destroying an item that is already in the trash asks first.
+                            Button(
+                                item.isDeleted ? "Delete Forever…" : "Move to Recently Deleted",
+                                systemImage: item.isDeleted ? "trash.slash" : "trash",
+                                role: .destructive
+                            ) {
                                 viewModel.requestDeletionOfSelectedItem()
                             }
                         } label: {
@@ -2984,10 +3137,11 @@ private struct FieldRow: View {
                             Text("Setup key")
                                 .font(.vaultFieldLabel)
                                 .foregroundStyle(.secondary)
+                            // Not selectable: ⌘C on selected text would put the seed on the
+                            // clipboard with no concealed marker and no auto-clear.
                             Text(field.value)
                                 .font(.vaultValueSmall)
                                 .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -3153,6 +3307,13 @@ private struct FieldRow: View {
             .accessibilityIdentifier("detail-field-value-\(field.key)")
             .accessibilityLabel(field.label)
             .accessibilityHint(accessibilityCopyHint)
+        } else if field.isSensitive {
+            // A secret is never selectable: ⌘C on selected text would put it on the clipboard
+            // with no concealed marker and no auto-clear.
+            valueSurface
+                .onHover(perform: handleHover)
+                .help(helpText)
+                .accessibilityIdentifier("detail-field-value-\(field.key)")
         } else {
             valueSurface
                 .textSelection(.enabled)
@@ -3501,6 +3662,8 @@ private struct ItemDetailHeader: View {
         }
         .buttonStyle(.plain)
         .help(item.isFavorite ? "Remove from Favorites" : "Add to Favorites")
+        .accessibilityLabel("Favorite")
+        .accessibilityAddTraits(item.isFavorite ? .isSelected : [])
         .accessibilityIdentifier("detail-favorite-toggle")
     }
 }
@@ -3684,7 +3847,9 @@ private struct LockedVaultView: View {
                 Button("Forgot your master password?") { isConfirmingReset = true }
                     .buttonStyle(.plain)
                     .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.35))
+                    // 0.5 is the faintest white that clears WCAG AA (4.5:1) on the hero
+                    // background; 0.35 measured about 3.1:1.
+                    .foregroundStyle(.white.opacity(0.5))
                     .padding(.bottom, VaultSpacing.l)
                     .accessibilityIdentifier("lock-forgot-password")
             }

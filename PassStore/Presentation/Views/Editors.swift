@@ -94,10 +94,15 @@ struct ItemCreationFlowSheet: View {
     @State private var envImportSuggestedTitleFromFile: String?
     @State private var envImportSourceURL: URL?
     @State private var envImportLinkToFile = true
+    /// The draft as the sheet opened, so Cancel can tell whether there is anything to lose.
+    @State private var originalDraft: SecretItemDraft
+    @State private var isConfirmingDiscard = false
 
     init(viewModel: VaultViewModel) {
         self.viewModel = viewModel
-        _draft = State(initialValue: viewModel.newItemDraft())
+        let draft = viewModel.newItemDraft()
+        _draft = State(initialValue: draft)
+        _originalDraft = State(initialValue: draft)
     }
 
     var body: some View {
@@ -110,7 +115,7 @@ struct ItemCreationFlowSheet: View {
         ) {
             Spacer(minLength: 0)
 
-            Button("Cancel") { dismiss() }
+            Button("Cancel") { cancel() }
                 .buttonStyle(VaultButtonStyle(.secondary))
                 .keyboardShortcut(.cancelAction)
 
@@ -135,9 +140,25 @@ struct ItemCreationFlowSheet: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 680, height: 700)
+        .frame(minWidth: 620, idealWidth: 680, maxWidth: 1200, minHeight: 520, idealHeight: 700, maxHeight: 1400)
         .sheet(isPresented: $showWorkspaceSheet) {
             WorkspaceEditorSheet(title: "New Workspace", draft: .empty, onSave: onSaveWorkspace)
+        }
+        .discardChangesPrompt(hasChanges: hasUnsavedChanges, isPresented: $isConfirmingDiscard) { dismiss() }
+    }
+
+    /// Staged `.env` text counts as work: Save would parse it into the item.
+    private var hasUnsavedChanges: Bool {
+        EditorDraftChanges.hasChanges(draft, comparedTo: originalDraft)
+            || EditorDraftChanges.hasPendingText(envImportPasteBuffer)
+            || EditorDraftChanges.hasPendingText(tagText)
+    }
+
+    private func cancel() {
+        if hasUnsavedChanges {
+            isConfirmingDiscard = true
+        } else {
+            dismiss()
         }
     }
 
@@ -182,6 +203,9 @@ struct ItemEditorSheet: View {
     @State private var draft: SecretItemDraft
     @State private var tagText = ""
     @State private var showWorkspaceSheet = false
+    /// The draft as the sheet opened, so Cancel can tell whether there is anything to lose.
+    @State private var originalDraft: SecretItemDraft
+    @State private var isConfirmingDiscard = false
 
     init(
         viewModel: VaultViewModel,
@@ -193,6 +217,7 @@ struct ItemEditorSheet: View {
         self.title = title
         self.onSave = onSave
         _draft = State(initialValue: draft)
+        _originalDraft = State(initialValue: draft)
     }
 
     var body: some View {
@@ -205,7 +230,7 @@ struct ItemEditorSheet: View {
         ) {
             Spacer(minLength: 0)
 
-            Button("Cancel") { dismiss() }
+            Button("Cancel") { cancel() }
                 .buttonStyle(VaultButtonStyle(.secondary))
                 .keyboardShortcut(.cancelAction)
 
@@ -233,9 +258,23 @@ struct ItemEditorSheet: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 680, height: 700)
+        .frame(minWidth: 620, idealWidth: 680, maxWidth: 1200, minHeight: 520, idealHeight: 700, maxHeight: 1400)
         .sheet(isPresented: $showWorkspaceSheet) {
             WorkspaceEditorSheet(title: "New Workspace", draft: .empty, onSave: handleWorkspaceSave)
+        }
+        .discardChangesPrompt(hasChanges: hasUnsavedChanges, isPresented: $isConfirmingDiscard) { dismiss() }
+    }
+
+    private var hasUnsavedChanges: Bool {
+        EditorDraftChanges.hasChanges(draft, comparedTo: originalDraft)
+            || EditorDraftChanges.hasPendingText(tagText)
+    }
+
+    private func cancel() {
+        if hasUnsavedChanges {
+            isConfirmingDiscard = true
+        } else {
+            dismiss()
         }
     }
 
@@ -621,8 +660,9 @@ private struct ItemEditorContent: View {
             Image(systemName: draft.isFavorite ? "star.fill" : "star")
         }
         .buttonStyle(VaultIconButtonStyle(isActive: draft.isFavorite))
-        .help(draft.isFavorite ? "Remove from favourites" : "Add to favourites")
-        .accessibilityLabel("Favourite")
+        .help(draft.isFavorite ? "Remove from Favorites" : "Add to Favorites")
+        .accessibilityLabel("Favorite")
+        .accessibilityAddTraits(draft.isFavorite ? .isSelected : [])
         .accessibilityIdentifier("editor-favorite-toggle")
     }
 
@@ -1065,6 +1105,9 @@ struct WorkspaceEditorSheet: View {
     /// Environments whose `.env` file mapping is open for editing. A mapping that already exists
     /// is always shown; the rest stay behind a menu entry so the common row keeps one line.
     @State private var mappingEditorIDs: Set<UUID> = []
+    /// The draft as the sheet opened, so Cancel can tell whether there is anything to lose.
+    @State private var originalDraft: WorkspaceDraft
+    @State private var isConfirmingDiscard = false
 
     init(
         title: String,
@@ -1076,6 +1119,7 @@ struct WorkspaceEditorSheet: View {
         self.onSave = onSave
         self.environmentUsage = environmentUsage
         _draft = State(initialValue: draft)
+        _originalDraft = State(initialValue: draft)
     }
 
     var body: some View {
@@ -1086,7 +1130,7 @@ struct WorkspaceEditorSheet: View {
             tint: Color(hex: draft.colorHex)
         ) {
             Spacer(minLength: 0)
-            Button("Cancel") { dismiss() }
+            Button("Cancel") { cancel() }
                 .buttonStyle(VaultButtonStyle(.secondary))
                 .keyboardShortcut(.cancelAction)
             Button("Save") {
@@ -1104,6 +1148,19 @@ struct WorkspaceEditorSheet: View {
             legacyBody
         }
         .frame(width: 460, height: 620)
+        .discardChangesPrompt(hasChanges: hasUnsavedChanges, isPresented: $isConfirmingDiscard) { dismiss() }
+    }
+
+    private var hasUnsavedChanges: Bool {
+        EditorDraftChanges.hasChanges(draft, comparedTo: originalDraft)
+    }
+
+    private func cancel() {
+        if hasUnsavedChanges {
+            isConfirmingDiscard = true
+        } else {
+            dismiss()
+        }
     }
 
     private var legacyBody: some View {
@@ -1302,6 +1359,8 @@ struct WorkspaceEditorSheet: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
+                .help("Environment options")
+                .accessibilityLabel(value.name.isEmpty ? "Environment options" : "Options for \(value.name)")
                 .accessibilityIdentifier("workspace-environment-menu-\(index)")
             }
 
@@ -2020,6 +2079,8 @@ struct EnvironmentMatrixSheet: View {
             }
             .buttonStyle(.plain)
             .help(isShared ? "Same value as another environment — open the secret" : "Open the secret that defines it")
+            .accessibilityLabel(isShared ? "Same value as another environment" : "Defined")
+            .accessibilityHint("Opens the secret that defines it")
         case .blank:
             Image(systemName: "circle")
                 .font(.system(size: 10))
@@ -2429,6 +2490,10 @@ private struct GeneralSettingsPane: View {
                     VaultNote(text: "With the window closed, PassStore leaves the Dock and ⌘-Tab and stays reachable from its menu bar item and its shortcut. Opening the window puts it back, so the menus are always there when there is a window to use them on.")
                 }
 
+#if !PASSSTORE_APP_STORE
+                SoftwareUpdatesSettingsSection(coordinator: PassStoreSparkleCoordinator.shared)
+#endif
+
                 VaultSection("Shortcuts", systemImage: "command") {
                     Toggle("Global command palette", isOn: $settings.globalCommandPaletteHotkeyEnabled)
                         .toggleStyle(.checkbox)
@@ -2491,6 +2556,73 @@ private struct GeneralSettingsPane: View {
         isShortcutUnavailable = GlobalCommandPaletteHotkey.shared.isShortcutUnavailable
     }
 }
+
+#if !PASSSTORE_APP_STORE
+private struct SoftwareUpdatesSettingsSection: View {
+    @Bindable var coordinator: PassStoreSparkleCoordinator
+
+    var body: some View {
+        VaultSection("Software Updates", systemImage: "arrow.down.circle") {
+            // Contacting a server is a privacy choice, so it is visible and reversible here.
+            // Sparkle stores the setting itself; the toggle reads and writes Sparkle's value.
+            Toggle("Check for updates automatically", isOn: $coordinator.automaticallyChecksForUpdates)
+                .toggleStyle(.checkbox)
+                .disabled(!coordinator.isUpdaterRunning)
+                .accessibilityIdentifier("settings-automatic-update-checks")
+
+            VaultNote(text: coordinator.automaticallyChecksForUpdates
+                ? "Once a day PassStore asks its update server for the latest version. Nothing from your vault is ever sent."
+                : "PassStore only contacts its update server when you click Check Now.")
+
+            if let update = coordinator.availableUpdate {
+                VaultNote(
+                    text: "PassStore \(update.displayVersion) is available.",
+                    tone: .warning,
+                    systemImage: "arrow.down.circle.fill"
+                )
+
+                Button(update.isInformationOnly ? "View Update Details…" : "Download and Install…") {
+                    coordinator.presentUpdateCheck()
+                }
+                .buttonStyle(VaultButtonStyle(.primary))
+                .controlSize(.small)
+                .accessibilityIdentifier("settings-update-action")
+            }
+
+            Button("Check Now") {
+                coordinator.presentUpdateCheck()
+            }
+            .buttonStyle(VaultButtonStyle(.secondary))
+            .controlSize(.small)
+            .disabled(!coordinator.isUpdaterRunning)
+            .accessibilityIdentifier("settings-check-for-updates")
+
+            notificationsRow
+        }
+        .task { await coordinator.refreshSettingsState() }
+    }
+
+    /// Permission is only ever requested from this explicit click, never by a background check.
+    @ViewBuilder
+    private var notificationsRow: some View {
+        switch coordinator.notificationPermission {
+        case .notRequested:
+            Button("Notify Me About Updates…") {
+                Task { await coordinator.requestNotificationPermission() }
+            }
+            .buttonStyle(VaultButtonStyle(.secondary))
+            .controlSize(.small)
+            .accessibilityIdentifier("settings-update-notifications")
+        case .allowed:
+            VaultNote(text: "PassStore also posts a notification when it finds an update.")
+        case .denied:
+            VaultNote(text: "Update notifications are turned off for PassStore in System Settings › Notifications. The notice in the item list still appears.")
+        case .unknown:
+            EmptyView()
+        }
+    }
+}
+#endif
 
 // MARK: - Vault health
 
@@ -2724,6 +2856,7 @@ struct BulkEditSheet: View {
     /// Captured on appear: applying the edit clears the selection, and the footer should keep
     /// showing the count it acted on rather than dropping to zero mid-dismiss.
     @State private var targetCount = 0
+    @State private var isConfirmingDiscard = false
 
     private var removableTags: [String] {
         viewModel.commonTagsInMultiSelection
@@ -2741,7 +2874,7 @@ struct BulkEditSheet: View {
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            Button("Cancel") { dismiss() }
+            Button("Cancel") { cancel() }
                 .buttonStyle(VaultButtonStyle(.secondary))
                 .keyboardShortcut(.cancelAction)
 
@@ -2760,6 +2893,19 @@ struct BulkEditSheet: View {
         }
         .frame(width: 580, height: 600)
         .onAppear { targetCount = viewModel.multiSelectedIDs.count }
+        .discardChangesPrompt(hasChanges: hasUnsavedChanges, isPresented: $isConfirmingDiscard) { dismiss() }
+    }
+
+    private var hasUnsavedChanges: Bool {
+        EditorDraftChanges.hasChanges(draft, pendingTag: tagText)
+    }
+
+    private func cancel() {
+        if hasUnsavedChanges {
+            isConfirmingDiscard = true
+        } else {
+            dismiss()
+        }
     }
 
     private var tagsSection: some View {
@@ -3003,10 +3149,11 @@ struct PasswordGeneratorPanel: View {
         }
     }
 
+    // Not selectable: the Copy button goes through the clipboard service, which marks the value
+    // concealed, keeps it on this Mac and clears it; ⌘C on selected text did none of that.
     private var generatedValue: some View {
         Text(password.isEmpty ? " " : password)
             .font(.system(.body, design: .monospaced))
-            .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
             .multilineTextAlignment(.leading)
             .fixedSize(horizontal: false, vertical: true)
@@ -4244,6 +4391,8 @@ private struct FlowTagView: View {
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
+                        .help("Remove this tag")
+                        .accessibilityLabel("Remove tag \(tag)")
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)

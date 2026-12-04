@@ -41,3 +41,6 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=''
+
+      - name: Test PassStoreKit package
+        run: swift test --package-path Packages/PassStoreKit

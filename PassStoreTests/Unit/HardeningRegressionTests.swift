@@ -101,16 +101,20 @@ struct HardeningRegressionTests {
         let session = VaultSessionManager(
             defaults: defaults,
             settings: settings,
-            cryptoService: VaultCryptoService(defaultIterations: 20_000, defaultOpsLimit: 2, defaultMemLimit: 64 * 1_024 * 1_024),
+            cryptoService: VaultCryptoService(defaultIterations: 20_000, defaultOpsLimit: 1, defaultMemLimit: 8_192),
             vaultStore: store,
             keyStore: InMemoryVaultKeyStore(isBiometricHardwareAvailable: false),
             memoryStore: memory
         )
         session.createVaultSynchronously(password: "test-password")
         session.lock()
+        try #require(session.lockState == .locked, "\(session.lastErrorMessage ?? "no vault was created")")
 
-        let unlock = Task { await session.unlockWithPassword("test-password") }
-        for _ in 0..<200 where !session.isBusy { await Task.yield() }
+        // `Task.immediate` runs the unlock on this actor, synchronously, up to its first real
+        // suspension — the key derivation it hands off the main actor — and returns only then.
+        // Nothing can resume the unlock until this test suspends, so the lock below lands while it
+        // is provably in flight, however fast or slow the derivation turns out to be.
+        let unlock = Task.immediate { await session.unlockWithPassword("test-password") }
         #expect(session.isBusy)
 
         session.lockForSystemEvent()
@@ -140,13 +144,15 @@ struct HardeningRegressionTests {
         session.lock()
         defer { keyStore.releaseAllReads() }
 
+        // The Keychain read runs on a detached task, so its start is awaited rather than hoped for.
+        var startedReads = keyStore.startedReads.makeAsyncIterator()
         let first = Task { await session.unlockWithBiometrics() }
-        for _ in 0..<10_000 where keyStore.startedReadCount < 1 { await Task.yield() }
+        #expect(await startedReads.next() == 0)
         #expect(keyStore.startedReadCount == 1)
 
         session.lock()
         let second = Task { await session.unlockWithBiometrics() }
-        for _ in 0..<10_000 where keyStore.startedReadCount < 2 { await Task.yield() }
+        #expect(await startedReads.next() == 1)
         #expect(keyStore.startedReadCount == 2)
         #expect(session.isBusy)
         #expect(session.isPresentingBiometricPrompt)
@@ -1362,8 +1368,15 @@ nonisolated private final class BlockingBiometricKeyStore: VaultKeyStore, @unche
     private var key: Data?
     private var readCount = 0
     private let releases = [DispatchSemaphore(value: 0), DispatchSemaphore(value: 0)]
+    private let startedReadsContinuation: AsyncStream<Int>.Continuation
 
     let isBiometricHardwareAvailable = true
+    /// Yields each read's index as it begins, before it blocks on its release.
+    let startedReads: AsyncStream<Int>
+
+    init() {
+        (startedReads, startedReadsContinuation) = AsyncStream.makeStream(of: Int.self)
+    }
 
     var startedReadCount: Int { lock.withLock { readCount } }
 
@@ -1379,6 +1392,7 @@ nonisolated private final class BlockingBiometricKeyStore: VaultKeyStore, @unche
             return (index, key)
         }
         guard index < releases.count else { throw VaultKeyStoreError.invalidData }
+        startedReadsContinuation.yield(index)
         releases[index].wait()
         guard let storedKey, storedKey.count == 32 else { throw VaultKeyStoreError.itemNotFound }
         return storedKey
@@ -1411,6 +1425,7 @@ private final class RejectingRollbackStore: EncryptedVaultStore {
     func rollbackCopyDate() -> Date? { nil }
     func restoreRollbackCopy() throws -> RollbackSettingsPayload? { throw HardeningTestFailure.rollbackUnavailable }
     func discardRollbackCopy() throws { throw HardeningTestFailure.rollbackUnavailable }
+    func rewrapRollbackCopy(with wrappedVaultKey: WrappedVaultKey) throws {}
 }
 
 @MainActor
@@ -1433,6 +1448,9 @@ private final class ToggleSaveStore: EncryptedVaultStore {
     func rollbackCopyDate() -> Date? { base.rollbackCopyDate() }
     func restoreRollbackCopy() throws -> RollbackSettingsPayload? { try base.restoreRollbackCopy() }
     func discardRollbackCopy() throws { try base.discardRollbackCopy() }
+    func rewrapRollbackCopy(with wrappedVaultKey: WrappedVaultKey) throws {
+        try base.rewrapRollbackCopy(with: wrappedVaultKey)
+    }
 }
 
 @MainActor
@@ -1466,4 +1484,7 @@ private final class OneShotSaveFailureStore: EncryptedVaultStore {
     func rollbackCopyDate() -> Date? { base.rollbackCopyDate() }
     func restoreRollbackCopy() throws -> RollbackSettingsPayload? { try base.restoreRollbackCopy() }
     func discardRollbackCopy() throws { try base.discardRollbackCopy() }
+    func rewrapRollbackCopy(with wrappedVaultKey: WrappedVaultKey) throws {
+        try base.rewrapRollbackCopy(with: wrappedVaultKey)
+    }
 }

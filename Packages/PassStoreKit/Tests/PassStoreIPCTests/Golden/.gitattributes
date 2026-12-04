@@ -1,0 +1,2 @@
+# Golden encodings are compared byte for byte: never normalise line endings or add newlines.
+* -text

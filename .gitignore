@@ -3,6 +3,10 @@ build/
 DerivedData/
 *.xcarchive
 
+# Swift packages
+Packages/*/.build/
+Packages/*/.swiftpm/
+
 # Secrets & signing
 .env
 .env.*

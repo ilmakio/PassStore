@@ -165,7 +165,8 @@ struct PassStoreCommands: Commands {
                 Button {
                     viewModel.copyPrimaryFieldOfSelectedItem()
                 } label: {
-                    Label("Copy Password", systemImage: "key.horizontal")
+                    // Named after the field it copies — an API key as often as a password.
+                    Label(viewModel.primaryCopyCommandTitle, systemImage: "key.horizontal")
                 }
                 .keyboardShortcut("c", modifiers: [.command, .shift])
                 .disabled(!canUseClipboardActions)
@@ -226,9 +227,13 @@ struct PassStoreCommands: Commands {
     /// SwiftUI text fields use an NSTextView field editor. Restricting this to editable text
     /// views keeps unrelated responders from intercepting the vault's own undo command.
     private var activeTextUndoManager: UndoManager? {
+        activeEditableTextView?.undoManager
+    }
+
+    private var activeEditableTextView: NSTextView? {
         guard let textView = NSApp.keyWindow?.firstResponder as? NSTextView,
               textView.isEditable else { return nil }
-        return textView.undoManager
+        return textView
     }
 
     private var canUndo: Bool {
@@ -379,6 +384,10 @@ struct PassStoreCommands: Commands {
 
                 Divider()
 
+                itemCommands
+
+                Divider()
+
                 Button {
                     guard let item = viewModel.selectedItem else { return }
                     viewModel.activeSheet = .itemHistory(item.id)
@@ -413,6 +422,63 @@ struct PassStoreCommands: Commands {
                 .disabled(isLocked || viewModel.trashCount == 0)
             }
         }
+    }
+
+    /// Edit, duplicate, favourite, archive and delete for the selection.
+    ///
+    /// These used to exist only as buttons and context-menu entries, so they had no shortcut and
+    /// the menu bar never said they existed. The view model decides when each applies — nothing
+    /// selected, a locked vault, setup or a sheet on screen all disable them — and acts on the
+    /// whole multi-selection where the list supports that.
+    @ViewBuilder
+    private var itemCommands: some View {
+        Button {
+            viewModel.perform(.edit)
+        } label: {
+            Label(viewModel.title(for: .edit), systemImage: "square.and.pencil")
+        }
+        .keyboardShortcut("e", modifiers: [.command])
+        .disabled(!viewModel.canPerform(.edit))
+
+        Button {
+            viewModel.perform(.duplicate)
+        } label: {
+            Label(viewModel.title(for: .duplicate), systemImage: "plus.square.on.square")
+        }
+        .keyboardShortcut("d", modifiers: [.command])
+        .disabled(!viewModel.canPerform(.duplicate))
+
+        Button {
+            viewModel.perform(.toggleFavorite)
+        } label: {
+            Label(viewModel.title(for: .toggleFavorite), systemImage: "star")
+        }
+        .keyboardShortcut("f", modifiers: [.command, .shift])
+        .disabled(!viewModel.canPerform(.toggleFavorite))
+
+        // ⌃⌘A, as Archive is in Mail.
+        Button {
+            viewModel.perform(.toggleArchive)
+        } label: {
+            Label(viewModel.title(for: .toggleArchive), systemImage: "archivebox")
+        }
+        .keyboardShortcut("a", modifiers: [.command, .control])
+        .disabled(!viewModel.canPerform(.toggleArchive))
+
+        Button {
+            // In a text field ⌘⌫ deletes to the start of the line. Menu key equivalents are
+            // matched before the field sees the key, so hand it back rather than take an item
+            // away from someone who was only editing a search.
+            if let textView = activeEditableTextView {
+                textView.deleteToBeginningOfLine(nil)
+                return
+            }
+            viewModel.perform(.moveToRecentlyDeleted)
+        } label: {
+            Label(viewModel.title(for: .moveToRecentlyDeleted), systemImage: "trash")
+        }
+        .keyboardShortcut(.delete, modifiers: [.command])
+        .disabled(!viewModel.canPerform(.moveToRecentlyDeleted))
     }
 
     // MARK: - Help

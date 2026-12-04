@@ -37,7 +37,11 @@ final class VaultViewModel {
     var searchText = ""
     var selectedType: SecretItemType?
     var activeSheet: VaultSheet?
-    var alertMessage: String?
+    var alertMessage: String? {
+        didSet { if alertMessage == nil { alertTitle = nil } }
+    }
+    /// What failed, shown as the alert's title. Nil keeps the plain "PassStore" title.
+    var alertTitle: String?
     var isSettingsPresented = false
 
     /// Set by the sidebar's Delete Workspace action; drives the confirmation alert in `AppView`.
@@ -52,6 +56,8 @@ final class VaultViewModel {
     var commandPaletteQuery = ""
     /// Shared so the View menu and the split view's own toggle drive the same state.
     var isSidebarVisible = true
+    /// Mirrors `AppView`'s setup flow, so the item commands stand down while it is on screen.
+    var isOnboardingPresented = false
     /// Cancels installation of async crypto results after lock, dismissal or a newer request.
     @ObservationIgnored private var transientOperationGeneration: UInt64 = 0
 
@@ -62,6 +68,12 @@ final class VaultViewModel {
             existingLockHandler?()
             self?.clearUnlockedState()
         }
+        let existingWillLockHandler = container.sessionManager.onWillLock
+        container.sessionManager.onWillLock = { [weak self] in
+            existingWillLockHandler?()
+            self?.rememberPlace()
+        }
+        placeBeforeLock = Self.persistedPlace(in: container.settings)
         reload()
         applyUITestLaunchOverrides()
     }
@@ -751,7 +763,7 @@ final class VaultViewModel {
                 ? "Imported \(outcome.imported) \(outcome.imported == 1 ? "file" : "files") from \(folder.folderName)."
                 : "Imported \(outcome.imported) of \(selected.count). Could not read: \(outcome.failures.joined(separator: ", "))."
         } else if !outcome.failures.isEmpty {
-            alertMessage = "None of the selected files could be read: \(outcome.failures.joined(separator: ", "))."
+            presentFailure("Couldn’t Import .env Files", message: "None of the selected files could be read: \(outcome.failures.joined(separator: ", ")).")
         }
     }
 
@@ -1282,6 +1294,8 @@ final class VaultViewModel {
         }
         guard !moving.isEmpty else { return }
 
+        let previousUndo = undoStep
+        captureUndo("Move to Environment", restoringSelection: true)
         do {
             try container.memoryStore.performTransaction {
                 for item in moving {
@@ -1293,12 +1307,13 @@ final class VaultViewModel {
                 }
             }
         } catch {
+            undoStep = previousUndo
             handleMutationFailure(error)
             return
         }
         reload()
         let noun = moving.count == 1 ? "secret" : "secrets"
-        lastActionMessage = "Moved \(moving.count) \(noun) to \(destination.title)."
+        announceUndoable("Moved \(moving.count) \(noun) to \(destination.title).")
     }
 
     /// Environments a selection can be sent to: the ones its workspace offers, minus the one it is
@@ -1468,6 +1483,53 @@ final class VaultViewModel {
         setSelectedType(nil)
     }
 
+    // MARK: - Search beyond the current view
+
+    @ObservationIgnored private var matchesOutsideViewCache: (key: FilterFingerprint, value: Int)?
+
+    /// True when the list is narrower than All Items — another destination, or a type filter —
+    /// so a search here can miss items that exist.
+    var isSearchScopedToView: Bool {
+        selectedDestination != .library(.allItems) || selectedType != nil
+    }
+
+    /// How many items in All Items match the search but are not in this list.
+    ///
+    /// "Everywhere" is All Items: archived and deleted items are found only from their own
+    /// destinations, as before. Computed once per query, destination or vault change, with the
+    /// same matcher the list uses, and only while something is being searched for in a scoped view.
+    var searchMatchesOutsideView: Int {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty, isSearchScopedToView else { return 0 }
+        let visible = filteredItems
+        let key = FilterFingerprint(
+            destination: selectedDestination,
+            type: selectedType,
+            query: query,
+            sortOrder: sortOrder,
+            generation: vaultGeneration
+        )
+        if let cached = matchesOutsideViewCache, cached.key == key {
+            return cached.value
+        }
+        let visibleIDs = Set(visible.map(\.id))
+        let count = items.reduce(into: 0) { count, item in
+            if Self.matches(section: .allItems, item: item),
+               !visibleIDs.contains(item.id),
+               matchesQuery(item, query: query) {
+                count += 1
+            }
+        }
+        matchesOutsideViewCache = (key, count)
+        return count
+    }
+
+    /// Widens the search to All Items, keeping what was typed.
+    func searchAllItems() {
+        selectedType = nil
+        selectDestination(.library(.allItems))
+    }
+
     /// Shown when the vault has items but this particular destination is empty.
     var emptyDestinationHint: String {
         switch selectedDestination {
@@ -1518,6 +1580,7 @@ final class VaultViewModel {
                 .filter(\.isDeleted)
                 .sorted { ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) }
             templates = try container.templateRepository.fetchAll()
+            restorePlaceAfterUnlock()
             normalizeSelection()
         } catch {
             alertMessage = error.localizedDescription
@@ -1529,7 +1592,7 @@ final class VaultViewModel {
     /// the error is shown; otherwise later edits can target detached, stale objects.
     private func handleMutationFailure(_ error: Error) {
         reload()
-        alertMessage = error.localizedDescription
+        presentFailure("Couldn’t Save Changes", message: error.localizedDescription)
     }
 
     /// Invalidates the filtered-list cache without re-reading the store.
@@ -1546,6 +1609,8 @@ final class VaultViewModel {
         environmentUsageCache = nil
         resolvedEnvironmentsCache = nil
         environmentMatrixCache = nil
+        // Its key holds the search text.
+        matchesOutsideViewCache = nil
     }
 
     /// Removes every reference that can carry vault plaintext outside the memory store.
@@ -1597,6 +1662,129 @@ final class VaultViewModel {
         statusMessageDismissal = nil
         lastActionMessage = nil
         invalidateFilteredCache()
+        lockGeneration &+= 1
+        // An erased vault has nothing to go back to.
+        if container.sessionManager.lockState == .setupRequired {
+            placeBeforeLock = nil
+        }
+    }
+
+    // MARK: - Keeping your place across a lock
+
+    /// A destination, remembered without its name.
+    ///
+    /// Tag and environment names are cleared on lock along with titles, so those destinations
+    /// are remembered by their position in the list they were picked from, and put back only
+    /// if that list is the same length after unlocking.
+    private enum RememberedDestination {
+        /// A library section or a workspace — already only an id.
+        case exact(VaultDestination)
+        case workspaceEnvironment(UUID, position: Int?, of: Int)
+        case tag(position: Int?, of: Int)
+        case environment(position: Int?, of: Int)
+    }
+
+    private struct RememberedPlace {
+        let destination: RememberedDestination
+        let type: SecretItemType?
+        let itemID: UUID?
+    }
+
+    /// Where the list was when the vault locked. Identifiers only: the search text, the
+    /// multi-selection and anything revealed are not kept.
+    @ObservationIgnored private var placeBeforeLock: RememberedPlace?
+
+    /// Bumped on every lock, so views holding per-item state (a pinned reveal) start over even
+    /// when the same item is selected again after unlocking.
+    private(set) var lockGeneration = 0
+
+    /// Notes where the list is, to put it back after the next unlock — and after the next launch,
+    /// as far as ids can describe it. Runs as the vault locks, and when the app quits.
+    func rememberPlace() {
+        guard container.sessionManager.lockState == .unlocked else { return }
+        let destination: RememberedDestination
+        switch selectedDestination {
+        case .library, .workspace:
+            destination = .exact(selectedDestination)
+        case let .workspaceEnvironment(id, environment):
+            let key = WorkspaceEnvironment.matchKey(for: environment)
+            let offered = offeredEnvironments(inWorkspace: id)
+            destination = .workspaceEnvironment(id, position: offered.firstIndex { $0.matchKey == key }, of: offered.count)
+        case let .tag(tag):
+            let tags = availableTags
+            destination = .tag(position: tags.firstIndex(of: tag), of: tags.count)
+        case let .environment(environment):
+            let environments = availableEnvironments
+            destination = .environment(position: environments.firstIndex(of: environment), of: environments.count)
+        }
+        placeBeforeLock = RememberedPlace(destination: destination, type: selectedType, itemID: selectedItemID)
+
+        switch selectedDestination {
+        case let .library(section):
+            container.settings.lastListDestinationToken = "library:\(section.rawValue)"
+        case let .workspace(id), let .workspaceEnvironment(id, _):
+            container.settings.lastListDestinationToken = "workspace:\(id.uuidString)"
+        case .tag, .environment:
+            container.settings.lastListDestinationToken = nil
+        }
+        container.settings.lastSelectedItemID = selectedItemID
+    }
+
+    private static func persistedPlace(in settings: AppSettingsStore) -> RememberedPlace? {
+        let token = settings.lastListDestinationToken ?? ""
+        var destination = VaultDestination.library(.allItems)
+        if token.hasPrefix("library:"),
+           let section = LibrarySection(rawValue: String(token.dropFirst("library:".count))) {
+            destination = .library(section)
+        } else if token.hasPrefix("workspace:"),
+                  let id = UUID(uuidString: String(token.dropFirst("workspace:".count))) {
+            destination = .workspace(id)
+        }
+        guard destination != .library(.allItems) || settings.lastSelectedItemID != nil else { return nil }
+        return RememberedPlace(destination: .exact(destination), type: nil, itemID: settings.lastSelectedItemID)
+    }
+
+    /// Puts the list back where it was, once the vault is open again and reloaded.
+    ///
+    /// Anything that no longer exists falls back through `normalizeSelection`: a deleted
+    /// workspace to All Items, an environment that went away to its workspace, an item deleted or
+    /// moved out of the destination to no selection.
+    private func restorePlaceAfterUnlock() {
+        guard let place = placeBeforeLock, container.sessionManager.lockState == .unlocked else { return }
+        placeBeforeLock = nil
+        // Somewhere was already chosen since unlocking; that wins.
+        guard selectedDestination == .library(.allItems), selectedItemID == nil, multiSelectedIDs.isEmpty else {
+            return
+        }
+        selectedDestination = resolve(place.destination)
+        selectedType = place.type
+        selectedItemID = place.itemID
+        selectionAnchorID = place.itemID
+    }
+
+    private func resolve(_ destination: RememberedDestination) -> VaultDestination {
+        switch destination {
+        case let .exact(destination):
+            return destination
+        case let .workspaceEnvironment(id, position, count):
+            let offered = offeredEnvironments(inWorkspace: id)
+            guard let position, offered.count == count, offered.indices.contains(position) else {
+                return .workspace(id)
+            }
+            return .workspaceEnvironment(id, offered[position].title)
+        case let .tag(position, count):
+            let tags = availableTags
+            guard let position, tags.count == count, tags.indices.contains(position) else {
+                return .library(.allItems)
+            }
+            return .tag(tags[position])
+        case let .environment(position, count):
+            let environments = availableEnvironments
+            guard let position, environments.count == count, environments.indices.contains(position) else {
+                return .library(.allItems)
+            }
+            return .environment(environments[position])
+        }
     }
 
     func dismissCommandPalette() {
@@ -1906,6 +2094,8 @@ final class VaultViewModel {
     func bulkArchive() {
         let selected = multiSelectedItems
         guard !selected.isEmpty else { return }
+        let previousUndo = undoStep
+        captureUndo("Archive", restoringSelection: true)
         do {
             try container.memoryStore.performTransaction {
                 for item in selected {
@@ -1919,7 +2109,9 @@ final class VaultViewModel {
             selectedItemID = nil
             selectedDestination = .library(.archived)
             reload()
+            announceUndoable("Archived \(selected.count) \(selected.count == 1 ? "item" : "items").")
         } catch {
+            undoStep = previousUndo
             handleMutationFailure(error)
         }
     }
@@ -1937,6 +2129,8 @@ final class VaultViewModel {
         let removals = Set(draft.tagsToRemove.map { $0.lowercased() })
         var didArchive = false
 
+        let previousUndo = undoStep
+        captureUndo("Bulk Edit", restoringSelection: true)
         do {
             try container.memoryStore.performTransaction {
                 for item in targets {
@@ -1983,7 +2177,9 @@ final class VaultViewModel {
                 selectedDestination = .library(.archived)
             }
             reload()
+            announceUndoable("Edited \(targets.count) \(targets.count == 1 ? "item" : "items").")
         } catch {
+            undoStep = previousUndo
             handleMutationFailure(error)
         }
     }
@@ -2191,8 +2387,14 @@ final class VaultViewModel {
 
     // MARK: - Deletion confirmation
 
+    /// Moving to Recently Deleted happens straight away: the items stay there for
+    /// `trashRetentionDays` and the status bar offers Undo. Only destroying them asks first.
     func requestDeletion(of items: [SecretItemEntity]) {
         guard !items.isEmpty else { return }
+        guard items.contains(where: \.isDeleted) else {
+            removeItems(items, permanently: false)
+            return
+        }
         itemsPendingDeletion = items
     }
 
@@ -2225,8 +2427,15 @@ final class VaultViewModel {
     func confirmItemDeletion() {
         let targets = itemsPendingDeletion
         guard !targets.isEmpty else { return }
-        let permanently = pendingDeletionIsPermanent
+        removeItems(targets, permanently: pendingDeletionIsPermanent)
+    }
+
+    private func removeItems(_ targets: [SecretItemEntity], permanently: Bool) {
         let deletedIDs = Set(targets.map(\.id))
+        let previousUndo = undoStep
+        if !permanently {
+            captureUndo("Move to Recently Deleted", restoringSelection: true)
+        }
         do {
             try container.memoryStore.performTransaction {
                 for item in targets {
@@ -2243,12 +2452,17 @@ final class VaultViewModel {
                 self.selectedItemID = nil
             }
             reload()
-            lastActionMessage = permanently
-                ? nil
-                : (targets.count == 1
-                    ? "Moved “\(targets[0].title)” to Recently Deleted."
-                    : "Moved \(targets.count) items to Recently Deleted.")
+            if permanently {
+                lastActionMessage = nil
+            } else {
+                announceUndoable(
+                    targets.count == 1
+                        ? "Moved “\(targets[0].title)” to Recently Deleted."
+                        : "Moved \(targets.count) items to Recently Deleted."
+                )
+            }
         } catch {
+            undoStep = previousUndo
             handleMutationFailure(error)
         }
     }
@@ -2335,6 +2549,7 @@ final class VaultViewModel {
     func emptyTrash() {
         isConfirmingEmptyTrash = false
         guard !deletedItems.isEmpty else { return }
+        let previousUndo = undoStep
         captureUndo("Empty Recently Deleted")
         let targets = deletedItems
         do {
@@ -2346,8 +2561,9 @@ final class VaultViewModel {
             selectedItemID = nil
             multiSelectedIDs = []
             reload()
-            lastActionMessage = "Recently Deleted is empty."
+            announceUndoable("Recently Deleted is empty.")
         } catch {
+            undoStep = previousUndo
             handleMutationFailure(error)
         }
     }
@@ -2729,7 +2945,7 @@ final class VaultViewModel {
             // A pull rewrites every field, so it gets the same undo cover as a bulk edit.
             replacedUndoStep = undoStep
             didReplaceUndoStep = true
-            captureUndo("Update from file")
+            captureUndo("Update from File")
 
             var draft = makeDraft(from: current)
             draft.id = current.id
@@ -2764,7 +2980,7 @@ final class VaultViewModel {
             linkedFileStatuses[savedID] = .upToDate
             envFieldDrift[savedID] = [:]
             let savedTitle = items.first(where: { $0.id == savedID })?.title ?? current.title
-            lastActionMessage = "Updated “\(savedTitle)” from \(link.fileName)."
+            announceUndoable("Updated “\(savedTitle)” from \(link.fileName).")
             return true
         } catch {
             // Lock/reset clears the undo snapshot and presentation state. A late file-read
@@ -2774,6 +2990,7 @@ final class VaultViewModel {
             }
             if didReplaceUndoStep { undoStep = replacedUndoStep }
             handleMutationFailure(error)
+            alertTitle = "Couldn’t Update from Linked File"
             return false
         }
     }
@@ -2805,7 +3022,7 @@ final class VaultViewModel {
             // and untracked variable in it. A file that cannot be read (non-UTF-8 byte, over
             // the size limit, moved) is not a file this can safely overwrite.
             guard !link.parsedIntoFields else {
-                alertMessage = "PassStore could not read \(link.fileName), so it left the file alone. \(error.localizedDescription)"
+                presentFailure("Couldn’t Write Linked File", message: "PassStore could not read \(link.fileName), so it left the file alone. \(error.localizedDescription)")
                 return false
             }
             existing = nil
@@ -2962,14 +3179,14 @@ final class VaultViewModel {
         }
 
         let previousUndo = undoStep
-        captureUndo("Update \(key) from file")
+        captureUndo("Update \(key) from File")
         guard let saved = saveItemReturningResult(draft) else {
             undoStep = previousUndo
             return false
         }
 
         recordFieldSync(on: saved, expecting: link, key: key, syncedValue: fileValue, fileContents: contents)
-        lastActionMessage = "Updated \(key) from \(link.fileName)."
+        announceUndoable("Updated \(key) from \(link.fileName).")
         return true
     }
 
@@ -3244,22 +3461,22 @@ final class VaultViewModel {
         guard let index = draft.fieldDrafts.firstIndex(where: { $0.key == fieldKey }) else { return }
         guard draft.fieldDrafts[index].value != version.value else { return }
         let previousUndo = undoStep
-        captureUndo("Value restore")
+        captureUndo("Value Restore")
         draft.fieldDrafts[index].value = version.value
         guard saveItemReturningResult(draft) != nil else {
             undoStep = previousUndo
             return
         }
-        lastActionMessage = "Restored the previous value of “\(draft.fieldDrafts[index].label)”."
+        announceUndoable("Restored the previous value of “\(draft.fieldDrafts[index].label)”.")
     }
 
     func purgeValueHistory(for item: SecretItemEntity) {
         let previousUndo = undoStep
         do {
-            captureUndo("History purge")
+            captureUndo("History Purge")
             try container.itemRepository.purgeValueHistory(for: item)
             reload()
-            lastActionMessage = "Previous values for “\(item.title)” deleted."
+            announceUndoable("Previous values for “\(item.title)” deleted.")
         } catch {
             undoStep = previousUndo
             handleMutationFailure(error)
@@ -3269,10 +3486,10 @@ final class VaultViewModel {
     func purgeAllValueHistory() {
         let previousUndo = undoStep
         do {
-            captureUndo("History purge")
+            captureUndo("History Purge")
             try container.itemRepository.purgeAllValueHistory()
             reload()
-            lastActionMessage = "All stored previous values deleted."
+            announceUndoable("All stored previous values deleted.")
         } catch {
             undoStep = previousUndo
             handleMutationFailure(error)
@@ -3406,23 +3623,37 @@ final class VaultViewModel {
             try container.relocation.moveVault(to: folder)
             lastActionMessage = "Vault moved to \(container.relocation.currentDirectoryPath)."
         } catch {
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Move Vault", message: error.localizedDescription)
         }
     }
 
     /// Points PassStore at a vault that is already in a folder — the second Mac.
-    func openVaultInChosenFolder() {
-        guard let folder = pickVaultFolder(
+    ///
+    /// Reached from Settings and from the first screen of setup, so a second Mac can open the
+    /// shared vault without first creating one of its own to throw away. True once the vault in
+    /// the chosen folder is the one PassStore uses, locked and waiting for its own password.
+    @discardableResult
+    func openVaultInChosenFolder() -> Bool {
+        openVault(inChosenFolder: pickVaultFolder(
             prompt: "Open Vault",
             message: "Choose the folder that already holds a PassStore vault. PassStore will lock, so you can unlock that vault with its own master password."
-        ) else { return }
+        ))
+    }
+
+    /// The half of `openVaultInChosenFolder` after the picker. Nil is a cancelled picker and
+    /// changes nothing; a folder with no vault in it is reported and changes nothing either.
+    @discardableResult
+    func openVault(inChosenFolder folder: URL?) -> Bool {
+        guard let folder else { return false }
 
         do {
             try container.relocation.openVault(in: folder)
             clearUnlockedState()
             lastActionMessage = "PassStore is now using the vault in \(container.relocation.currentDirectoryPath)."
+            return true
         } catch {
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Open Vault", message: error.localizedDescription)
+            return false
         }
     }
 
@@ -3435,7 +3666,7 @@ final class VaultViewModel {
             try container.relocation.moveVaultToDefaultLocation()
             lastActionMessage = "Vault moved back to its default location."
         } catch {
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Move Vault", message: error.localizedDescription)
         }
     }
 
@@ -3616,7 +3847,7 @@ final class VaultViewModel {
             lastActionMessage = "Reloaded the vault from disk."
         } catch {
             clearUnlockedState()
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Reload Vault", message: error.localizedDescription)
         }
     }
 
@@ -3626,7 +3857,7 @@ final class VaultViewModel {
             try container.sessionManager.overwriteForeignChange()
             lastActionMessage = "Your version of the vault was saved."
         } catch {
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Save Vault", message: error.localizedDescription)
         }
     }
 
@@ -3703,7 +3934,8 @@ final class VaultViewModel {
     func confirmDeveloperImport() {
         let credentials = pendingDeveloperImport
         guard !credentials.isEmpty else { return }
-        captureUndo("Import from \(pendingDeveloperImportFormat?.title ?? "a file")")
+        let previousUndo = undoStep
+        captureUndo("Import from \(pendingDeveloperImportFormat?.title ?? "a File")")
 
         let workspaceID = developerImportWorkspaceID
         let environment = preferredEnvironment
@@ -3735,8 +3967,9 @@ final class VaultViewModel {
             cancelDeveloperImport()
             activeSheet = nil
             reload()
-            lastActionMessage = "Imported \(count) \(count == 1 ? "credential" : "credentials")."
+            announceUndoable("Imported \(count) \(count == 1 ? "credential" : "credentials").")
         } catch {
+            undoStep = previousUndo
             handleMutationFailure(error)
         }
     }
@@ -3819,9 +4052,30 @@ final class VaultViewModel {
 
     /// One reversible step: the whole vault as it was, plus what the action was called.
     private struct UndoStep {
+        /// Lets a status message say which step it announces, so its Undo button cannot reach
+        /// a different one.
+        let id = UUID()
         let snapshot: VaultSnapshot
         let settings: ExportedSettingsPayload
         let label: String
+        /// Where the owner was standing, for actions on items: undoing a deletion should put the
+        /// row back under the cursor, not just back in the vault.
+        let selection: UndoSelection?
+        /// What the action left behind, recorded once it completed. Until then, and as soon as
+        /// anything else changes the vault, the step does not apply: rolling back to `snapshot`
+        /// would take that other change with it.
+        var resultingRevision: Int?
+        /// The settings the action left behind, kept only when it changed them. An action that
+        /// did not touch settings does not restore them, so changing one afterwards neither
+        /// expires its step nor gets reverted by it.
+        var resultingSettings: Data?
+    }
+
+    private struct UndoSelection {
+        let destination: VaultDestination
+        let selectedItemID: UUID?
+        let multiSelectedIDs: Set<UUID>
+        let anchorID: UUID?
     }
 
     /// Single-level undo for actions that destroy or rewrite data in bulk.
@@ -3832,30 +4086,109 @@ final class VaultViewModel {
     @ObservationIgnored private var undoStep: UndoStep?
 
     var undoActionLabel: String? {
-        guard container.sessionManager.lockState == .unlocked else { return nil }
-        return undoStep?.label
+        applicableUndoStep?.label
+    }
+
+    /// The current step, provided the vault is still exactly what its action left behind.
+    ///
+    /// Read on every menu validation, so it compares a counter; settings are compared only for
+    /// the rare step whose action changed them (restoring a backup).
+    private var applicableUndoStep: UndoStep? {
+        // The store's revision is not observable. Writes reload these lists, so reading them lets
+        // the footer and the Edit menu redraw when a step expires; undoing re-checks regardless.
+        _ = (items, deletedItems, workspaces)
+        guard container.sessionManager.lockState == .unlocked,
+              let step = undoStep,
+              let resultingRevision = step.resultingRevision,
+              resultingRevision == container.memoryStore.contentRevision else { return nil }
+        if let resultingSettings = step.resultingSettings,
+           Self.settingsFingerprint(container.settings.makeSettingsSnapshot()) != resultingSettings {
+            return nil
+        }
+        return step
+    }
+
+    private static func settingsFingerprint(_ settings: ExportedSettingsPayload) -> Data? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try? encoder.encode(settings)
+    }
+
+    /// The undo step the current status message announces, if it still is the one ⌘Z would undo.
+    private var statusUndoStepID: UUID?
+
+    /// What the status bar's Undo button undoes, or nil when it should not offer one.
+    ///
+    /// It used to offer whatever step existed next to whatever message was showing, so "Moved X
+    /// to Recently Deleted. Undo" could roll back an import from earlier instead.
+    var statusUndoLabel: String? {
+        guard lastActionMessage != nil,
+              let statusUndoStepID,
+              let step = applicableUndoStep,
+              step.id == statusUndoStepID else { return nil }
+        return step.label
+    }
+
+    func undoStatusAction() {
+        guard statusUndoLabel != nil else { return }
+        undoLastDestructiveAction()
+    }
+
+    /// Shows a status message for the action that just recorded the current undo step, and
+    /// records what that action left behind so the step expires once anything else changes.
+    ///
+    /// Only a step captured for this action and not yet completed is linked: if none was captured,
+    /// the message offers no Undo rather than one for an older action.
+    private func announceUndoable(_ message: String) {
+        lastActionMessage = message
+        guard var step = undoStep, step.resultingRevision == nil else { return }
+        step.resultingRevision = container.memoryStore.contentRevision
+        let settingsAfter = Self.settingsFingerprint(container.settings.makeSettingsSnapshot())
+        if settingsAfter != Self.settingsFingerprint(step.settings) {
+            step.resultingSettings = settingsAfter
+        }
+        undoStep = step
+        statusUndoStepID = step.id
     }
 
     /// Captures the current vault before a destructive action.
-    private func captureUndo(_ label: String) {
+    private func captureUndo(_ label: String, restoringSelection: Bool = false) {
         guard container.sessionManager.lockState == .unlocked else { return }
         undoStep = UndoStep(
             snapshot: container.memoryStore.makeSnapshot(),
             settings: container.settings.makeSettingsSnapshot(),
-            label: label
+            label: label,
+            selection: restoringSelection
+                ? UndoSelection(
+                    destination: selectedDestination,
+                    selectedItemID: selectedItemID,
+                    multiSelectedIDs: multiSelectedIDs,
+                    anchorID: selectionAnchorID
+                )
+                : nil
         )
     }
 
     func undoLastDestructiveAction() {
-        guard container.sessionManager.lockState == .unlocked, let step = undoStep else { return }
+        // A step that no longer applies does nothing: "Undo X" may only ever undo X.
+        guard let step = applicableUndoStep else { return }
         let currentSnapshot = container.memoryStore.makeSnapshot()
         let currentSettings = container.settings.makeSettingsSnapshot()
         undoStep = nil
         do {
             try container.memoryStore.replaceContents(with: step.snapshot)
-            container.settings.applySettings(from: step.settings)
+            if step.resultingSettings != nil {
+                container.settings.applySettings(from: step.settings)
+            }
             try container.sessionManager.syncBiometricPreferenceIfUnlocked()
             reload()
+            if let selection = step.selection {
+                selectedDestination = selection.destination
+                selectedItemID = selection.selectedItemID
+                multiSelectedIDs = selection.multiSelectedIDs
+                selectionAnchorID = selection.anchorID
+                normalizeSelection()
+            }
             lastActionMessage = "Undid \(step.label.lowercased())."
         } catch {
             let operationError = error
@@ -3863,13 +4196,18 @@ final class VaultViewModel {
                 try container.memoryStore.replaceContents(with: currentSnapshot)
                 container.settings.applySettings(from: currentSettings)
                 try container.sessionManager.syncBiometricPreferenceIfUnlocked()
-                undoStep = step
+                // Back to exactly what the action left behind, so the step applies again.
+                var recovered = step
+                recovered.resultingRevision = container.memoryStore.contentRevision
+                undoStep = recovered
                 reload()
-                alertMessage = operationError.localizedDescription
+                presentFailure("Couldn’t Undo", message: operationError.localizedDescription)
             } catch {
+                // Kept, but it applies again only if the vault really is back where the action
+                // left it; otherwise its revision no longer matches and it is not offered.
                 undoStep = step
                 reload()
-                alertMessage = "Undo failed (\(operationError.localizedDescription)) and PassStore could not fully restore the running vault (\(error.localizedDescription)). Lock and reopen the vault before making more changes."
+                presentFailure("Couldn’t Undo", message: "Undo failed (\(operationError.localizedDescription)) and PassStore could not fully restore the running vault (\(error.localizedDescription)). Lock and reopen the vault before making more changes.")
             }
         }
     }
@@ -3923,7 +4261,7 @@ final class VaultViewModel {
         } catch {
             guard isTransientOperationCurrent(operation),
                   container.sessionManager.isSecurityGenerationCurrent(securityGeneration) else { return false }
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Export Backup", message: error.localizedDescription)
             return false
         }
     }
@@ -3945,7 +4283,7 @@ final class VaultViewModel {
         if case let .failure(error) = result {
             let ns = error as NSError
             if ns.domain == NSCocoaErrorDomain, ns.code == NSUserCancelledError { return }
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Export Backup", message: error.localizedDescription)
         }
     }
 
@@ -3954,7 +4292,7 @@ final class VaultViewModel {
         case let .failure(error):
             let ns = error as NSError
             if ns.domain == NSCocoaErrorDomain, ns.code == NSUserCancelledError { return }
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Restore Backup", message: error.localizedDescription)
         case let .success(urls):
             guard let url = urls.first else { return }
             let operation = beginTransientOperation()
@@ -3981,7 +4319,7 @@ final class VaultViewModel {
                 } catch {
                     guard isTransientOperationCurrent(operation),
                           container.sessionManager.isSecurityGenerationCurrent(securityGeneration) else { return }
-                    alertMessage = error.localizedDescription
+                    presentFailure("Couldn’t Restore Backup", message: error.localizedDescription)
                 }
             }
         }
@@ -4064,7 +4402,7 @@ final class VaultViewModel {
         } catch {
             guard isTransientOperationCurrent(operation),
                   container.sessionManager.isSecurityGenerationCurrent(securityGeneration) else { return false }
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Restore Backup", message: error.localizedDescription)
             return false
         }
     }
@@ -4153,7 +4491,7 @@ final class VaultViewModel {
             // Do not start a destructive import unless its durable safety copy completed.
             // Capturing settings with it keeps Restore truthful after a relaunch too.
             try container.sessionManager.writeRollbackCopy()
-            captureUndo(mode == .replace ? "Vault replacement" : "Backup merge")
+            captureUndo(mode == .replace ? "Vault Replacement" : "Backup Merge")
             mutationStarted = true
             let outcome: ImportOutcome
             switch imported {
@@ -4167,7 +4505,7 @@ final class VaultViewModel {
             pendingImportFileData = nil
             importExportSelectedFileName = nil
             reload()
-            lastActionMessage = outcome.summary
+            announceUndoable(outcome.summary)
             return outcome
         } catch {
             let operationError = error
@@ -4179,14 +4517,14 @@ final class VaultViewModel {
                     try container.sessionManager.syncBiometricPreferenceIfUnlocked()
                 } catch {
                     reload()
-                    alertMessage = "The import failed (\(operationError.localizedDescription)) and PassStore could not fully restore the running vault (\(error.localizedDescription)). The encrypted pre-import copy is still available in Settings."
+                    presentFailure("Couldn’t Restore Backup", message: "The import failed (\(operationError.localizedDescription)) and PassStore could not fully restore the running vault (\(error.localizedDescription)). The encrypted pre-import copy is still available in Settings.")
                     return nil
                 }
             }
             // `replaceContents` and merge restore the prior memory snapshot on write failure;
             // reload so views stop retaining any entity instances mutated before rollback.
             reload()
-            alertMessage = operationError.localizedDescription
+            presentFailure("Couldn’t Restore Backup", message: operationError.localizedDescription)
             return nil
         }
     }
@@ -4771,7 +5109,7 @@ final class VaultViewModel {
             let string = try LinkedFileService.readPickedFile(at: url)
             return PickedEnvFile(url: url, contents: string, suggestedTitle: importedEnvTitle(from: url))
         } catch {
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Import .env File", message: error.localizedDescription)
             return nil
         }
     }
@@ -4796,7 +5134,7 @@ final class VaultViewModel {
                   container.sessionManager.isSecurityGenerationCurrent(securityGeneration) else {
                 return nil
             }
-            alertMessage = error.localizedDescription
+            presentFailure("Couldn’t Import .env File", message: error.localizedDescription)
             return nil
         }
     }
@@ -4875,7 +5213,7 @@ final class VaultViewModel {
             do {
                 string = try LinkedFileService.readPickedFile(at: url)
             } catch {
-                alertMessage = error.localizedDescription
+                presentFailure("Couldn’t Import .env File", message: error.localizedDescription)
                 return nil
             }
             return buildEnvImportDraft(
@@ -5242,6 +5580,8 @@ final class VaultViewModel {
         var draft = makeDraft(from: item)
         draft.id = item.id
         draft.isArchived = isArchived
+        let previousUndo = undoStep
+        captureUndo(isArchived ? "Archive" : "Restore from Archive", restoringSelection: true)
         do {
             let saved = try container.itemRepository.saveItem(draft)
             reload()
@@ -5251,12 +5591,12 @@ final class VaultViewModel {
             } else {
                 selectedItemID = nil
                 selectionAnchorID = nil
-                lastActionMessage = isArchived
-                    ? "“\(saved.title)” archived."
-                    : "“\(saved.title)” restored."
             }
+            // Announced either way now: the message is where its Undo lives.
+            announceUndoable(isArchived ? "“\(saved.title)” archived." : "“\(saved.title)” restored.")
         } catch {
-            alertMessage = error.localizedDescription
+            undoStep = previousUndo
+            presentFailure("Couldn’t Save Changes", message: error.localizedDescription)
         }
     }
 
@@ -5266,6 +5606,8 @@ final class VaultViewModel {
     /// result moved out of view, which otherwise looks like nothing happened.
     var lastActionMessage: String? {
         didSet {
+            // A new message offers no Undo unless `announceUndoable` set it.
+            statusUndoStepID = nil
             guard lastActionMessage != nil else { return }
             statusMessageDismissal?.cancel()
             statusMessageDismissal = Task { [weak self] in
@@ -5599,13 +5941,37 @@ final class MenuBarViewModel {
         }
     }
 
+    /// What the menu shows for each field: no values, so an open menu holds no plaintext.
+    func quickFieldEntries(for item: SecretItemEntity) -> [MenuBarQuickField] {
+        quickFields(for: item).map {
+            MenuBarQuickField(id: $0.id, label: $0.label, kind: $0.kind, isSensitive: $0.isSensitive)
+        }
+    }
+
     /// Copies through the view model rather than straight to the pasteboard.
     ///
     /// Copying from the menu bar used to bypass the first-time "this goes through the system
     /// clipboard" warning, and never stamped "last used" — so the menu bar's own
     /// most-recently-used ordering never actually moved.
-    func copy(_ field: FieldResolvedValue, from item: SecretItemEntity) {
-        vault.copyField(field)
+    ///
+    /// The value is looked up by id at the moment of the click, through the same lock-checked
+    /// path as the command palette. The menu used to capture each field's plaintext when it was
+    /// built and copy it unchecked, so a menu left open across a lock could still copy a secret.
+    func copy(fieldID: UUID, fromItemID itemID: UUID) {
+        guard vault.container.sessionManager.lockState == .unlocked,
+              let item = vault.items.first(where: { $0.id == itemID }) else { return }
+        // Clicks inside an open menu never reach the session's event monitor (menu tracking runs
+        // its own event loop), so a copy from here has to count as activity by itself.
+        vault.container.sessionManager.touchInteraction()
+        vault.copyField(itemID: itemID, fieldID: fieldID)
         try? vault.container.itemRepository.recordItemAccess(item)
     }
+}
+
+/// A menu bar row's field: enough to label it and copy it by id, and deliberately no value.
+struct MenuBarQuickField: Identifiable, Equatable {
+    let id: UUID
+    let label: String
+    let kind: FieldKind
+    let isSensitive: Bool
 }
