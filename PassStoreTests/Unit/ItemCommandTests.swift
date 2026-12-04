@@ -114,9 +114,9 @@ struct ItemCommandTests {
         #expect(!viewModel.editSelectionFromKeyboard())
         viewModel.activeSheet = nil
 
-        viewModel.isSettingsPresented = true
+        viewModel.settingsWindowKeyStatusChanged(isKey: true)
         #expect(!viewModel.canPerform(.toggleFavorite))
-        viewModel.isSettingsPresented = false
+        viewModel.settingsWindowKeyStatusChanged(isKey: false)
 
         #expect(viewModel.canPerform(.toggleFavorite))
     }

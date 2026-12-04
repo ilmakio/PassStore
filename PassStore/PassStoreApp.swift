@@ -26,6 +26,11 @@ struct PassStoreApp: App {
         let viewModel = VaultViewModel(container: container)
         _viewModel = State(initialValue: viewModel)
         _menuBarViewModel = State(initialValue: MenuBarViewModel(vault: viewModel))
+        viewModel.opensSettingsWindow = { SettingsWindowPresenter.present() }
+        SettingsWindowPresenter.startTracking(
+            onKeyStatusChange: { [weak viewModel] isKey in viewModel?.settingsWindowKeyStatusChanged(isKey: isKey) },
+            onClose: { [weak viewModel] in viewModel?.settingsWindowDidClose() }
+        )
         // A test instance must never claim the system-wide shortcut out from under the
         // installed app.
         if !isUITesting {
@@ -60,6 +65,13 @@ struct PassStoreApp: App {
             PassStoreCommands(viewModel: viewModel)
         }
 
+        // A real Settings window: resizable, beside the main window rather than blocking it, and
+        // reachable with the main window closed. It shows its panes only while the vault is open.
+        Settings {
+            SettingsWindowView(viewModel: viewModel)
+        }
+        .windowResizability(.contentMinSize)
+
         MenuBarExtra {
             MenuBarExtraOpenWindowBridge(viewModel: menuBarViewModel)
         } label: {
@@ -89,6 +101,7 @@ private struct MenuBarExtraOpenWindowBridge: View {
         .onAppear {
             MainWindowPresenter.setOpenAction { openWindow(id: PassStoreScene.mainWindowID) }
         }
+        .registersSettingsOpener()
     }
 }
 

@@ -426,6 +426,8 @@ enum VaultSheet: Identifiable {
     case openSharedSecrets
     /// What an opened share contains and how it will be merged, before anything is written.
     case sharedSecretsPreview
+    /// The new-item sheet set to `.env`, holding a file dropped on the main window.
+    case importDroppedEnvFile(DroppedEnvFile)
 
     var id: String {
         switch self {
@@ -450,6 +452,7 @@ enum VaultSheet: Identifiable {
         case .shareItems: "share-items"
         case .openSharedSecrets: "open-shared-secrets"
         case .sharedSecretsPreview: "shared-secrets-preview"
+        case let .importDroppedEnvFile(dropped): "import-dropped-env-file-\(dropped.id.uuidString)"
         }
     }
 }
