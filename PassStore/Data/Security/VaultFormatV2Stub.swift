@@ -14,9 +14,10 @@ nonisolated extension VaultFormatV2 {
     ///
     ///     {"envelope":{"ciphertext":"","createdAt":<t>,"nonce":"","tag":"","version":2},
     ///      "metadata":{"biometricUnlockEnabled":true,"lastWriterID":"<install UUID>",
-    ///        "updatedAt":<t>,"version":2,"writeCounter":4503599627370496,
+    ///        "updatedAt":<t>,"version":2,
     ///        "wrappedVaultKey":{"ciphertext":"","iterations":1,"kdfAlgorithm":"argon2id",
-    ///                           "memoryLimit":8192,"nonce":"","salt":"","tag":""}},
+    ///                           "memoryLimit":8192,"nonce":"","salt":"","tag":""},
+    ///        "writeCounter":4503599627370496},
     ///      "notice":"This vault was upgraded to the PassStore 2 format. …",
     ///      "upgradedTo":{"file":"vault.v2","format":2,"vaultID":"<32 lowercase hex>"}}
     ///

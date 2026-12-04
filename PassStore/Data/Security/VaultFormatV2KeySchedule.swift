@@ -12,19 +12,26 @@ import Sodium
 /// - The subkey and its label follow from the kind of file being sealed or opened; there is no
 ///   "seal with label X".
 /// - The vault key lives in a `VaultKey`, a wipeable buffer that also carries the vault, epoch
-///   and keyID it belongs to, so it cannot be used with another vault's file or slot.
-/// - An `UnlockedVault` (key plus the slot that wraps it) can only come out of `create`,
-///   `open`, `rotate` or `rewrap`, so a file is never sealed with a slot for another key.
-/// - `rewrap` keeps the password: it proves the password against the current slot and has no
-///   "new password" parameter. Changing the password is `rotate`, which also changes the key.
-/// - KDF parameters are checked against `KDFPolicy` before every Argon2id run.
+///   and keyID it belongs to, so it cannot be used with another vault's file.
+/// - A file is sealed only with an `UnlockedVault`: a key plus a slot list in which one password
+///   slot was proven to wrap that key in this session (created here, or opened with the
+///   password), or matched against a `SlotProof` of such a list. A slot list read from a file
+///   with only the key (Touch ID, a session reload) is never adopted silently: if it differs,
+///   the open reports `.unproven` and `adoptSlots` needs the password.
+/// - `rewrap` keeps the password: it proves it against the proven slot and has no "new
+///   password" parameter. Changing the password is `rotate`, which also changes the key.
+/// - KDF parameters are checked against `KDFPolicy` before every Argon2id run, and a new slot
+///   never costs less than the one it replaces.
 nonisolated extension VaultFormatV2 {
 
     // MARK: Labels
 
-    /// Every domain-separation label, in one place. Each use of the vault key has its own.
+    /// Every domain-separation label, in one place. Each use of a key has its own.
     nonisolated enum Label: String, CaseIterable, Sendable {
-        case passwordSlot = "PassStore/v2/slot"
+        case slotContext = "PassStore/v2/slot-context"
+        case slotKey = "PassStore/v2/slot-key"
+        case slotCommitment = "PassStore/v2/slot-commitment"
+        case slotList = "PassStore/v2/slot-list"
         case keyID = "PassStore/v2/key-id"
         case payload = "PassStore/v2/payload"
         case rollback = "PassStore/v2/rollback"
@@ -41,14 +48,15 @@ nonisolated extension VaultFormatV2 {
 
     /// Argon2id parameters a reader accepts and a writer uses.
     ///
-    /// - `minimum` is the reader floor: the cheapest setting any v2 writer has ever used
-    ///   (3 passes, 256 MiB in 2.0). It must never be raised, or vaults written by earlier
-    ///   releases would stop opening.
-    /// - The caps (16 passes; 1 GiB and at most a quarter of this Mac's memory) defend against
-    ///   a hostile file in a synced folder making every unlock arbitrarily slow or large.
-    /// - `writeParameters` is the release default. When a later release raises it, slots below
-    ///   it still open and `needsRewrap` reports them, so they can be re-wrapped after a
-    ///   password unlock.
+    /// - `minimum` is the reader floor, per parameter: the cheapest setting any v2 writer has
+    ///   ever used (3 passes, 256 MiB in 2.0). It must never be raised, or vaults written by
+    ///   earlier releases would stop opening.
+    /// - The caps (16 passes; 1 GiB and at most a quarter of this Mac's memory; `ops × memory`
+    ///   of all password slots in a file at most 4,096 pass·MiB) bound what a hostile file in a
+    ///   synced folder can make an unlock cost.
+    /// - `writeParameters` is the release default for new vaults. A new slot that replaces an
+    ///   existing one never costs less than it (`parameters(replacing:)`). When a later release
+    ///   raises the default, slots below it still open and `needsRewrap` reports them.
     ///
     /// Release builds can only use `production`. Debug builds (the test suite) can build a
     /// cheaper policy with `testing`.
@@ -56,6 +64,8 @@ nonisolated extension VaultFormatV2 {
         let minimum: KDFParameters
         let maximumOpsLimit: UInt32
         let maximumMemoryKiB: UInt32
+        /// Upper bound on the summed `ops × memKiB` of the password slots in one file.
+        let maximumCost: UInt64
         let writeParameters: KDFParameters
         #if DEBUG
         /// Called just before Argon2id runs, so tests can prove it did not.
@@ -65,6 +75,8 @@ nonisolated extension VaultFormatV2 {
         static let readerFloor = KDFParameters(opsLimit: 3, memoryKiB: 256 * 1_024)
         static let maximumOpsLimitCap: UInt32 = 16
         static let maximumMemoryKiBCap: UInt32 = 1_024 * 1_024
+        /// 4,096 pass·MiB, in pass·KiB.
+        static let maximumCostCap: UInt64 = 4_096 * 1_024
 
         static var production: KDFPolicy {
             let quarterOfMemoryKiB = ProcessInfo.processInfo.physicalMemory / 4 / 1_024
@@ -72,6 +84,7 @@ nonisolated extension VaultFormatV2 {
                 minimum: readerFloor,
                 maximumOpsLimit: maximumOpsLimitCap,
                 maximumMemoryKiB: UInt32(min(UInt64(maximumMemoryKiBCap), quarterOfMemoryKiB)),
+                maximumCost: maximumCostCap,
                 writeParameters: readerFloor
             )
         }
@@ -80,11 +93,13 @@ nonisolated extension VaultFormatV2 {
             minimum: KDFParameters,
             maximumOpsLimit: UInt32,
             maximumMemoryKiB: UInt32,
+            maximumCost: UInt64,
             writeParameters: KDFParameters
         ) {
             self.minimum = minimum
             self.maximumOpsLimit = maximumOpsLimit
             self.maximumMemoryKiB = maximumMemoryKiB
+            self.maximumCost = maximumCost
             self.writeParameters = writeParameters
             #if DEBUG
             self.willDerive = nil
@@ -96,12 +111,14 @@ nonisolated extension VaultFormatV2 {
             minimum: KDFParameters,
             maximumOpsLimit: UInt32,
             maximumMemoryKiB: UInt32,
+            maximumCost: UInt64,
             writeParameters: KDFParameters,
             willDerive: (@Sendable (KDFParameters) -> Void)?
         ) {
             self.minimum = minimum
             self.maximumOpsLimit = maximumOpsLimit
             self.maximumMemoryKiB = maximumMemoryKiB
+            self.maximumCost = maximumCost
             self.writeParameters = writeParameters
             self.willDerive = willDerive
         }
@@ -111,6 +128,7 @@ nonisolated extension VaultFormatV2 {
             minimum: KDFParameters = KDFParameters(opsLimit: 1, memoryKiB: 8),
             maximumOpsLimit: UInt32 = 4,
             maximumMemoryKiB: UInt32 = 1_024,
+            maximumCost: UInt64 = 4 * 1_024,
             writeParameters: KDFParameters = KDFParameters(opsLimit: 1, memoryKiB: 8),
             willDerive: (@Sendable (KDFParameters) -> Void)? = nil
         ) -> KDFPolicy {
@@ -118,6 +136,7 @@ nonisolated extension VaultFormatV2 {
                 minimum: minimum,
                 maximumOpsLimit: maximumOpsLimit,
                 maximumMemoryKiB: maximumMemoryKiB,
+                maximumCost: maximumCost,
                 writeParameters: writeParameters,
                 willDerive: willDerive
             )
@@ -126,20 +145,44 @@ nonisolated extension VaultFormatV2 {
 
         /// Throws unless `parameters` lie between the floor and the caps.
         func checkReadable(_ parameters: KDFParameters) throws {
-            guard parameters.opsLimit >= minimum.opsLimit,
-                  parameters.opsLimit <= maximumOpsLimit,
-                  parameters.memoryKiB >= minimum.memoryKiB,
-                  parameters.memoryKiB <= maximumMemoryKiB,
-                  // libsodium's own lower bounds, should a test policy go below them.
-                  parameters.opsLimit >= 1,
-                  parameters.memoryKiB >= 8 else {
-                throw VaultFormatV2Error.kdfParametersOutOfRange
+            try checkReadable(passwordSlots: [parameters])
+        }
+
+        /// Throws unless every set of parameters lies between the floor and the caps and their
+        /// summed cost is within `maximumCost`. Run before the first derivation of an open.
+        func checkReadable(passwordSlots parameters: [KDFParameters]) throws {
+            var total: UInt64 = 0
+            for candidate in parameters {
+                guard candidate.opsLimit >= minimum.opsLimit,
+                      candidate.opsLimit <= maximumOpsLimit,
+                      candidate.memoryKiB >= minimum.memoryKiB,
+                      candidate.memoryKiB <= maximumMemoryKiB,
+                      // libsodium's own lower bounds, should a test policy go below them.
+                      candidate.opsLimit >= 1,
+                      candidate.memoryKiB >= 8 else {
+                    throw VaultFormatV2Error.kdfParametersOutOfRange
+                }
+                total += candidate.cost
             }
+            guard total <= maximumCost else { throw VaultFormatV2Error.kdfParametersOutOfRange }
         }
 
         /// True when a readable slot is cheaper than this release writes.
         func needsRewrap(_ parameters: KDFParameters) -> Bool {
             parameters.opsLimit < writeParameters.opsLimit || parameters.memoryKiB < writeParameters.memoryKiB
+        }
+
+        /// Parameters for a slot that replaces one with `current`: field by field the larger of
+        /// `current` and `writeParameters`, clamped to the caps. If that combination is over the
+        /// cost limit, the costlier of the two inputs (both are within it). So a release with a
+        /// lower default never weakens a slot a later release wrote.
+        func parameters(replacing current: KDFParameters) -> KDFParameters {
+            let merged = KDFParameters(
+                opsLimit: min(max(writeParameters.opsLimit, current.opsLimit), maximumOpsLimit),
+                memoryKiB: min(max(writeParameters.memoryKiB, current.memoryKiB), maximumMemoryKiB)
+            )
+            guard merged.cost > maximumCost else { return merged }
+            return current.cost >= writeParameters.cost ? current : writeParameters
         }
     }
 
@@ -187,38 +230,98 @@ nonisolated extension VaultFormatV2 {
             try withUnsafeKeyMaterial { SymmetricKey(data: $0) }
         }
 
-        fileprivate func matches(_ header: Header) -> Bool {
-            vaultID == header.vaultID && epoch == header.keyEpoch
-                && VaultFormatV2.constantTimeEquals(keyID, header.keyID)
+        fileprivate func matches(_ preamble: Preamble) -> Bool {
+            vaultID == preamble.vaultID && epoch == preamble.keyEpoch
+                && VaultFormatV2.constantTimeEquals(keyID, preamble.keyID)
+        }
+
+        fileprivate func equalsMaterial(_ other: SensitiveBytes) throws -> Bool {
+            try withUnsafeKeyMaterial { other.constantTimeEquals($0) }
         }
     }
 
-    /// A vault key together with the password slot that wraps it. Only this file can make one.
-    /// (Printing one shows the slot, which is public, and a redacted key.)
+    /// Lets a Mac recognise, on a Touch ID open, a slot list it proved earlier with the password.
+    /// Not secret; store `bytes` next to the Touch ID flag.
+    nonisolated struct SlotProof: Equatable, Sendable {
+        let index: UInt8
+        /// SHA-256(`"PassStore/v2/slot-list"` ‖ 00 ‖ index u8 ‖ keySlots value).
+        let digest: Data
+
+        var bytes: Data { Data([index]) + digest }
+
+        init?(bytes: Data) {
+            guard bytes.count == 33 else { return nil }
+            index = bytes[bytes.startIndex]
+            digest = Data(bytes.dropFirst())
+        }
+
+        fileprivate init(index: Int, slots: SlotList) throws {
+            self.index = UInt8(index)
+            self.digest = try Self.digest(index: UInt8(index), slots: slots)
+        }
+
+        fileprivate func matches(_ slots: SlotList) -> Bool {
+            guard let expected = try? Self.digest(index: index, slots: slots) else { return false }
+            return VaultFormatV2.constantTimeEquals(expected, digest)
+        }
+
+        private static func digest(index: UInt8, slots: SlotList) throws -> Data {
+            var hasher = SHA256()
+            hasher.update(data: Label.slotList.bytes)
+            hasher.update(data: Data([0, index]))
+            hasher.update(data: try slots.serialized())
+            return Data(hasher.finalize())
+        }
+    }
+
+    /// A vault key and the slot list this session writes, with one password slot proven to
+    /// wrap that key. Only this file can make one.
     nonisolated struct UnlockedVault: Sendable {
         let key: VaultKey
-        let slot: PasswordSlot
+        let slots: SlotList
+        let provenSlotIndex: Int
+        let provenSlot: PasswordSlot
+        let slotProof: SlotProof
 
-        fileprivate init(key: VaultKey, slot: PasswordSlot) {
+        fileprivate init(key: VaultKey, slots: SlotList, provenSlotIndex: Int) throws {
+            guard slots.slots.indices.contains(provenSlotIndex),
+                  case let .password(slot) = slots.slots[provenSlotIndex] else {
+                throw VaultFormatV2Error.invalidArgument
+            }
             self.key = key
-            self.slot = slot
+            self.slots = slots
+            self.provenSlotIndex = provenSlotIndex
+            self.provenSlot = slot
+            self.slotProof = try SlotProof(index: provenSlotIndex, slots: slots)
         }
 
         var needsRewrap: Bool { needsRewrap(under: .production) }
 
-        func needsRewrap(under policy: KDFPolicy) -> Bool { policy.needsRewrap(slot.kdf) }
+        func needsRewrap(under policy: KDFPolicy) -> Bool { policy.needsRewrap(provenSlot.kdf) }
+    }
+
+    /// Whether an opened file's slot list can be written back as it is.
+    nonisolated enum SlotState: Sendable {
+        /// Ready to write.
+        case proven(UnlockedVault)
+        /// The key opened the file, but its slot list is not one this session proved: another Mac
+        /// re-wrapped or changed the slots, or someone holding the key planted one. Do not write
+        /// until `adoptSlots` has proven the password against it.
+        case unproven
     }
 
     nonisolated struct KeyRotation: Sendable {
         let vault: UnlockedVault
         /// Goes into the `previousKeyID` record of the first write under the new key.
         let previousKeyID: Data
+        /// Goes into the `slotsRemoved` record of that write, if any slot was dropped.
+        let slotsRemoved: SlotsRemovedNote?
     }
 
     // MARK: Writes and results
 
-    /// What the caller decides about a vault write. Everything else (vault, epoch, keyID, slot,
-    /// payload salt, nonce) comes from the key or is drawn fresh.
+    /// What the caller decides about a vault write. Everything else (vault, epoch, keyID, slots,
+    /// payload salt, nonce) comes from the `UnlockedVault` or is drawn fresh.
     nonisolated struct VaultWrite: Sendable {
         var generation: UInt64
         var writerID: UUID
@@ -227,6 +330,7 @@ nonisolated extension VaultFormatV2 {
         var parentWrite: WriteIdentity?
         var previousKeyID: Data?
         var migratedFrom: MigrationRecord?
+        var slotsRemoved: SlotsRemovedNote?
         /// Unknown non-critical records of the file this write replaces, written back unchanged.
         var preservedRecords: [UnknownRecord] = []
     }
@@ -245,12 +349,20 @@ nonisolated extension VaultFormatV2 {
     }
 
     nonisolated struct OpenedVault: Sendable {
-        /// The key, with the slot this file carries.
-        let vault: UnlockedVault
+        let key: VaultKey
         /// Authenticated.
         let header: Header
         /// The decrypted payload. Overwrite it (`VaultCryptoService.overwrite`) when done.
         let plaintext: Data
+        /// The file's slot list. Authenticated by the payload, which only proves that whoever
+        /// wrote it held the vault key.
+        let fileSlots: SlotList
+        let slotState: SlotState
+
+        var vault: UnlockedVault? {
+            if case let .proven(vault) = slotState { return vault }
+            return nil
+        }
     }
 
     nonisolated struct OpenedRollback: Sendable {
@@ -317,9 +429,19 @@ nonisolated extension VaultFormatV2 {
         }
     }
 
+    // MARK: Password bytes
+
+    /// `UTF-8(NFC(password))`. Throws `invalidArgument` for an empty password. The caller zeroes
+    /// the result.
+    static func passwordBytes(_ password: String) throws -> [UInt8] {
+        let bytes = Array(password.precomposedStringWithCanonicalMapping.utf8)
+        guard !bytes.isEmpty else { throw VaultFormatV2Error.invalidArgument }
+        return bytes
+    }
+
     // MARK: Create
 
-    /// A new vault: random vaultID, random key, epoch 1, and a slot for `password`.
+    /// A new vault: random vaultID, random key, epoch 1, one password slot.
     static func create(password: String, policy: KDFPolicy = .production) throws -> UnlockedVault {
         var entropy = Entropy.system
         return try create(password: password, vaultID: nil, policy: policy, entropy: &entropy)
@@ -339,12 +461,20 @@ nonisolated extension VaultFormatV2 {
         policy: KDFPolicy,
         entropy: inout Entropy
     ) throws -> UnlockedVault {
-        guard !password.isEmpty else { throw VaultFormatV2Error.invalidArgument }
+        var bytes = try passwordBytes(password)
+        defer { SensitiveBytes.zero(&bytes) }
         let identity = try vaultID ?? entropy.data(count: identifierLength)
         let key = try VaultKey(material: try entropy.secret(count: vaultKeyLength), vaultID: identity, epoch: 1)
         do {
-            let slot = try makeSlot(for: key, password: password, policy: policy, entropy: &entropy)
-            return UnlockedVault(key: key, slot: slot)
+            let slot = try makePasswordSlot(
+                wrapping: key,
+                index: 0,
+                passwordBytes: bytes,
+                parameters: policy.writeParameters,
+                policy: policy,
+                entropy: &entropy
+            )
+            return try UnlockedVault(key: key, slots: SlotList(slots: [.password(slot)]), provenSlotIndex: 0)
         } catch {
             key.wipe()
             throw error
@@ -352,12 +482,13 @@ nonisolated extension VaultFormatV2 {
     }
 
     /// The vaultID a v1 vault gets when it is upgraded: the first 16 bytes of
-    /// HKDF-SHA256(K₁, no salt, info `PassStore/v2/vault-id-from-v1`).
+    /// HKDF-SHA256(K₁, salt 32 zero bytes, info `PassStore/v2/vault-id-from-v1`).
     static func vaultID(fromV1Key v1Key: some ContiguousBytes) throws -> Data {
         let count = v1Key.withUnsafeBytes { $0.count }
         guard count == vaultKeyLength else { throw VaultFormatV2Error.invalidArgument }
         let derived = HKDF<SHA256>.deriveKey(
             inputKeyMaterial: SymmetricKey(data: v1Key),
+            salt: zeroSalt,
             info: Label.vaultIDFromV1.bytes,
             outputByteCount: identifierLength
         )
@@ -366,68 +497,132 @@ nonisolated extension VaultFormatV2 {
 
     // MARK: Open
 
-    /// Opens a vault file with the master password, verifying everything: KDF parameters
-    /// (before Argon2id), the slot, the keyID, and the payload with every header byte.
+    /// Opens a vault file with the master password, verifying everything: KDF parameters of
+    /// every password slot (before any Argon2id run), the commitment and tag of the slot that
+    /// opens, the keyID, and the payload with every header byte. The slot list comes back
+    /// proven.
     static func open(_ container: Container, password: String, policy: KDFPolicy = .production) throws -> OpenedVault {
-        let header = container.unauthenticatedHeader
-        guard container.kind == .vault, let slot = header.passwordSlot else { throw VaultFormatV2Error.wrongFileKind }
-        let material = try unwrap(
-            slot,
-            password: password,
-            vaultID: header.vaultID,
-            epoch: header.keyEpoch,
-            keyID: header.keyID,
-            policy: policy
-        )
-        let key = try VaultKey(material: material, vaultID: header.vaultID, epoch: header.keyEpoch)
-        do {
-            // The slot authenticated keyID as AAD, so a mismatch is a bad writer, not a bad
-            // password.
-            guard key.matches(header) else { throw VaultFormatV2Error.keyMismatch }
-            return try open(container, with: key)
-        } catch {
-            key.wipe()
-            throw error
+        let preamble = container.preamble
+        guard container.kind == .vault, let slots = preamble.keySlots else { throw VaultFormatV2Error.wrongFileKind }
+        var bytes = try passwordBytes(password)
+        defer { SensitiveBytes.zero(&bytes) }
+        let candidates = slots.passwordSlots
+        guard !candidates.isEmpty else { throw VaultFormatV2Error.newerVersionOrDamaged }
+        try policy.checkReadable(passwordSlots: candidates.map(\.slot.kdf))
+
+        for candidate in candidates {
+            guard let material = try openPasswordSlot(
+                candidate.slot,
+                index: candidate.index,
+                passwordBytes: bytes,
+                vaultID: preamble.vaultID,
+                epoch: preamble.keyEpoch,
+                keyID: preamble.keyID,
+                policy: policy
+            ) else { continue }
+            let key = try VaultKey(material: material, vaultID: preamble.vaultID, epoch: preamble.keyEpoch)
+            do {
+                // The slot bound keyID in its context, so a mismatch is a bad writer, not a bad
+                // password.
+                guard key.matches(preamble) else { throw VaultFormatV2Error.keyMismatch }
+                let vault = try UnlockedVault(key: key, slots: slots, provenSlotIndex: candidate.index)
+                let opened = try decryptPayload(container, key: key)
+                return OpenedVault(
+                    key: key,
+                    header: opened.header,
+                    plaintext: opened.plaintext,
+                    fileSlots: slots,
+                    slotState: .proven(vault)
+                )
+            } catch {
+                key.wipe()
+                throw error
+            }
         }
+        throw VaultFormatV2Error.incorrectPassword
     }
 
     /// Opens a vault file with a key restored from the Keychain (Touch ID). A key for another
     /// epoch or vault fails with `keyMismatch` before any decryption: the caller should delete
-    /// that Keychain item. `material` is copied; the caller still wipes its own buffer.
-    static func open(_ container: Container, restoringKey material: SensitiveBytes) throws -> OpenedVault {
-        let header = container.unauthenticatedHeader
-        guard container.kind == .vault else { throw VaultFormatV2Error.wrongFileKind }
+    /// that Keychain item. The slot list is `.proven` only if `slotProof` (kept from the last
+    /// password unlock on this Mac) matches it. `material` is copied; the caller still wipes it.
+    static func open(
+        _ container: Container,
+        restoringKey material: SensitiveBytes,
+        slotProof: SlotProof?
+    ) throws -> OpenedVault {
+        let preamble = container.preamble
+        guard container.kind == .vault, let slots = preamble.keySlots else { throw VaultFormatV2Error.wrongFileKind }
         guard material.count == vaultKeyLength, !material.isWiped else { throw VaultFormatV2Error.keyMismatch }
         let key = try VaultKey(
             material: material.slice(0..<vaultKeyLength),
-            vaultID: header.vaultID,
-            epoch: header.keyEpoch
+            vaultID: preamble.vaultID,
+            epoch: preamble.keyEpoch
         )
         do {
-            guard key.matches(header) else { throw VaultFormatV2Error.keyMismatch }
-            return try open(container, with: key)
+            guard key.matches(preamble) else { throw VaultFormatV2Error.keyMismatch }
+            var state = SlotState.unproven
+            if let slotProof, slotProof.matches(slots),
+               let vault = try? UnlockedVault(key: key, slots: slots, provenSlotIndex: Int(slotProof.index)) {
+                state = .proven(vault)
+            }
+            let opened = try decryptPayload(container, key: key)
+            return OpenedVault(key: key, header: opened.header, plaintext: opened.plaintext, fileSlots: slots, slotState: state)
         } catch {
             key.wipe()
             throw error
         }
     }
 
-    /// Opens a vault file with a key this session already holds (a reload, "Use the Other
-    /// Version"). The result carries the file's slot, which may differ from the session's if
-    /// another Mac re-wrapped the same key.
-    static func open(_ container: Container, with key: VaultKey) throws -> OpenedVault {
-        let header = container.unauthenticatedHeader
-        guard container.kind == .vault, let slot = header.passwordSlot else { throw VaultFormatV2Error.wrongFileKind }
-        guard key.matches(header) else { throw VaultFormatV2Error.keyMismatch }
-        let plaintext = try decryptPayload(container, key: key)
-        return OpenedVault(vault: UnlockedVault(key: key, slot: slot), header: header, plaintext: plaintext)
+    /// Opens a vault file with the key this session holds (a reload, "Use the Other Version").
+    /// The slot list is `.proven` (the session's own) only if it is byte-for-byte the session's.
+    static func open(_ container: Container, with session: UnlockedVault) throws -> OpenedVault {
+        let preamble = container.preamble
+        guard container.kind == .vault, let slots = preamble.keySlots else { throw VaultFormatV2Error.wrongFileKind }
+        guard session.key.matches(preamble) else { throw VaultFormatV2Error.keyMismatch }
+        let opened = try decryptPayload(container, key: session.key)
+        return OpenedVault(
+            key: session.key,
+            header: opened.header,
+            plaintext: opened.plaintext,
+            fileSlots: slots,
+            slotState: slots == session.slots ? .proven(session) : .unproven
+        )
+    }
+
+    /// Proves `password` against a password slot of an opened file's slot list, so that list can
+    /// be written. Fails with `incorrectPassword` if no slot opens, and with `keyMismatch` if one
+    /// opens to a different key.
+    static func adoptSlots(_ opened: OpenedVault, password: String, policy: KDFPolicy = .production) throws -> UnlockedVault {
+        let header = opened.header
+        let slots = opened.fileSlots
+        var bytes = try passwordBytes(password)
+        defer { SensitiveBytes.zero(&bytes) }
+        let candidates = slots.passwordSlots
+        guard !candidates.isEmpty else { throw VaultFormatV2Error.newerVersionOrDamaged }
+        try policy.checkReadable(passwordSlots: candidates.map(\.slot.kdf))
+        for candidate in candidates {
+            guard let material = try openPasswordSlot(
+                candidate.slot,
+                index: candidate.index,
+                passwordBytes: bytes,
+                vaultID: header.vaultID,
+                epoch: header.keyEpoch,
+                keyID: header.keyID,
+                policy: policy
+            ) else { continue }
+            defer { material.wipe() }
+            guard try opened.key.equalsMaterial(material) else { throw VaultFormatV2Error.keyMismatch }
+            return try UnlockedVault(key: opened.key, slots: slots, provenSlotIndex: candidate.index)
+        }
+        throw VaultFormatV2Error.incorrectPassword
     }
 
     static func openRollback(_ container: Container, with key: VaultKey) throws -> OpenedRollback {
-        let header = container.unauthenticatedHeader
         guard container.kind == .rollback else { throw VaultFormatV2Error.wrongFileKind }
-        guard key.matches(header) else { throw VaultFormatV2Error.keyMismatch }
-        return OpenedRollback(header: header, plaintext: try decryptPayload(container, key: key))
+        guard key.matches(container.preamble) else { throw VaultFormatV2Error.keyMismatch }
+        let opened = try decryptPayload(container, key: key)
+        return OpenedRollback(header: opened.header, plaintext: opened.plaintext)
     }
 
     // MARK: Seal
@@ -456,10 +651,11 @@ nonisolated extension VaultFormatV2 {
             savedAtMilliseconds: write.savedAtMilliseconds,
             features: write.features,
             payloadSalt: try entropy.data(count: payloadSaltLength),
-            passwordSlot: vault.slot,
+            keySlots: vault.slots,
             parentWrite: write.parentWrite,
             previousKeyID: write.previousKeyID,
             migratedFrom: write.migratedFrom,
+            slotsRemoved: write.slotsRemoved,
             unknownRecords: write.preservedRecords
         )
         return try seal(plaintext, header: header, key: key, entropy: &entropy)
@@ -488,10 +684,11 @@ nonisolated extension VaultFormatV2 {
             savedAtMilliseconds: write.savedAtMilliseconds,
             features: write.features,
             payloadSalt: try entropy.data(count: payloadSaltLength),
-            passwordSlot: nil,
+            keySlots: nil,
             parentWrite: nil,
             previousKeyID: nil,
             migratedFrom: nil,
+            slotsRemoved: nil,
             unknownRecords: write.preservedRecords
         )
         return try seal(plaintext, header: header, key: key, entropy: &entropy)
@@ -499,12 +696,14 @@ nonisolated extension VaultFormatV2 {
 
     // MARK: Rotate, rewrap, verify
 
-    /// A new vault key for the same vault, at `newEpoch`, wrapped for `newPassword`. Proves
-    /// `currentPassword` against the current slot first (two Argon2id runs in all).
+    /// A new vault key for the same vault, at `newEpoch`, with one password slot for
+    /// `newPassword`. Proves `currentPassword` against the proven slot first (two Argon2id runs
+    /// in all). Every other slot is dropped, because the new key cannot be wrapped for secrets
+    /// this app does not hold; `slotsRemoved` lists them for the first write.
     ///
     /// The caller picks `newEpoch` (max of the session's and this Mac's record, plus one); it
-    /// must be above the current epoch. The first write under the new key carries
-    /// `previousKeyID`. Pass the same password twice to rotate without changing it.
+    /// must be above the current epoch. Pass the same password twice to rotate without changing
+    /// it. The new slot costs at least as much as the proven one (`KDFPolicy.parameters`).
     static func rotate(
         _ vault: UnlockedVault,
         currentPassword: String,
@@ -532,26 +731,43 @@ nonisolated extension VaultFormatV2 {
         policy: KDFPolicy,
         entropy: inout Entropy
     ) throws -> KeyRotation {
-        guard newEpoch > vault.key.epoch, !newPassword.isEmpty else { throw VaultFormatV2Error.invalidArgument }
+        guard newEpoch > vault.key.epoch else { throw VaultFormatV2Error.invalidArgument }
+        var newBytes = try passwordBytes(newPassword)
+        defer { SensitiveBytes.zero(&newBytes) }
         try verifyPassword(currentPassword, for: vault, policy: policy)
+        let parameters = policy.parameters(replacing: vault.provenSlot.kdf)
         let key = try VaultKey(
             material: try entropy.secret(count: vaultKeyLength),
             vaultID: vault.key.vaultID,
             epoch: newEpoch
         )
         do {
-            let slot = try makeSlot(for: key, password: newPassword, policy: policy, entropy: &entropy)
-            return KeyRotation(vault: UnlockedVault(key: key, slot: slot), previousKeyID: vault.key.keyID)
+            let slot = try makePasswordSlot(
+                wrapping: key,
+                index: 0,
+                passwordBytes: newBytes,
+                parameters: parameters,
+                policy: policy,
+                entropy: &entropy
+            )
+            let dropped = vault.slots.slots.indices
+                .filter { $0 != vault.provenSlotIndex }
+                .map { vault.slots.slots[$0].type }
+            return KeyRotation(
+                vault: try UnlockedVault(key: key, slots: SlotList(slots: [.password(slot)]), provenSlotIndex: 0),
+                previousKeyID: vault.key.keyID,
+                slotsRemoved: dropped.isEmpty ? nil : SlotsRemovedNote(epoch: newEpoch, slotTypes: dropped)
+            )
         } catch {
             key.wipe()
             throw error
         }
     }
 
-    /// A new slot for the same key and the same password, with a fresh salt and this release's
-    /// KDF parameters. For upgrading a slot below `KDFPolicy.writeParameters`. The password
-    /// is proven against the current slot first, so this cannot change the password: a
-    /// password change must rotate the key.
+    /// A new proven slot for the same key and the same password, with a fresh salt and
+    /// parameters no cheaper than before (`KDFPolicy.parameters`). Every other slot is kept
+    /// byte-for-byte at its index. For upgrading a slot below `KDFPolicy.writeParameters`. The
+    /// password is proven first, so this cannot change the password: that must rotate the key.
     static func rewrap(_ vault: UnlockedVault, password: String, policy: KDFPolicy = .production) throws -> UnlockedVault {
         var entropy = Entropy.system
         return try rewrap(vault, password: password, policy: policy, entropy: &entropy)
@@ -565,40 +781,95 @@ nonisolated extension VaultFormatV2 {
         entropy: inout Entropy
     ) throws -> UnlockedVault {
         try verifyPassword(password, for: vault, policy: policy)
-        let slot = try makeSlot(for: vault.key, password: password, policy: policy, entropy: &entropy)
-        return UnlockedVault(key: vault.key, slot: slot)
+        var bytes = try passwordBytes(password)
+        defer { SensitiveBytes.zero(&bytes) }
+        var parameters = policy.parameters(replacing: vault.provenSlot.kdf)
+        let otherCost = vault.slots.passwordSlots
+            .filter { $0.index != vault.provenSlotIndex }
+            .reduce(UInt64(0)) { $0 + $1.slot.kdf.cost }
+        if otherCost + parameters.cost > policy.maximumCost {
+            parameters = vault.provenSlot.kdf
+        }
+        let slot = try makePasswordSlot(
+            wrapping: vault.key,
+            index: vault.provenSlotIndex,
+            passwordBytes: bytes,
+            parameters: parameters,
+            policy: policy,
+            entropy: &entropy
+        )
+        var slots = vault.slots
+        slots.slots[vault.provenSlotIndex] = .password(slot)
+        return try UnlockedVault(key: vault.key, slots: slots, provenSlotIndex: vault.provenSlotIndex)
     }
 
-    /// Throws `incorrectPassword` unless `password` opens `vault.slot`, and `keyMismatch` if the
-    /// slot opens to a different key than `vault.key`.
+    /// Throws `incorrectPassword` unless `password` opens the proven slot, and `keyMismatch` if
+    /// that slot opens to a different key than `vault.key`.
     static func verifyPassword(_ password: String, for vault: UnlockedVault, policy: KDFPolicy = .production) throws {
+        var bytes = try passwordBytes(password)
+        defer { SensitiveBytes.zero(&bytes) }
         let key = vault.key
-        let unwrapped = try unwrap(
-            vault.slot,
-            password: password,
+        guard let material = try openPasswordSlot(
+            vault.provenSlot,
+            index: vault.provenSlotIndex,
+            passwordBytes: bytes,
             vaultID: key.vaultID,
             epoch: key.epoch,
             keyID: key.keyID,
             policy: policy
-        )
-        defer { unwrapped.wipe() }
-        let same = try key.withUnsafeKeyMaterial { unwrapped.constantTimeEquals($0) }
-        guard same else { throw VaultFormatV2Error.keyMismatch }
+        ) else {
+            throw VaultFormatV2Error.incorrectPassword
+        }
+        defer { material.wipe() }
+        guard try key.equalsMaterial(material) else { throw VaultFormatV2Error.keyMismatch }
     }
 
     // MARK: Derivations
 
-    static func slotAAD(vaultID: Data, epoch: UInt32, keyID: Data, kdf: KDFParameters, salt: Data) -> Data {
-        var aad = Label.passwordSlot.bytes
-        aad.append(0)
-        aad.append(vaultID)
-        aad.v2AppendBigEndian(epoch)
-        aad.append(keyID)
-        aad.append(PasswordSlot.argon2id13)
-        aad.v2AppendBigEndian(kdf.opsLimit)
-        aad.v2AppendBigEndian(kdf.memoryKiB)
-        aad.append(salt)
-        return aad
+    /// `ctx_i` of a password slot.
+    static func slotContext(
+        vaultID: Data,
+        epoch: UInt32,
+        keyID: Data,
+        index: Int,
+        kdf: KDFParameters,
+        salt: Data
+    ) -> Data {
+        var context = Label.slotContext.bytes
+        context.append(0)
+        context.append(vaultID)
+        context.v2AppendBigEndian(epoch)
+        context.append(keyID)
+        context.append(UInt8(truncatingIfNeeded: index))
+        context.append(SlotType.password)
+        context.append(PasswordSlot.argon2id13)
+        context.v2AppendBigEndian(kdf.opsLimit)
+        context.v2AppendBigEndian(kdf.memoryKiB)
+        context.append(salt)
+        return context
+    }
+
+    /// `C_i` and `W_i` from a KEK and `ctx_i`.
+    static func slotSubkeys(kek: SymmetricKey, context: Data) -> (commitment: Data, wrapKey: SymmetricKey) {
+        func info(_ label: Label) -> Data {
+            var info = label.bytes
+            info.append(0)
+            info.append(context)
+            return info
+        }
+        let commitment = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: kek,
+            salt: zeroSalt,
+            info: info(.slotCommitment),
+            outputByteCount: commitmentLength
+        ).withUnsafeBytes { Data($0) }
+        let wrapKey = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: kek,
+            salt: zeroSalt,
+            info: info(.slotKey),
+            outputByteCount: 32
+        )
+        return (commitment, wrapKey)
     }
 
     static func fileKeyInfo(kind: FileKind, vaultID: Data, epoch: UInt32) -> Data {
@@ -646,83 +917,105 @@ nonisolated extension VaultFormatV2 {
         return SealedFile(bytes: file, header: header)
     }
 
-    private static func decryptPayload(_ container: Container, key: VaultKey) throws -> Data {
-        let subkey = try fileKey(for: key, kind: container.kind, payloadSalt: container.unauthenticatedHeader.payloadSalt)
-        do {
-            let box = try AES.GCM.SealedBox(
-                nonce: AES.GCM.Nonce(data: container.nonce),
-                ciphertext: container.ciphertext,
-                tag: container.tag
-            )
-            return try AES.GCM.open(box, using: subkey, authenticating: container.headerBytes)
-        } catch {
-            throw VaultFormatV2Error.authenticationFailed
-        }
+    private static func decryptPayload(_ container: Container, key: VaultKey) throws -> (header: Header, plaintext: Data) {
+        let subkey = try fileKey(for: key, kind: container.kind, payloadSalt: container.preamble.payloadSalt)
+        return try container.openPayload(with: subkey)
     }
 
-    private static func makeSlot(
-        for key: VaultKey,
-        password: String,
+    /// The parts of a new password slot that do not need the vault key: salt and nonce (drawn in
+    /// that order), commitment, wrapping key and AAD.
+    private static func passwordSlotParts(
+        index: Int,
+        vaultID: Data,
+        epoch: UInt32,
+        keyID: Data,
+        passwordBytes: [UInt8],
+        parameters: KDFParameters,
+        policy: KDFPolicy,
+        entropy: inout Entropy
+    ) throws -> (salt: Data, nonce: AES.GCM.Nonce, commitment: Data, wrapKey: SymmetricKey, aad: Data) {
+        let salt = try entropy.data(count: kdfSaltLength)
+        let nonce = try AES.GCM.Nonce(data: try entropy.data(count: nonceLength))
+        let context = slotContext(vaultID: vaultID, epoch: epoch, keyID: keyID, index: index, kdf: parameters, salt: salt)
+        let kek = try deriveKEK(passwordBytes: passwordBytes, salt: salt, parameters: parameters, policy: policy)
+        let (commitment, wrapKey) = slotSubkeys(kek: kek, context: context)
+        return (salt, nonce, commitment, wrapKey, context + commitment)
+    }
+
+    private static func makePasswordSlot(
+        wrapping key: VaultKey,
+        index: Int,
+        passwordBytes: [UInt8],
+        parameters: KDFParameters,
         policy: KDFPolicy,
         entropy: inout Entropy
     ) throws -> PasswordSlot {
-        let parameters = policy.writeParameters
-        let salt = try entropy.data(count: kdfSaltLength)
-        let kek = try deriveKEK(password: password, salt: salt, parameters: parameters, policy: policy)
-        let nonce = try AES.GCM.Nonce(data: try entropy.data(count: nonceLength))
-        let aad = slotAAD(vaultID: key.vaultID, epoch: key.epoch, keyID: key.keyID, kdf: parameters, salt: salt)
+        // Argon2id runs here, outside the key's lock.
+        let parts = try passwordSlotParts(
+            index: index,
+            vaultID: key.vaultID,
+            epoch: key.epoch,
+            keyID: key.keyID,
+            passwordBytes: passwordBytes,
+            parameters: parameters,
+            policy: policy,
+            entropy: &entropy
+        )
         let sealed = try key.withUnsafeKeyMaterial { material in
-            try AES.GCM.seal(material, using: kek, nonce: nonce, authenticating: aad)
+            try AES.GCM.seal(material, using: parts.wrapKey, nonce: parts.nonce, authenticating: parts.aad)
         }
         return PasswordSlot(
             kdf: parameters,
-            salt: salt,
-            nonce: Data(nonce),
+            salt: parts.salt,
+            nonce: Data(parts.nonce),
+            commitment: parts.commitment,
             wrappedKey: sealed.ciphertext,
             tag: sealed.tag
         )
     }
 
-    private static func unwrap(
+    /// The vault key from password slot `index`, or nil if the password does not open it (the
+    /// commitment differs or the tag fails; deliberately the same outcome).
+    private static func openPasswordSlot(
         _ slot: PasswordSlot,
-        password: String,
+        index: Int,
+        passwordBytes: [UInt8],
         vaultID: Data,
         epoch: UInt32,
         keyID: Data,
         policy: KDFPolicy
-    ) throws -> SensitiveBytes {
-        let kek = try deriveKEK(password: password, salt: slot.salt, parameters: slot.kdf, policy: policy)
-        let aad = slotAAD(vaultID: vaultID, epoch: epoch, keyID: keyID, kdf: slot.kdf, salt: slot.salt)
-        var unwrapped: Data
+    ) throws -> SensitiveBytes? {
+        let context = slotContext(vaultID: vaultID, epoch: epoch, keyID: keyID, index: index, kdf: slot.kdf, salt: slot.salt)
+        let kek = try deriveKEK(passwordBytes: passwordBytes, salt: slot.salt, parameters: slot.kdf, policy: policy)
+        let (commitment, wrapKey) = slotSubkeys(kek: kek, context: context)
+        guard constantTimeEquals(commitment, slot.commitment) else { return nil }
         do {
             let box = try AES.GCM.SealedBox(
                 nonce: AES.GCM.Nonce(data: slot.nonce),
                 ciphertext: slot.wrappedKey,
                 tag: slot.tag
             )
-            unwrapped = try AES.GCM.open(box, using: kek, authenticating: aad)
+            var unwrapped = try AES.GCM.open(box, using: wrapKey, authenticating: context + slot.commitment)
+            return SensitiveBytes(consuming: &unwrapped)
         } catch {
-            throw VaultFormatV2Error.incorrectPassword
+            return nil
         }
-        return SensitiveBytes(consuming: &unwrapped)
     }
 
-    /// Argon2id through swift-sodium, called exactly as `VaultCryptoService` does (32-byte
-    /// output, `Argon2ID13`, password and output bytes zeroed afterwards). The parameters are
-    /// checked against `policy` first, on every path.
+    /// Argon2id through swift-sodium, called as `VaultCryptoService` does (32-byte output,
+    /// `Argon2ID13`, output bytes zeroed afterwards). The parameters are checked against
+    /// `policy` first, on every path.
     private static func deriveKEK(
-        password: String,
+        passwordBytes: [UInt8],
         salt: Data,
         parameters: KDFParameters,
         policy: KDFPolicy
     ) throws -> SymmetricKey {
         try policy.checkReadable(parameters)
-        guard salt.count == kdfSaltLength else { throw VaultFormatV2Error.invalidArgument }
+        guard salt.count == kdfSaltLength, !passwordBytes.isEmpty else { throw VaultFormatV2Error.invalidArgument }
         #if DEBUG
         policy.willDerive?(parameters)
         #endif
-        var passwordBytes = Array(password.utf8)
-        defer { SensitiveBytes.zero(&passwordBytes) }
         let sodium = Sodium()
         guard var resultBytes = sodium.pwHash.hash(
             outputLength: 32,
@@ -739,14 +1032,58 @@ nonisolated extension VaultFormatV2 {
     }
 
     #if DEBUG
-    /// The KEK derivation alone, so tests can build hostile slots. Not in release builds.
+    /// The KEK derivation alone, for tests. Not in release builds.
     static func testingDeriveKEK(
         password: String,
         salt: Data,
         parameters: KDFParameters,
         policy: KDFPolicy
     ) throws -> SymmetricKey {
-        try deriveKEK(password: password, salt: salt, parameters: parameters, policy: policy)
+        var bytes = try passwordBytes(password)
+        defer { SensitiveBytes.zero(&bytes) }
+        return try deriveKEK(passwordBytes: bytes, salt: salt, parameters: parameters, policy: policy)
+    }
+
+    /// A password slot wrapping arbitrary bytes under an arbitrary binding, for building
+    /// planted and forged slots in tests. Not in release builds.
+    static func testingPasswordSlot(
+        wrapping material: Data,
+        index: Int,
+        vaultID: Data,
+        epoch: UInt32,
+        keyID: Data,
+        password: String,
+        parameters: KDFParameters,
+        policy: KDFPolicy
+    ) throws -> PasswordSlot {
+        var entropy = Entropy.system
+        var bytes = try passwordBytes(password)
+        defer { SensitiveBytes.zero(&bytes) }
+        let parts = try passwordSlotParts(
+            index: index,
+            vaultID: vaultID,
+            epoch: epoch,
+            keyID: keyID,
+            passwordBytes: bytes,
+            parameters: parameters,
+            policy: policy,
+            entropy: &entropy
+        )
+        let sealed = try AES.GCM.seal(material, using: parts.wrapKey, nonce: parts.nonce, authenticating: parts.aad)
+        return PasswordSlot(
+            kdf: parameters,
+            salt: parts.salt,
+            nonce: Data(parts.nonce),
+            commitment: parts.commitment,
+            wrappedKey: sealed.ciphertext,
+            tag: sealed.tag
+        )
+    }
+
+    /// An `UnlockedVault` with any slot list, skipping the proof. Tests only; not in release
+    /// builds.
+    static func testingVault(key: VaultKey, slots: SlotList, provenSlotIndex: Int) throws -> UnlockedVault {
+        try UnlockedVault(key: key, slots: slots, provenSlotIndex: provenSlotIndex)
     }
     #endif
 

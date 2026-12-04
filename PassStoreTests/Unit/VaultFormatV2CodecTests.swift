@@ -16,9 +16,10 @@ struct VaultFormatV2CodecTests {
         let container = try V2.Container.parse(file)
         #expect(container.kind == .vault)
         #expect(container.serialized == file)
-        #expect(try container.unauthenticatedHeader.serialized() == container.headerBytes)
+        #expect(try container.decodeHeaderBeforeAuthentication().serialized() == container.headerBytes)
         let opened = try V2.open(container, password: V2Fixtures.password, policy: V2Fixtures.policy)
         #expect(opened.plaintext == V2Fixtures.plaintext)
+        #expect(try opened.header.serialized() == container.headerBytes)
         #expect(opened.header.writerUUID == V2Fixtures.writerA)
         #expect(opened.header.features.isEmpty)
         #expect(opened.header.formatMinor == 0)
@@ -34,8 +35,8 @@ struct VaultFormatV2CodecTests {
         let container = try V2.Container.parse(sealed.bytes)
         #expect(container.kind == .rollback)
         #expect(container.serialized == sealed.bytes)
-        #expect(container.unauthenticatedHeader.passwordSlot == nil)
-        #expect(container.unauthenticatedHeader.writerID == nil)
+        #expect(container.preamble.keySlots == nil)
+        #expect(try container.decodeHeaderBeforeAuthentication().writerID == nil)
         #expect(try V2.openRollback(container, with: vault.key).plaintext == V2Fixtures.plaintext)
         #expect(throws: VaultFormatV2Error.wrongFileKind) {
             try V2.open(container, password: V2Fixtures.password, policy: V2Fixtures.policy)
@@ -143,7 +144,7 @@ struct VaultFormatV2CodecTests {
     @Test func knownRecordsOfTheWrongLengthAreRejected() throws {
         let file = try V2Fixtures.sealedFile(try V2Fixtures.makeVault())
         let raw = V2RawFile(file)
-        for record in raw.records where record.tag != Tag.features {
+        for record in raw.records where Tag.fixedLength(of: record.tag) != nil {
             var longer = raw
             longer.replace(record.tag, with: record.value + Data([0]))
             #expect(throws: VaultFormatV2Error.malformed(.recordLength(record.tag))) {
@@ -155,10 +156,21 @@ struct VaultFormatV2CodecTests {
                 try V2.Container.parse(shorter.assembled())
             }
         }
+        // Variable-length records: features are decoded only after authentication, the slot list
+        // before it.
         var trailingFeatureByte = raw
         trailingFeatureByte.replace(Tag.features, with: Data([0, 0]))
+        let parsed = try V2.Container.parse(trailingFeatureByte.assembled())
         #expect(throws: VaultFormatV2Error.malformed(.invalidValue(Tag.features))) {
-            try V2.Container.parse(trailingFeatureByte.assembled())
+            try parsed.decodeHeaderBeforeAuthentication()
+        }
+        #expect(throws: VaultFormatV2Error.authenticationFailed) {
+            try V2.open(parsed, password: V2Fixtures.password, policy: V2Fixtures.policy)
+        }
+        var trailingSlotByte = raw
+        trailingSlotByte.replace(Tag.keySlots, with: raw.value(of: Tag.keySlots)! + Data([0]))
+        #expect(throws: VaultFormatV2Error.malformed(.invalidValue(Tag.keySlots))) {
+            try V2.Container.parse(trailingSlotByte.assembled())
         }
     }
 
@@ -210,9 +222,9 @@ struct VaultFormatV2CodecTests {
             write: V2.RollbackWrite(generation: 1, savedAtMilliseconds: 1),
             using: vault.key
         ).bytes
-        for tag in [Tag.passwordSlot, Tag.writerID, Tag.parentWrite, Tag.previousKeyID, Tag.migratedFrom] {
+        for tag in [Tag.keySlots, Tag.writerID, Tag.parentWrite, Tag.previousKeyID, Tag.migratedFrom, Tag.slotsRemoved] {
             var misplaced = V2RawFile(rollback)
-            misplaced.insert(tag: tag, value: Data(count: Tag.fixedLength(of: tag)!))
+            misplaced.insert(tag: tag, value: Data(count: Tag.fixedLength(of: tag) ?? 6))
             #expect(throws: VaultFormatV2Error.malformed(.unexpectedRecord(tag))) {
                 try V2.Container.parse(misplaced.assembled())
             }
@@ -223,7 +235,7 @@ struct VaultFormatV2CodecTests {
         let file = try V2Fixtures.sealedFile(try V2Fixtures.makeVault())
         var newer = V2RawFile(file)
         newer.major = 3
-        #expect(throws: VaultFormatV2Error.requiresNewerVersion) { try V2.Container.parse(newer.assembled()) }
+        #expect(throws: VaultFormatV2Error.newerVersionOrDamaged) { try V2.Container.parse(newer.assembled()) }
         var older = V2RawFile(file)
         older.major = 1
         #expect(throws: VaultFormatV2Error.malformed(.formatVersion)) { try V2.Container.parse(older.assembled()) }
@@ -232,7 +244,7 @@ struct VaultFormatV2CodecTests {
         var minor = V2RawFile(file)
         minor.minor = 7
         let container = try V2.Container.parse(minor.assembled())
-        #expect(container.unauthenticatedHeader.formatMinor == 7)
+        #expect(try container.decodeHeaderBeforeAuthentication().formatMinor == 7)
         #expect(throws: VaultFormatV2Error.authenticationFailed) {
             try V2.open(container, password: V2Fixtures.password, policy: V2Fixtures.policy)
         }
@@ -255,17 +267,64 @@ struct VaultFormatV2CodecTests {
         #expect(statistics.totalCopied == 0)
     }
 
-    @Test func slotAlgorithmByte() throws {
+    @Test func passwordSlotAlgorithmByteMustBeOne() throws {
         let file = try V2Fixtures.sealedFile(try V2Fixtures.makeVault())
-        var raw = V2RawFile(file)
-        var slot = raw.value(of: Tag.passwordSlot)!
-        slot[0] = 2
-        raw.replace(Tag.passwordSlot, with: slot)
-        #expect(throws: VaultFormatV2Error.requiresNewerVersion) { try V2.Container.parse(raw.assembled()) }
-        slot[0] = 0
-        raw.replace(Tag.passwordSlot, with: slot)
-        #expect(throws: VaultFormatV2Error.malformed(.invalidValue(Tag.passwordSlot))) {
-            try V2.Container.parse(raw.assembled())
+        for algorithm: UInt8 in [0, 2, 0xFF] {
+            var raw = V2RawFile(file)
+            var value = raw.value(of: Tag.keySlots)!
+            // count, type, length (2), then the body, which starts with kdfAlg.
+            value[value.startIndex + 4] = algorithm
+            raw.replace(Tag.keySlots, with: value)
+            #expect(throws: VaultFormatV2Error.malformed(.invalidValue(Tag.keySlots))) {
+                try V2.Container.parse(raw.assembled())
+            }
+        }
+    }
+
+    @Test func slotListIsStrict() throws {
+        let vault = try V2Fixtures.makeVault()
+        let file = try V2Fixtures.sealedFile(vault)
+        let password = try V2Fixtures.slots(of: file).slots[0]
+        let unknown = V2.KeySlot.unknown(type: 0x42, body: Data("x".utf8))
+        let valid: [[V2.KeySlot]] = [[password], [password, unknown], [unknown, password], Array(repeating: unknown, count: 7) + [password]]
+        for slots in valid {
+            let list = V2.SlotList(slots: slots)
+            #expect(try V2.SlotList.parse(list.serialized()) == list)
+        }
+        let invalidLists: [[V2.KeySlot]] = [
+            [],
+            Array(repeating: unknown, count: 8) + [password],
+            [.unknown(type: 0, body: Data())],
+            [.unknown(type: 1, body: Data(count: 117))],
+            [password, .unknown(type: 0x42, body: Data(count: 4_000))]
+        ]
+        for slots in invalidLists {
+            #expect(throws: VaultFormatV2Error.malformed(.invalidValue(Tag.keySlots))) { try V2.SlotList(slots: slots).serialized() }
+        }
+        let badValues: [Data] = [
+            Data(),
+            Data([0]),
+            Data([9]) + Data(repeating: 0x42, count: 27),
+            Data([1, 0x42, 0x00, 0x05, 1, 2]),                // body shorter than its length
+            Data([1, 0x00, 0x00, 0x00]),                      // type 0
+            Data([1, 0x01, 0x00, 0x01, 0x01]),                // password body of 1 byte
+            Data([1, 0x42, 0x00, 0x00, 0xFF]),                // trailing byte
+            Data([1, 0x42, 0x10, 0x00]) + Data(count: 4_096)  // over 4,096 bytes
+        ]
+        for value in badValues {
+            #expect(throws: VaultFormatV2Error.malformed(.invalidValue(Tag.keySlots))) { try V2.SlotList.parse(value) }
+        }
+    }
+
+    @Test func slotsRemovedNoteIsStrict() throws {
+        let note = V2.SlotsRemovedNote(epoch: 3, slotTypes: [1, 0x42])
+        #expect(try V2.SlotsRemovedNote.parse(note.serialized()) == note)
+        for invalid in [V2.SlotsRemovedNote(epoch: 0, slotTypes: [1]), V2.SlotsRemovedNote(epoch: 1, slotTypes: []),
+                        V2.SlotsRemovedNote(epoch: 1, slotTypes: [0]), V2.SlotsRemovedNote(epoch: 1, slotTypes: Array(repeating: 2, count: 9))] {
+            #expect(throws: VaultFormatV2Error.malformed(.invalidValue(Tag.slotsRemoved))) { try invalid.serialized() }
+        }
+        for value in [Data([0, 0, 0, 1, 1]), Data([0, 0, 0, 1, 1, 2, 3]), Data([0, 0, 0, 1, 0])] {
+            #expect(throws: VaultFormatV2Error.malformed(.invalidValue(Tag.slotsRemoved))) { try V2.SlotsRemovedNote.parse(value) }
         }
     }
 
@@ -307,8 +366,8 @@ struct VaultFormatV2CodecTests {
         let vaultA = try V2Fixtures.makeVault()
         let vaultB = try V2Fixtures.makeVault(password: V2Fixtures.otherPassword)
         var fileB = V2RawFile(try V2Fixtures.sealedFile(vaultB))
-        let slotA = V2RawFile(try V2Fixtures.sealedFile(vaultA)).value(of: Tag.passwordSlot)!
-        fileB.replace(Tag.passwordSlot, with: slotA)
+        let slotA = V2RawFile(try V2Fixtures.sealedFile(vaultA)).value(of: Tag.keySlots)!
+        fileB.replace(Tag.keySlots, with: slotA)
         let transplanted = fileB.assembled()
         // A's password opens A's slot only together with A's vaultID, epoch and keyID.
         #expect(throws: VaultFormatV2Error.incorrectPassword) {
@@ -354,7 +413,7 @@ struct VaultFormatV2CodecTests {
         }
         // The epoch-1 slot in the epoch-2 file, with the epoch-1 password.
         var oldSlot = file2
-        oldSlot.replace(Tag.passwordSlot, with: file1.value(of: Tag.passwordSlot)!)
+        oldSlot.replace(Tag.keySlots, with: file1.value(of: Tag.keySlots)!)
         #expect(throws: VaultFormatV2Error.incorrectPassword) {
             try V2Fixtures.openWithPassword(oldSlot.assembled(), password: V2Fixtures.password)
         }
@@ -394,18 +453,18 @@ struct VaultFormatV2CodecTests {
         ]
         let file = try V2Fixtures.sealedFile(vault, write: V2Fixtures.write(preserved: unknown))
         let container = try V2.Container.parse(file)
-        #expect(container.unauthenticatedHeader.unknownRecords == unknown)
+        #expect(try container.decodeHeaderBeforeAuthentication().unknownRecords == unknown)
         #expect(container.serialized == file)
-        #expect(try container.unauthenticatedHeader.serialized() == container.headerBytes)
+        #expect(try container.decodeHeaderBeforeAuthentication().serialized() == container.headerBytes)
         let opened = try V2.open(container, password: V2Fixtures.password, policy: V2Fixtures.policy)
         #expect(opened.header.unknownRecords == unknown)
 
         // Written back on the next save.
         let resaved = try V2.Container.parse(V2Fixtures.sealedFile(
-            opened.vault,
+            try #require(opened.vault),
             write: V2Fixtures.write(generation: 2, preserved: opened.header.unknownRecords)
         ))
-        #expect(resaved.unauthenticatedHeader.unknownRecords == unknown)
+        #expect(try resaved.decodeHeaderBeforeAuthentication().unknownRecords == unknown)
 
         // Any change to it is caught by the payload tag.
         var tampered = V2RawFile(file)
@@ -423,7 +482,7 @@ struct VaultFormatV2CodecTests {
         for tag: UInt16 in [0x8000, 0x8009, 0x8042, 0xFFFF] {
             var raw = V2RawFile(file)
             raw.insert(tag: tag, value: Data("?".utf8))
-            #expect(throws: VaultFormatV2Error.requiresNewerVersion) { try V2.Container.parse(raw.assembled()) }
+            #expect(throws: VaultFormatV2Error.newerVersionOrDamaged) { try V2.Container.parse(raw.assembled()) }
         }
     }
 
@@ -473,7 +532,8 @@ struct VaultFormatV2CodecTests {
         let sixtyFour = (0..<64).map { feature(String(format: "f%03d", $0)) }
         #expect(try V2Fixtures.openWithPassword(V2Fixtures.sealedFile(vault, write: V2Fixtures.write(features: sixtyFour))).header.features == sixtyFour)
 
-        // A reader rejects the same mistakes in a file.
+        // A reader rejects the same mistakes in a file, after authentication: features are not
+        // decoded before the tag verifies, so an altered record fails the tag first.
         let raw = V2RawFile(try V2Fixtures.sealedFile(vault))
         let badValues: [Data] = [
             Data([2, 0, 1, 0x62, 1, 0x31]),                                               // count says 2, one entry
@@ -485,8 +545,12 @@ struct VaultFormatV2CodecTests {
         for value in badValues {
             var mutated = raw
             mutated.replace(Tag.features, with: value)
+            let container = try V2.Container.parse(mutated.assembled())
             #expect(throws: VaultFormatV2Error.malformed(.invalidValue(Tag.features))) {
-                try V2.Container.parse(mutated.assembled())
+                try container.decodeHeaderBeforeAuthentication()
+            }
+            #expect(throws: VaultFormatV2Error.authenticationFailed) {
+                try V2.open(container, password: V2Fixtures.password, policy: V2Fixtures.policy)
             }
         }
     }
@@ -541,16 +605,7 @@ struct VaultFormatV2CodecTests {
             savedAtMilliseconds: Int64.random(in: Int64.min...Int64.max, using: &generator),
             features: features,
             payloadSalt: generator.bytes(32),
-            passwordSlot: isVault ? V2.PasswordSlot(
-                kdf: V2.KDFParameters(
-                    opsLimit: UInt32.random(in: 0...UInt32.max, using: &generator),
-                    memoryKiB: UInt32.random(in: 0...UInt32.max, using: &generator)
-                ),
-                salt: generator.bytes(16),
-                nonce: generator.bytes(12),
-                wrappedKey: generator.bytes(32),
-                tag: generator.bytes(16)
-            ) : nil,
+            keySlots: isVault ? randomSlots(&generator) : nil,
             parentWrite: isVault && Bool.random(using: &generator)
                 ? V2.WriteIdentity(generation: UInt64.random(in: 0...UInt64.max, using: &generator), payloadSalt: generator.bytes(32))
                 : nil,
@@ -562,8 +617,37 @@ struct VaultFormatV2CodecTests {
                     migrationEpoch: UInt32.random(in: 0...UInt32.max, using: &generator)
                 )
                 : nil,
+            slotsRemoved: isVault && Bool.random(using: &generator)
+                ? V2.SlotsRemovedNote(
+                    epoch: UInt32.random(in: 1...UInt32.max, using: &generator),
+                    slotTypes: (0..<Int.random(in: 1...8, using: &generator)).map { _ in UInt8.random(in: 1...255, using: &generator) }
+                )
+                : nil,
             unknownRecords: unknown
         )
+    }
+
+    static func randomPasswordSlot(_ generator: inout V2SeededGenerator) -> V2.PasswordSlot {
+        V2.PasswordSlot(
+            kdf: V2.KDFParameters(
+                opsLimit: UInt32.random(in: 0...UInt32.max, using: &generator),
+                memoryKiB: UInt32.random(in: 0...UInt32.max, using: &generator)
+            ),
+            salt: generator.bytes(16),
+            nonce: generator.bytes(12),
+            commitment: generator.bytes(32),
+            wrappedKey: generator.bytes(32),
+            tag: generator.bytes(16)
+        )
+    }
+
+    static func randomSlots(_ generator: inout V2SeededGenerator) -> V2.SlotList {
+        let slots: [V2.KeySlot] = (0..<Int.random(in: 1...4, using: &generator)).map { _ in
+            Bool.random(using: &generator)
+                ? .password(randomPasswordSlot(&generator))
+                : .unknown(type: UInt8.random(in: 2...255, using: &generator), body: generator.bytes(Int.random(in: 0...40, using: &generator)))
+        }
+        return V2.SlotList(slots: slots)
     }
 
     /// Header bytes plus a dummy nonce, empty ciphertext and tag: enough for `Container.parse`.
@@ -578,9 +662,13 @@ struct VaultFormatV2CodecTests {
             let header = Self.randomHeader(&generator)
             let bytes = try header.serialized()
             let parsed = try V2.Container.parse(Self.framed(bytes))
-            #expect(parsed.unauthenticatedHeader == header)
+            #expect(try parsed.decodeHeaderBeforeAuthentication() == header)
             #expect(parsed.headerBytes == bytes)
-            #expect(try parsed.unauthenticatedHeader.serialized() == bytes)
+            #expect(parsed.preamble.vaultID == header.vaultID)
+            #expect(parsed.preamble.keyID == header.keyID)
+            #expect(parsed.preamble.keyEpoch == header.keyEpoch)
+            #expect(parsed.preamble.payloadSalt == header.payloadSalt)
+            #expect(parsed.preamble.keySlots == header.keySlots)
             if let earlier = seen[bytes] {
                 #expect(earlier == header, "two logical headers share one encoding")
             }
@@ -596,10 +684,7 @@ struct VaultFormatV2CodecTests {
             var header = Self.randomHeader(&generator)
             header.kind = .vault
             header.writerID = generator.bytes(16)
-            header.passwordSlot = Self.randomHeader(&generator).passwordSlot ?? V2.PasswordSlot(
-                kdf: .init(opsLimit: 1, memoryKiB: 8), salt: Data(count: 16), nonce: Data(count: 12),
-                wrappedKey: Data(count: 32), tag: Data(count: 16)
-            )
+            header.keySlots = V2.SlotList(slots: [.password(Self.randomPasswordSlot(&generator))])
             let original = try header.serialized()
             var variants: [V2.Header] = []
             func variant(_ change: (inout V2.Header) -> Void) {
@@ -615,12 +700,22 @@ struct VaultFormatV2CodecTests {
             variant { $0.writerID![15] ^= 1 }
             variant { $0.savedAtMilliseconds &+= 1 }
             variant { $0.payloadSalt[31] ^= 1 }
-            variant { $0.passwordSlot!.kdf.opsLimit &+= 1 }
-            variant { $0.passwordSlot!.kdf.memoryKiB &+= 1 }
-            variant { $0.passwordSlot!.salt[0] ^= 1 }
-            variant { $0.passwordSlot!.nonce[0] ^= 1 }
-            variant { $0.passwordSlot!.wrappedKey[0] ^= 1 }
-            variant { $0.passwordSlot!.tag[0] ^= 1 }
+            func slot(_ change: (inout V2.PasswordSlot) -> Void) {
+                variant { header in
+                    guard case var .password(password) = header.keySlots!.slots[0] else { return }
+                    change(&password)
+                    header.keySlots!.slots[0] = .password(password)
+                }
+            }
+            slot { $0.kdf.opsLimit &+= 1 }
+            slot { $0.kdf.memoryKiB &+= 1 }
+            slot { $0.salt[0] ^= 1 }
+            slot { $0.nonce[0] ^= 1 }
+            slot { $0.commitment[0] ^= 1 }
+            slot { $0.wrappedKey[0] ^= 1 }
+            slot { $0.tag[0] ^= 1 }
+            variant { $0.keySlots!.slots.append(.unknown(type: 9, body: Data())) }
+            variant { $0.slotsRemoved = $0.slotsRemoved == nil ? V2.SlotsRemovedNote(epoch: 1, slotTypes: [1]) : nil }
             variant { $0.parentWrite = $0.parentWrite == nil ? V2.WriteIdentity(generation: 0, payloadSalt: Data(count: 32)) : nil }
             variant { $0.previousKeyID = $0.previousKeyID == nil ? Data(count: 16) : nil }
             variant { $0.migratedFrom = $0.migratedFrom == nil ? V2.MigrationRecord(v1WriteCounter: 0, v1PackageDigest: Data(count: 32), migrationEpoch: 0) : nil }
@@ -632,27 +727,30 @@ struct VaultFormatV2CodecTests {
         }
     }
 
-    @Test func slotAADIsInjective() throws {
+    @Test func slotContextIsInjective() throws {
         var generator = V2SeededGenerator(seed: 0x5EED_0003)
-        let label = V2.Label.passwordSlot.bytes + Data([0])
+        let label = V2.Label.slotContext.bytes + Data([0])
         var seen = Set<Data>()
         for _ in 0..<5_000 {
             let vaultID = generator.bytes(16)
             let epoch = UInt32.random(in: 1...UInt32.max, using: &generator)
             let keyID = generator.bytes(16)
+            let index = Int.random(in: 0..<V2.maximumSlotCount, using: &generator)
             let kdf = V2.KDFParameters(
                 opsLimit: UInt32.random(in: 0...UInt32.max, using: &generator),
                 memoryKiB: UInt32.random(in: 0...UInt32.max, using: &generator)
             )
             let salt = generator.bytes(16)
-            let aad = V2.slotAAD(vaultID: vaultID, epoch: epoch, keyID: keyID, kdf: kdf, salt: salt)
+            let aad = V2.slotContext(vaultID: vaultID, epoch: epoch, keyID: keyID, index: index, kdf: kdf, salt: salt)
             // Fixed layout: every input can be read back, so different inputs cannot collide.
-            #expect(aad.count == label.count + 16 + 4 + 16 + 1 + 4 + 4 + 16)
+            #expect(aad.count == label.count + 16 + 4 + 16 + 1 + 1 + 1 + 4 + 4 + 16)
             #expect(aad.prefix(label.count) == label)
             var rest = V2ByteReader(aad.dropFirst(label.count))
             #expect(try rest.read(count: 16) == vaultID)
             #expect(try rest.readUInt32() == epoch)
             #expect(try rest.read(count: 16) == keyID)
+            #expect(try rest.readByte() == UInt8(index))
+            #expect(try rest.readByte() == 1)
             #expect(try rest.readByte() == 1)
             #expect(try rest.readUInt32() == kdf.opsLimit)
             #expect(try rest.readUInt32() == kdf.memoryKiB)
@@ -683,7 +781,9 @@ struct VaultFormatV2CodecTests {
                 parsedCount += 1
                 // Anything accepted is canonical.
                 #expect(container.serialized == input)
-                #expect((try? container.unauthenticatedHeader.serialized()) == container.headerBytes)
+                if let header = try? container.decodeHeaderBeforeAuthentication() {
+                    #expect((try? header.serialized()) == container.headerBytes)
+                }
             } catch is VaultFormatV2Error {
             } catch {
                 Issue.record("unexpected error \(error)")

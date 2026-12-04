@@ -1,4 +1,5 @@
 import Foundation
+import Testing
 @testable import PassStore
 
 /// Shared fixtures for the vault format v2 tests. Argon2id runs with 1 pass and 8 KiB here; the
@@ -55,6 +56,25 @@ enum V2Fixtures {
 
     static func hex(_ text: String) -> Data {
         Data(v2LowercaseHex: text)!
+    }
+
+    static func slots(of file: Data) throws -> V2.SlotList {
+        try #require(try V2.Container.parse(file).preamble.keySlots)
+    }
+
+    /// `file` with its keySlots record replaced (the payload tag no longer matches unless the
+    /// list is unchanged).
+    static func replacingSlots(in file: Data, with slots: V2.SlotList) throws -> Data {
+        var raw = V2RawFile(file)
+        raw.replace(V2.Tag.keySlots, with: try slots.serialized())
+        return raw.assembled()
+    }
+
+    /// A vault file sealed by someone holding `key`, with any slot list (a newer writer, or an
+    /// attacker with the key).
+    static func sealedFile(key: V2.VaultKey, slots: V2.SlotList, write: V2.VaultWrite = write()) throws -> Data {
+        let vault = try V2.testingVault(key: key, slots: slots, provenSlotIndex: slots.passwordSlots.first!.index)
+        return try V2.sealVault(plaintext, write: write, using: vault).bytes
     }
 }
 
@@ -150,12 +170,14 @@ final class V2DerivationCounter: @unchecked Sendable {
         minimum: VaultFormatV2.KDFParameters = VaultFormatV2.KDFPolicy.testing().minimum,
         maximumOpsLimit: UInt32 = 4,
         maximumMemoryKiB: UInt32 = 1_024,
+        maximumCost: UInt64 = 4 * 1_024,
         writeParameters: VaultFormatV2.KDFParameters = VaultFormatV2.KDFPolicy.testing().writeParameters
     ) -> VaultFormatV2.KDFPolicy {
         .testing(
             minimum: minimum,
             maximumOpsLimit: maximumOpsLimit,
             maximumMemoryKiB: maximumMemoryKiB,
+            maximumCost: maximumCost,
             writeParameters: writeParameters,
             willDerive: { [self] _ in increment() }
         )

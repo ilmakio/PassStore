@@ -151,7 +151,7 @@ struct VaultFormatV2StubTests {
         let json = String(decoding: try stub.encoded(), as: UTF8.self)
 
         let material = try vault.key.withUnsafeKeyMaterial { Data($0) }
-        for secretish in [material, vault.key.keyID, vault.slot.salt, vault.slot.wrappedKey, vault.slot.tag] {
+        for secretish in [material, vault.key.keyID, vault.provenSlot.salt, vault.provenSlot.commitment, vault.provenSlot.wrappedKey, vault.provenSlot.tag] {
             #expect(!json.contains(secretish.v2LowercaseHex))
             #expect(!json.contains(secretish.base64EncodedString()))
         }
