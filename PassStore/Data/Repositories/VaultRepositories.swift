@@ -536,6 +536,9 @@ final class SecretItemRepository: SecretItemRepositoryProtocol {
                 return ignored.valueDigest != expiryDigest
             case .weak, .reused:
                 return !liveDigests.contains("\(ignored.fieldKey)|\(ignored.valueDigest)")
+            case .backupOverdue:
+                // About the whole vault, so it is never recorded on an item.
+                return true
             case nil:
                 // A kind this version does not know about cannot be matched to a finding again.
                 return true

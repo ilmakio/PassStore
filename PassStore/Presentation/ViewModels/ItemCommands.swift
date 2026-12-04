@@ -19,13 +19,13 @@ extension VaultViewModel {
     /// selected row.
     ///
     /// Empty whenever acting on the selection would be wrong — a locked vault, setup on screen,
-    /// or a sheet up in front of the list. The palette passes `fromPalette` because it is itself
+    /// a sheet up in front of the list, or the Settings window in front. The palette passes `fromPalette` because it is itself
     /// on screen while it decides what to offer, and closes before the command runs.
     func itemCommandTargets(fromPalette: Bool = false) -> [SecretItemEntity] {
         guard container.sessionManager.lockState == .unlocked,
               !isOnboardingPresented,
               activeSheet == nil,
-              !isSettingsPresented,
+              !isSettingsWindowKey,
               fromPalette || !isCommandPalettePresented else { return [] }
         if isMultiSelecting { return multiSelectedItems }
         return selectedItem.map { [$0] } ?? []

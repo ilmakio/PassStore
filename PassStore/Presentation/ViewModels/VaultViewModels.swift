@@ -38,11 +38,28 @@ final class VaultViewModel {
     var selectedType: SecretItemType?
     var activeSheet: VaultSheet?
     var alertMessage: String? {
-        didSet { if alertMessage == nil { alertTitle = nil } }
+        didSet {
+            if alertMessage == nil {
+                alertTitle = nil
+            } else {
+                // Shown on the window the owner is looking at: an error from a Settings pane
+                // belongs on the Settings window, not on a main window behind it or closed.
+                alertPresentsInSettings = isSettingsWindowKey
+            }
+        }
     }
     /// What failed, shown as the alert's title. Nil keeps the plain "PassStore" title.
     var alertTitle: String?
-    var isSettingsPresented = false
+    /// Whether the current alert is shown by the Settings window rather than the main one.
+    var alertPresentsInSettings = false
+    /// The Settings tab entry points open on.
+    var settingsTab: SettingsTab = .general
+    /// Whether the Settings window is the one in front: the last of the app's two windows to
+    /// become key, and still open. Item commands and the list's keys stand down while it is, so
+    /// nothing typed into a Settings field reaches the vault's selection.
+    var isSettingsWindowKey = false
+    /// Opens or fronts the Settings window. Installed by the app; a no-op in tests.
+    @ObservationIgnored var opensSettingsWindow: () -> Void = {}
 
     /// Set by the sidebar's Delete Workspace action; drives the confirmation alert in `AppView`.
     var workspacePendingDeletion: WorkspaceEntity?
@@ -62,6 +79,7 @@ final class VaultViewModel {
     @ObservationIgnored private var transientOperationGeneration: UInt64 = 0
     /// Sharing with a recipient: the sharing key, contacts, and sending and opening shares.
     @ObservationIgnored private(set) lazy var sharing = SharingViewModel(vault: self)
+    @ObservationIgnored private(set) lazy var backup = BackupViewModel(vault: self)
 
     init(container: AppContainer) {
         self.container = container
@@ -1318,6 +1336,48 @@ final class VaultViewModel {
         announceUndoable("Moved \(moving.count) \(noun) to \(destination.title).")
     }
 
+    /// Moves secrets into another workspace, optionally into one of its environments as well —
+    /// what dropping them on a workspace, or on one of its environments, in the sidebar does.
+    ///
+    /// Same rules as moving a multi-selection with Edit Items: the secret keeps its id and
+    /// history, and its environment comes along unless `environment` names one. One undo step.
+    func moveItems(_ itemIDs: [UUID], toWorkspace workspaceID: UUID, environment: EnvironmentValue? = nil) {
+        guard workspace(for: workspaceID) != nil else { return }
+        let destinationKey = environment.map { WorkspaceEnvironment.matchKey(for: $0.title) }
+        let moving = itemIDs.compactMap { id in items.first { $0.id == id } }.filter { item in
+            guard item.workspace?.id == workspaceID else { return true }
+            guard let destinationKey else { return false }
+            return WorkspaceEnvironment.matchKey(for: item.environmentValue.title) != destinationKey
+        }
+        guard !moving.isEmpty, let workspaceName = workspace(for: workspaceID)?.name else { return }
+
+        let previousUndo = undoStep
+        captureUndo("Move to Workspace", restoringSelection: true)
+        do {
+            try container.memoryStore.performTransaction {
+                for item in moving {
+                    var draft = makeDraft(from: item)
+                    draft.id = item.id
+                    draft.workspaceID = workspaceID
+                    if let environment {
+                        draft.environment = environment
+                        try declareEnvironmentIfNeeded(environment, inWorkspaceWithID: workspaceID)
+                    }
+                    try container.itemRepository.saveItem(draft)
+                }
+            }
+        } catch {
+            undoStep = previousUndo
+            handleMutationFailure(error)
+            return
+        }
+        // Rows that moved out of the list being viewed leave the selection in `reload`.
+        reload()
+        let noun = moving.count == 1 ? "secret" : "secrets"
+        let place = environment.map { "\(workspaceName) › \($0.title)" } ?? workspaceName
+        announceUndoable("Moved \(moving.count) \(noun) to \(place).")
+    }
+
     /// Environments a selection can be sent to: the ones its workspace offers, minus the one it is
     /// already in. Nil when the selection spans workspaces, where there is no shared answer.
     func environmentDestinations(forItemIDs itemIDs: [UUID]) -> [EnvironmentValue] {
@@ -1584,6 +1644,7 @@ final class VaultViewModel {
             templates = try container.templateRepository.fetchAll()
             restorePlaceAfterUnlock()
             normalizeSelection()
+            backup.evaluateReminder()
         } catch {
             alertMessage = error.localizedDescription
         }
@@ -1639,6 +1700,7 @@ final class VaultViewModel {
         // means locking is what has to end it. It names items and files, and both are the owner's
         // business only.
         clearSecretScanReport()
+        backup.handleLock()
 
         workspaces = []
         items = []
@@ -1651,7 +1713,6 @@ final class VaultViewModel {
         selectedType = nil
         activeSheet = nil
         alertMessage = nil
-        isSettingsPresented = false
         workspacePendingDeletion = nil
         itemsPendingDeletion = []
         isCommandPalettePresented = false
@@ -2724,9 +2785,14 @@ final class VaultViewModel {
             )
         }
 
+        // About the vault rather than any item. Never silenced here: it has its own setting.
+        if let backupFinding = backup.healthFinding() {
+            findings.append(backupFinding)
+        }
+
         let ignoresByItem = Dictionary(active.map { ($0.id, $0.ignoredHealthIssues) }, uniquingKeysWith: { first, _ in first })
         let isSilenced = { (finding: VaultHealthFinding) in
-            (ignoresByItem[finding.itemID] ?? []).contains { finding.isSilenced(by: $0) }
+            (finding.itemID.flatMap { ignoresByItem[$0] } ?? []).contains { finding.isSilenced(by: $0) }
         }
 
         let sorter: (VaultHealthFinding, VaultHealthFinding) -> Bool = {
@@ -3659,6 +3725,9 @@ final class VaultViewModel {
 
         do {
             try container.relocation.openVault(in: folder)
+            // A different vault, with a different backup history. The vault file carries no
+            // stable identifier that is not secret, so the date is cleared rather than keyed.
+            container.settings.clearBackupHistory()
             clearUnlockedState()
             lastActionMessage = "PassStore is now using the vault in \(container.relocation.currentDirectoryPath)."
             return true
@@ -4291,7 +4360,11 @@ final class VaultViewModel {
     func handleExportFileCompletion(_ result: Result<URL, Error>) {
         exportFileDocument = nil
         isPresentingExportFileExporter = false
-        if case let .failure(error) = result {
+        switch result {
+        case .success:
+            // The file is on disk: the only moment a backup has actually been made.
+            backup.recordSuccessfulExport()
+        case let .failure(error):
             let ns = error as NSError
             if ns.domain == NSCocoaErrorDomain, ns.code == NSUserCancelledError { return }
             presentFailure("Couldn’t Export Backup", message: error.localizedDescription)
@@ -5946,8 +6019,14 @@ final class MenuBarViewModel {
         self.vault = vault
     }
 
+    private var lockState: VaultLockState { vault.container.sessionManager.lockState }
+    private var isUnlocked: Bool { lockState == .unlocked }
+
     var quickItems: [SecretItemEntity] {
-        vault.items
+        // Belt and braces: the item list is emptied on lock anyway, but a title must never be
+        // listed while locked even if that ever stops being true.
+        guard isUnlocked else { return [] }
+        return vault.items
             .filter { $0.isFavorite && !$0.isArchived }
             .filter { !quickFields(for: $0).isEmpty }
             .sorted {
@@ -5960,7 +6039,46 @@ final class MenuBarViewModel {
             .map { $0 }
     }
 
-    private static let quickItemLimit = 8
+    /// The items used most recently, newest first, from the same "last used" stamp the Recent
+    /// list in the main window sorts by. Favourites are left out — every one of them, not only the
+    /// ones that made the Favorites cut — so the menu never lists the same item twice and Recent is
+    /// always about something you cannot already reach a line higher.
+    var recentItems: [SecretItemEntity] {
+        guard isUnlocked else { return [] }
+        return vault.items
+            .filter { !$0.isFavorite && !$0.isArchived && $0.lastAccessedAt != nil }
+            .filter { !quickFields(for: $0).isEmpty }
+            .sorted {
+                let lhsDate = $0.lastAccessedAt ?? .distantPast
+                let rhsDate = $1.lastAccessedAt ?? .distantPast
+                if lhsDate != rhsDate { return lhsDate > rhsDate }
+                return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+            }
+            .prefix(Self.recentItemLimit)
+            .map { $0 }
+    }
+
+    /// Small on purpose: a menu taller than the screen scrolls, and a menu is for reaching
+    /// something quickly. Anything further away is one search away in the command palette.
+    static let quickItemLimit = 8
+    static let recentItemLimit = 5
+
+    /// What the Favorites section shows: titles and field labels, no values.
+    var favoriteEntries: [MenuBarItemEntry] { quickItems.map(entry(for:)) }
+
+    /// What the Recent section shows: titles and field labels, no values.
+    var recentEntries: [MenuBarItemEntry] { recentItems.map(entry(for:)) }
+
+    private func entry(for item: SecretItemEntity) -> MenuBarItemEntry {
+        MenuBarItemEntry(id: item.id, title: Self.title(for: item), fields: quickFieldEntries(for: item))
+    }
+
+    static func title(for item: SecretItemEntity) -> String {
+        if let workspace = item.workspace?.name {
+            return "\(item.title) (\(workspace))"
+        }
+        return item.title
+    }
 
     func quickFields(for item: SecretItemEntity) -> [FieldResolvedValue] {
         vault.resolvedFields(for: item)
@@ -5971,6 +6089,25 @@ final class MenuBarViewModel {
             .filter { $0.kind != .totp || vault.oneTimeCodeConfiguration(for: $0) != nil }
     }
 
+    // MARK: - Locked
+
+    /// The one thing the menu offers while the vault is not open. Nil while it is.
+    var lockedEntry: MenuBarLockedEntry? {
+        switch lockState {
+        case .unlocked:
+            return nil
+        case .setupRequired:
+            return .openToSetUp
+        case .locked:
+            // Only when Touch ID is both available and turned on. Offering a button that can only
+            // fail sends people to the main window anyway, a click later.
+            let session = vault.container.sessionManager
+            return vault.container.settings.biometricsEnabled && session.isBiometricAvailable
+                ? .unlockWithTouchID
+                : .openToUnlock
+        }
+    }
+
     var canUnlockWithBiometrics: Bool {
         vault.container.sessionManager.canAttemptBiometricUnlock
     }
@@ -5979,6 +6116,38 @@ final class MenuBarViewModel {
         if await vault.container.sessionManager.unlockWithBiometrics() {
             vault.reload()
         }
+    }
+
+    // MARK: - Commands
+
+    /// The same rule as ⌘K and the global shortcut: not while locked, and not during setup.
+    var canOpenCommandPalette: Bool {
+        isUnlocked && !vault.isOnboardingPresented
+    }
+
+    var canLock: Bool { isUnlocked }
+
+    /// Brings the main window forward and opens the palette in it — the menu bar's search.
+    ///
+    /// The palette is presented a run-loop turn later, like the global shortcut does, so the
+    /// window has finished ordering in before it takes focus. `schedule` is only replaced in tests.
+    func openCommandPalette(
+        presentingMainWindow: () -> Void,
+        schedule: (@escaping @MainActor () -> Void) -> Void = { work in
+            DispatchQueue.main.async { MainActor.assumeIsolated { work() } }
+        }
+    ) {
+        guard canOpenCommandPalette else { return }
+        presentingMainWindow()
+        schedule { [weak self] in
+            guard let self, self.canOpenCommandPalette else { return }
+            self.vault.presentCommandPalette()
+        }
+    }
+
+    func lock() {
+        guard canLock else { return }
+        vault.container.sessionManager.lock()
     }
 
     /// What the menu shows for each field: no values, so an open menu holds no plaintext.
@@ -6006,6 +6175,20 @@ final class MenuBarViewModel {
         vault.copyField(itemID: itemID, fieldID: fieldID)
         try? vault.container.itemRepository.recordItemAccess(item)
     }
+}
+
+/// A menu bar row: an item's title and the fields that can be copied from it — never a value.
+struct MenuBarItemEntry: Identifiable, Equatable {
+    let id: UUID
+    let title: String
+    let fields: [MenuBarQuickField]
+}
+
+/// What the menu offers in place of the item lists while the vault is not open.
+enum MenuBarLockedEntry: Equatable {
+    case unlockWithTouchID
+    case openToUnlock
+    case openToSetUp
 }
 
 /// A menu bar row's field: enough to label it and copy it by id, and deliberately no value.

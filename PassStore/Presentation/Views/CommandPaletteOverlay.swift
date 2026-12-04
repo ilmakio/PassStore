@@ -377,7 +377,7 @@ extension VaultViewModel {
                 subtitle: nil,
                 keywords: ["preferences", "options"],
                 isEnabled: true,
-                perform: wrap { self.isSettingsPresented = true }
+                perform: wrap { self.presentSettings() }
             ),
             .init(
                 id: "cmd.lock",

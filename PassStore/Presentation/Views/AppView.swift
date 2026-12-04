@@ -7,6 +7,7 @@ struct AppView: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.controlActiveState) private var controlActiveState
     @State private var showOnboarding = false
+    @State private var isFileDropTargeted = false
 
     /// Bridges the split view's three-way column state onto the single "is the sidebar
     /// showing?" flag the View menu also drives. `.doubleColumn` keeps the item list; only
@@ -37,6 +38,8 @@ struct AppView: View {
             }
             .navigationSplitViewStyle(.balanced)
             .disabled(isVaultLocked || presentsOnboarding)
+            .onDrop(of: [.fileURL], delegate: MainWindowFileDropDelegate(viewModel: viewModel, isTargeted: $isFileDropTargeted))
+            .overlay { MainWindowDropHighlight(isTargeted: isFileDropTargeted && viewModel.acceptsMainWindowDrops) }
             // Attached here rather than on the enclosing ZStack: that already owns a
             // confirmationDialog for workspace deletion and two on one view conflict.
             .confirmationDialog(
@@ -148,10 +151,9 @@ struct AppView: View {
                 OpenSharedSecretsSheet(viewModel: viewModel)
             case .sharedSecretsPreview:
                 SharedSecretsPreviewSheet(viewModel: viewModel)
+            case let .importDroppedEnvFile(dropped):
+                ItemCreationFlowSheet(viewModel: viewModel, droppedEnvFile: dropped)
             }
-        }
-        .sheet(isPresented: $viewModel.isSettingsPresented) {
-            SettingsSheetView(settings: viewModel.container.settings, viewModel: viewModel)
         }
         .onChange(of: viewModel.container.sessionManager.lockState) { _, newValue in
             switch newValue {
@@ -191,7 +193,8 @@ struct AppView: View {
             Text("Everything in Recently Deleted is destroyed, along with every secret it holds. ⌘Z can still put it back until the vault locks.")
         }
         .alert(viewModel.alertTitle ?? "PassStore", isPresented: Binding(
-            get: { viewModel.alertMessage != nil },
+            // An alert raised from the Settings window is shown there instead.
+            get: { viewModel.alertMessage != nil && !viewModel.alertPresentsInSettings },
             set: { if !$0 { viewModel.alertMessage = nil } }
         )) {
             Button("OK", role: .cancel) {}
@@ -238,6 +241,7 @@ struct AppView: View {
             MainWindowPresenter.setOpenAction { openWindow(id: PassStoreScene.mainWindowID) }
             Task { await viewModel.refreshLinkedFileStatuses() }
         }
+        .registersSettingsOpener()
         // Coming back from an editor is exactly when a linked `.env` is likely to have
         // changed, so that is when PassStore looks — no watcher, no background work.
         .onChange(of: controlActiveState) { _, newValue in
@@ -354,6 +358,15 @@ private struct SidebarView: View {
                                     settings.expandedWorkspaceIDs.remove(id)
                                 } else {
                                     settings.expandedWorkspaceIDs.insert(id)
+                                }
+                            },
+                            // A `.env` dropped here is imported into this workspace; items
+                            // dragged from the list move into it.
+                            externalDrop: .mainWindowDrops(viewModel: viewModel) { rowID in
+                                switch rowID.flatMap({ WorkspaceRowID($0) }) {
+                                case let .workspace(id): .workspace(id)
+                                case let .environment(id, title): .workspaceEnvironment(id, title)
+                                case nil: .window
                                 }
                             }
                         )
@@ -726,13 +739,15 @@ private struct ItemListView: View {
                     MultiSelectionBar(viewModel: viewModel)
                 } else if let message = viewModel.lastActionMessage {
                     StatusFooter(message: message, viewModel: viewModel)
+                } else if viewModel.backup.showsReminder {
+                    BackupReminderFooter(backup: viewModel.backup)
                 }
             }
             .itemListKeyboardShortcuts(
                 isEnabled: {
                     viewModel.container.sessionManager.lockState == .unlocked
                         && viewModel.activeSheet == nil
-                        && !viewModel.isSettingsPresented
+                        && !viewModel.isSettingsWindowKey
                         && !viewModel.isCommandPalettePresented
                         // Anywhere but the search field: requiring the list to hold focus
                         // meant the arrows did nothing until a row had been clicked, which is
@@ -1133,6 +1148,8 @@ private struct ItemRow: View {
             rowContent
         }
         .buttonStyle(.plain)
+        // Onto a workspace or environment in the sidebar. Nothing from the trash moves.
+        .itemDragSource(isEnabled: !item.isDeleted) { viewModel.draggedItemIDs(startingAt: item) }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("item-row-\(uiIdentifierSlug(item.title))")
         .contextMenu {
@@ -1494,6 +1511,8 @@ private struct ItemListKeyboardShortcuts: ViewModifier {
         let chordModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
         guard event.modifierFlags.intersection(chordModifiers).isEmpty else { return false }
         guard let window = event.window, window.attachedSheet == nil else { return false }
+        // The list's keys belong to the main window. Arrows and Return in Settings are Settings'.
+        guard window.identifier == MainWindowPresenter.windowIdentifier else { return false }
         // An alert or confirmation is a sheet window of its own, and Return there means its
         // default button, not "edit the row behind it".
         guard !window.isSheet, NSApp.modalWindow == nil else { return false }
