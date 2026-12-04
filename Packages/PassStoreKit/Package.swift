@@ -50,3 +50,23 @@ package.targets.append(contentsOf: [
         exclude: ["Golden"]
     ),
 ])
+
+// The `passstore` command-line tool. Its logic is the `PassStoreCLI` library, so it can be unit
+// tested and linked by the Xcode target that embeds the tool in PassStore.app
+// (`Contents/Helpers/passstore`). It depends on `PassStoreRefs` and `PassStoreIPC` only: no
+// policy, persistence or app types, so the tool cannot read a vault.
+package.products.append(contentsOf: [
+    .library(name: "PassStoreCLI", targets: ["PassStoreCLI"]),
+    .executable(name: "passstore", targets: ["passstore"]),
+])
+package.targets.append(contentsOf: [
+    .target(name: "PassStoreCLI", dependencies: ["PassStoreRefs", "PassStoreIPC"]),
+    .executableTarget(name: "passstore", dependencies: ["PassStoreCLI"]),
+    .testTarget(
+        name: "PassStoreCLITests",
+        // `passstore` so that `swift test` builds the tool the integration tests run;
+        // `PassStorePolicy` only to check that the tool's copy of the reserved names matches.
+        dependencies: ["PassStoreCLI", "PassStoreIPC", "PassStoreRefs", "PassStorePolicy", "passstore"],
+        exclude: ["Golden"]
+    ),
+])

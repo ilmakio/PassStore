@@ -1,9 +1,10 @@
 # PassStoreKit
 
-Code shared by PassStore.app and the future `passstore` command-line tool. It has no
-persistence, keychain or app types, so the tool can link it without being able to read a vault.
-The app links all three libraries for its `cli.sock` server (`PassStore/App/IPC`,
-`PassStore/Data/Access`).
+Code shared by PassStore.app and the `passstore` command-line tool. It has no persistence,
+keychain or app types, so the tool can link it without being able to read a vault. The app links
+`PassStoreRefs`, `PassStoreIPC` and `PassStorePolicy` for its `cli.sock` server
+(`PassStore/App/IPC`, `PassStore/Data/Access`); the tool links `PassStoreCLI`, which depends on
+`PassStoreRefs` and `PassStoreIPC` only.
 
 ```
 swift test --package-path Packages/PassStoreKit
@@ -19,6 +20,8 @@ No signing and no host app are needed.
 | `PassStoreIPC` | `cli.sock` wire protocol: framing, messages, version handshake, request validation, scan upload limits, exit codes, UNIX socket path checks. Peer inspection (`Peer*.swift`): audit token, `PeerInspector`, code-signing checks over audit tokens, origin classification, requester formatting. |
 | `PassStorePolicy` | `PolicyEngine` (deny / ask / covered by a window), approval prompt model, approval queue, `AccessLogEntry` model. Pure and clock-injected; it never touches a vault and shows no UI. |
 | `SSHAgentCore` | SSH agent protocol core: wire codec, message framing, dispatcher, session binding and forwarding refusal, classification of signed data, Ed25519/ECDSA/RSA keys and signatures, `openssh-key-v1` import. No socket server and no vault access. |
+| `PassStoreCLI` | The `passstore` tool: argument parsing, help and completions (one verb table), the `cli.sock` client with the check that the listener is PassStore, `get` output rules, `run` (PATH resolution, environment merge, `execve`), `scan` uploads (git index or files), `install`/`uninstall`. |
+| `passstore` | The executable: `main.swift` calls `PassStoreTool.main()`. The Xcode target `PassStoreTool` builds the same thing into `PassStore.app/Contents/Helpers/passstore`. |
 
 ## Wire protocol (version 1)
 
@@ -97,6 +100,15 @@ is missing.
 
 Golden encodings are re-recorded with `PASSSTOREKIT_RECORD_GOLDENS=1 swift test`. A changed
 golden file is a protocol (or access-log format) change and needs a version decision.
+
+`PassStoreCLITests` also runs the `passstore` that `swift test` builds against a fake app in
+the test process (a socket in a fresh `/tmp` directory). The tool finds it through DEBUG-only
+variables, which release builds ignore: `PASSSTORE_DEV_SOCKET_DIR` (where `cli.sock` is),
+`PASSSTORE_DEV_APP_CDHASH` (the app's cdhash, since an unsigned tool cannot check a team
+signature), `PASSSTORE_DEV_REPLY_TIMEOUT` and `PASSSTORE_DEV_SYSTEM_BIN_DIR` (stands in for
+`/usr/local/bin`). `install` is only ever exercised in temporary directories. The `scan --staged`
+tests are skipped when no `git` is available. Completion scripts are golden files
+(`Tests/PassStoreCLITests/Golden/`), recorded the same way as the protocol goldens.
 
 Peer-inspection tests start short-lived child processes (`/usr/bin/nc`, `/usr/bin/perl`, an
 ad-hoc re-signed copy of `nc`) connected to a socket in a fresh `/tmp` directory.
