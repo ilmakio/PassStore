@@ -42,6 +42,23 @@ nonisolated enum PeerBindingCheck: Sendable {
     case broken(current: PeerDescription?)
 }
 
+/// The `reason`s `IPCRequestHandling.connectionRefused` is given when a connection is over a cap.
+nonisolated enum IPCRefusalReason {
+    /// The requester's own session holds its share already.
+    static let overSessionCap = "overConnectionCap"
+    /// Other sessions of the requester's app hold the app's share. Any same-user process can
+    /// open sessions under the same app (a hidden `tmux` window), so this says nothing about
+    /// the requester and must never count against its session.
+    static let overApplicationCap = "overApplicationCap"
+    /// Every connection slot of the server is taken, by whoever.
+    static let overServerCap = "overServerCap"
+
+    /// Whether a refusal for `reason` may count against the observed requester's session.
+    static func countsAgainstSession(_ reason: String) -> Bool {
+        reason != overApplicationCap && reason != overServerCap
+    }
+}
+
 /// Answers requests. Implemented by `VaultAccessService`, on the main actor.
 @MainActor
 protocol IPCRequestHandling: AnyObject {
@@ -56,8 +73,10 @@ protocol IPCRequestHandling: AnyObject {
     /// The connection is closed; nothing more will be asked about it.
     func connectionFinished(_ connection: IPCConnectionID)
     /// A connection refused before its request: the peer failed the code requirement at
-    /// connect, wrote before the challenge, or did not echo it. Logged and counted against the
-    /// observed requester's session and app. `observed` is the peer as described then.
+    /// connect, wrote before the challenge, did not echo it, or was over a connection cap.
+    /// Logged, and counted against the observed requester's session unless `reason` says the
+    /// refusal is about connections other sessions hold (`IPCRefusalReason.countsAgainstSession`).
+    /// `observed` is the peer as described then.
     func connectionRefused(_ connection: IPCConnectionID, observed: PeerDescription?, reason: String)
     /// The process using the connection is no longer the one inspected at connect (a forked
     /// child talking for an `exec`'d parent, an `exec` in place, an exited peer). The
@@ -407,7 +426,7 @@ nonisolated final class IPCServer: @unchecked Sendable {
                 Darwin.close(descriptor)
                 if let token {
                     let observed = describer.describe(token)
-                    Task { [self] in await reportRefusal(IPCConnectionID(rawValue: 0), observed: observed, reason: "overConnectionCap") }
+                    Task { [self] in await reportRefusal(IPCConnectionID(rawValue: 0), observed: observed, reason: IPCRefusalReason.overServerCap) }
                 }
                 continue
             }
@@ -450,17 +469,23 @@ nonisolated final class IPCServer: @unchecked Sendable {
         let session = OriginClassifier.classify(peer).sessionAnchor
         let application = session?.application
         if let session {
-            let admitted = lock.withLock {
-                guard connectionsPerSession[session, default: 0] < configuration.maximumConnectionsPerSession else { return false }
+            // Only a full session of its own counts against the requester: the app's share can
+            // be taken by other sessions (finding S2).
+            let refusal = lock.withLock { () -> String? in
+                guard connectionsPerSession[session, default: 0] < configuration.maximumConnectionsPerSession else {
+                    return IPCRefusalReason.overSessionCap
+                }
                 if let application {
-                    guard connectionsPerApplication[application, default: 0] < configuration.maximumConnectionsPerApplication else { return false }
+                    guard connectionsPerApplication[application, default: 0] < configuration.maximumConnectionsPerApplication else {
+                        return IPCRefusalReason.overApplicationCap
+                    }
                     connectionsPerApplication[application, default: 0] += 1
                 }
                 connectionsPerSession[session, default: 0] += 1
-                return true
+                return nil
             }
-            guard admitted else {
-                await reportRefusal(id, observed: peer, reason: "overConnectionCap")
+            if let refusal {
+                await reportRefusal(id, observed: peer, reason: refusal)
                 await connection.send(.error(ErrorResponse(
                     code: .denied,
                     message: "Too many passstore requests from this terminal are already waiting.",

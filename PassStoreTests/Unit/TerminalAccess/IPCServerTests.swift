@@ -310,6 +310,9 @@ struct IPCServerTests {
         try? third.hello()
         #expect(await third.receive() == .closed)
         #expect(server.connectionCount == 2)
+        // S2: the server's slots are taken by others; reported, never counted against the third.
+        #expect(await eventuallyAcrossThreads { handler.refusals.count == 1 })
+        #expect(handler.refusals.map(\.reason) == [IPCRefusalReason.overServerCap])
 
         handler.releaseAll()
         for client in held {

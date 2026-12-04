@@ -78,7 +78,16 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
 
     // Only touched on `queue`.
     private var listener: XPCMessageListener?
-    private var connections: [UInt64: Connection] = [:]
+    /// By peer object: peer ids restart with every listener, and a stopped listener's events
+    /// can still arrive after `start()`.
+    private var connections: [ObjectIdentifier: Connection] = [:]
+    /// Peers this server closed before the listener reported them closed. A message one of
+    /// them sent before it was closed can still arrive and must not open a new connection
+    /// (finding N1). Held until their `.closed`, which the listener always reports.
+    private var endedPeers: [ObjectIdentifier: XPCPeer] = [:]
+    /// The next connection number, across listeners: ids are never reused while the server
+    /// lives (finding N2).
+    private var nextConnectionNumber: UInt64 = 1
     private var connectionsPerSession: [SessionAnchor: Int] = [:]
     private var connectionsPerApplication: [ApplicationProcess: Int] = [:]
     private var scanBytesInFlight = 0
@@ -166,16 +175,25 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
     /// Connections the listener refused before any of their messages reached this server.
     var listenerRefusals: [XPCRefusalReason: Int] { queue.sync { listener?.refusals ?? [:] } }
 
+    /// Holds every event and timer of this server until the returned closure is called: what a
+    /// busy queue looks like. For tests; nothing on `queue` may be awaited meanwhile.
+    func suspendForTesting() -> @Sendable () -> Void {
+        queue.suspend()
+        return { [queue] in queue.resume() }
+    }
+
     // MARK: Events (on `queue`)
 
     private func receive(_ event: XPCMessageListener.Event) {
         switch event {
         case let .message(peer, payload, sender):
-            if let connection = connections[peer.id] {
+            let key = ObjectIdentifier(peer)
+            if let connection = connections[key] {
                 receive(payload, from: sender, on: connection)
-            } else {
-                let connection = Connection(peer: peer)
-                connections[peer.id] = connection
+            } else if endedPeers[key] == nil {
+                let connection = Connection(peer: peer, number: nextConnectionNumber)
+                nextConnectionNumber += 1
+                connections[key] = connection
                 queue.asyncAfter(deadline: .now() + configuration.maximumLifetime) { [weak self, weak connection] in
                     guard let self, let connection else { return }
                     end(connection)
@@ -186,7 +204,9 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
             // Whatever the reason. A `.requirementNotSatisfied` here is unauthenticated (XPC
             // dropped a message whose sender is unknown): it ends the connection and nothing
             // else, so it cannot count against this requester's session.
-            if let connection = connections[peer.id] { end(connection, cancelPeer: false) }
+            let key = ObjectIdentifier(peer)
+            endedPeers[key] = nil
+            if let connection = connections[key] { end(connection, cancelPeer: false) }
         case .listenerEnded:
             break
         }
@@ -216,6 +236,10 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
         }
         connection.token = token
         connection.phase = .describing
+        // The request is due `requestTimeout` after the hello, however long describing takes
+        // (finding N3).
+        connection.requestDeadline = .now() + configuration.requestTimeout
+        scheduleRequestTimeout(connection)
         // Describing walks the process tree and reads code signatures: off this queue. The
         // tool sends nothing more before the reply (`XPCMessageClient`'s send order).
         let describer = describer
@@ -230,13 +254,20 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
         // Hold the requester to its session's and its app's share of the connections (a new
         // pty is a new session, not a new app) before it is answered. The requester is
         // authenticated here, so this refusal is reported like the socket server's.
+        // Only a full session of its own counts against the requester: the app's share can be
+        // taken by other sessions (finding S2).
         let session = OriginClassifier.classify(peer).sessionAnchor
         let application = session?.application
         if let session {
-            guard connectionsPerSession[session, default: 0] < configuration.maximumConnectionsPerSession,
-                  application.map({ connectionsPerApplication[$0, default: 0] < configuration.maximumConnectionsPerApplication }) ?? true
-            else {
-                reportRefusal(connection.id, observed: peer, reason: "overConnectionCap")
+            let refusal: String? = if connectionsPerSession[session, default: 0] >= configuration.maximumConnectionsPerSession {
+                IPCRefusalReason.overSessionCap
+            } else if let application, connectionsPerApplication[application, default: 0] >= configuration.maximumConnectionsPerApplication {
+                IPCRefusalReason.overApplicationCap
+            } else {
+                nil
+            }
+            if let refusal {
+                reportRefusal(connection.id, observed: peer, reason: refusal)
                 return fail(connection, ErrorResponse(
                     code: .denied, message: "Too many passstore requests from this terminal are already waiting.", reason: .rateLimited
                 ))
@@ -248,7 +279,6 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
         connection.peer = peer
         connection.phase = .awaitingRequest
         connection.handlerKnows = true
-        connection.requestDeadline = .now() + configuration.requestTimeout
         guard send(.hello(reply), on: connection) else { return end(connection) }
         scheduleRequestTimeout(connection)
     }
@@ -322,7 +352,9 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
     }
 
     private func receiveUpload(_ payload: [UInt8], on connection: Connection) {
-        guard var upload = connection.upload, !upload.hasEnded else {
+        // The upload is changed in place, through `connection.upload`: a local copy would share
+        // its buffers and copy every blob so far on each chunk (finding S1).
+        guard connection.upload?.hasEnded == false else {
             return fail(connection, ErrorResponse(code: .unsupportedRequest, message: "The scan upload has ended."))
         }
         let message: ClientMessage
@@ -343,14 +375,12 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
             scanBytesInFlight += cost
             connection.heldScanBytes += cost
             do {
-                try upload.accumulator.add(chunk)
+                try connection.upload?.accumulator.add(chunk)
             } catch {
                 return fail(connection, ErrorResponse(code: .malformedRequest, message: "The scan upload is over its limits or out of order."))
             }
-            connection.upload = upload
         case .scanEnd:
-            upload.hasEnded = true
-            connection.upload = upload
+            connection.upload?.hasEnded = true
             // During the preflight, the upload is handed over once it has answered.
             if connection.phase == .uploading { finishUpload(connection) }
         default:
@@ -420,7 +450,7 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + min(configuration.idleTimeout, remaining)) { [weak self, weak connection] in
             guard let self, let connection, connection.timerGeneration == generation else { return }
             switch connection.phase {
-            case .awaitingRequest, .preflighting, .uploading:
+            case .describing, .awaitingRequest, .preflighting, .uploading:
                 fail(connection, ErrorResponse(code: .malformedRequest, message: "The request did not arrive in time."))
             default:
                 break
@@ -456,8 +486,12 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
         connection.phase = .closed
         connection.timerGeneration &+= 1
         connection.upload = nil
-        if cancelPeer { connection.xpcPeer.cancel() }
-        connections[connection.xpcPeer.id] = nil
+        let key = ObjectIdentifier(connection.xpcPeer)
+        connections[key] = nil
+        if cancelPeer {
+            endedPeers[key] = connection.xpcPeer
+            connection.xpcPeer.cancel()
+        }
         scanBytesInFlight -= connection.heldScanBytes
         connection.heldScanBytes = 0
         if let session = connection.session {
@@ -561,9 +595,9 @@ extension XPCTerminalServer {
         var handlerKnows = false
         private let open = Mutex(true)
 
-        init(peer: XPCPeer) {
+        init(peer: XPCPeer, number: UInt64) {
             xpcPeer = peer
-            id = IPCConnectionID(rawValue: (1 << 63) | peer.id)
+            id = IPCConnectionID(rawValue: (1 << 63) | number)
         }
 
         var isOpen: Bool { open.withLock { $0 } }

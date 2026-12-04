@@ -166,8 +166,10 @@ final class VaultAccessService: IPCRequestHandling {
     /// silent client, too many connections). Counted against the requester's *session* only
     /// and never while it is already blocked (`PolicyEngine.recordRefusal`), and logged as an
     /// aggregate. `observed` is nil when the server could not afford to describe the peer.
+    /// A cap that other sessions filled (`IPCRefusalReason.countsAgainstSession`) is logged and
+    /// never counted: anyone can fill it, and the requester refused is the victim.
     func connectionRefused(_ connection: IPCConnectionID, observed: PeerDescription?, reason: String) {
-        if let observed { policy.recordRefusal(from: observed) }
+        if let observed, IPCRefusalReason.countsAgainstSession(reason) { policy.recordRefusal(from: observed) }
         let requester = observed.map(AccessLogEntry.Requester.init)
             ?? AccessLogEntry.Requester(pid: 0, path: nil, ancestors: [], ancestryEnd: "unknown", terminal: nil, workingDirectory: nil,
                                         signingIdentifier: nil, teamIdentifier: nil, signature: "unknown", origin: "undetermined")

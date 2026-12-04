@@ -3,6 +3,7 @@ import Foundation
 @_spi(Testing) import PassStoreIPC
 import PassStorePolicy
 import Testing
+import XPC
 @testable import PassStore
 
 /// The XPC server (protocol 3) against the scripted handler, over a real anonymous listener in
@@ -24,11 +25,12 @@ struct XPCTerminalServerTests {
     private func makeServer(
         handler: ScriptedHandler,
         requirement: XPCPeerCodeRequirement? = nil,
+        describer: any IPCPeerDescribing = FixedDescriber(),
         configure: (inout XPCTerminalServer.Configuration) -> Void = { _ in }
     ) throws -> XPCTerminalServer {
         var configuration = XPCTerminalServer.Configuration(app: app, peerRequirement: try requirement ?? Self.ownPin())
         configure(&configuration)
-        let server = XPCTerminalServer(configuration: configuration, describer: FixedDescriber(), handler: handler)
+        let server = XPCTerminalServer(configuration: configuration, describer: describer, handler: handler)
         server.start()
         return server
     }
@@ -122,14 +124,102 @@ struct XPCTerminalServerTests {
         try client.hello()
         #expect(await client.waitForMessages(1))
 
+        // The preflight runs on the main actor, which this test holds until the chunk is held:
+        // every send below reaches a server that has not answered yet.
+        let chunk = ScanChunk(path: "a.txt", data: Data("x".utf8), last: true)
         try client.send(.scanBegin(ScanBegin(mode: .paths)))
-        try? client.send(.scanChunk(ScanChunk(path: "a.txt", data: Data("x".utf8), last: true)))
-        try? client.send(.scanEnd(ScanEnd()))
+        try client.send(.scanChunk(chunk))
+        try client.send(.scanEnd(ScanEnd()))
+        #expect(Self.blockingWait { server.scanBytesHeld == ScanLimits.accountedLength(of: chunk) })
+        #expect(handler.preflights == 0)
 
         #expect(await client.waitForClose())
         #expect(client.messages.last == .error(ErrorResponse(code: .denied, message: "Denied.", reason: .user)))
+        #expect(handler.preflights == 1)
         #expect(handler.requests.isEmpty)
         #expect(await eventuallyAcrossThreads { server.scanBytesHeld == 0 && handler.finished.count == 1 })
+    }
+
+    /// The whole upload, `scanEnd` included, arrives while the preflight runs: it is handed over
+    /// once the preflight lets it through.
+    @Test func anUploadThatEndsDuringThePreflightIsHandedOverAfterIt() async throws {
+        let handler = ScriptedHandler()
+        handler.response = .scan(ScanResult(findings: []))
+        let server = try makeServer(handler: handler)
+        defer { server.stop() }
+        let client = try XPCTestClient(server)
+        try client.hello()
+        #expect(await client.waitForMessages(1))
+
+        let chunk = ScanChunk(path: "a.txt", data: Data("whole".utf8), last: true)
+        try client.send(.scanBegin(ScanBegin(mode: .paths)))
+        try client.send(.scanChunk(chunk))
+        try client.send(.scanEnd(ScanEnd()))
+        #expect(Self.blockingWait { server.scanBytesHeld == ScanLimits.accountedLength(of: chunk) })
+        // Room for `scanEnd`, which leaves no trace of its own, before the preflight may run.
+        usleep(200_000)
+        #expect(handler.preflights == 0)
+
+        #expect(await client.waitForClose())
+        #expect(client.messages.last == .scan(ScanResult(findings: [])))
+        guard case let .scan(_, blobs)? = handler.requests.first else {
+            Issue.record("no scan request: \(client.messages)")
+            return
+        }
+        #expect(blobs == [ScanBlob(path: "a.txt", data: Data("whole".utf8))])
+        #expect(await eventuallyAcrossThreads { server.scanBytesHeld == 0 && handler.finished.count == 1 })
+    }
+
+    @Test func closingAllConnectionsDuringThePreflightReleasesTheUpload() async throws {
+        let handler = ScriptedHandler()
+        let server = try makeServer(handler: handler)
+        defer { server.stop() }
+        let client = try XPCTestClient(server)
+        try client.hello()
+        #expect(await client.waitForMessages(1))
+
+        let chunk = ScanChunk(path: "a.txt", data: Data("x".utf8), last: true)
+        try client.send(.scanBegin(ScanBegin(mode: .paths)))
+        try client.send(.scanChunk(chunk))
+        #expect(Self.blockingWait { server.scanBytesHeld == ScanLimits.accountedLength(of: chunk) })
+        server.closeAllConnections()
+        #expect(server.scanBytesHeld == 0)
+        #expect(server.connectionCount == 0)
+
+        #expect(await client.waitForClose())
+        // The preflight still ran; the connection finishes once it returned, and nothing was
+        // being handled, so nothing is cancelled.
+        #expect(await eventuallyAcrossThreads { handler.preflights == 1 && handler.finished.count == 1 })
+        #expect(handler.requests.isEmpty && handler.cancelled.isEmpty)
+    }
+
+    /// S1: each chunk is added in place. A copy of the upload per chunk copied every blob so
+    /// far, which made a large scan quadratic on the queue every connection shares.
+    @Test func aScanOfManySmallFilesIsReassembledInLinearTime() async throws {
+        let handler = ScriptedHandler()
+        handler.response = .scan(ScanResult(findings: []))
+        let server = try makeServer(handler: handler)
+        defer { server.stop() }
+        let client = try XPCTestClient(server)
+        try client.hello()
+        #expect(await client.waitForMessages(1))
+
+        let count = ScanLimits.maximumBlobCount
+        let start = ContinuousClock.now
+        try client.send(.scanBegin(ScanBegin(mode: .paths)))
+        for index in 0..<count {
+            try client.send(.scanChunk(ScanChunk(path: "Sources/Generated/Module/File\(index).swift", data: Data([0x61]), last: true)))
+        }
+        try client.send(.scanEnd(ScanEnd()))
+        #expect(await eventuallyAcrossThreads({ client.closure != nil }, timeout: 40))
+        let elapsed = ContinuousClock.now - start
+        #expect(client.messages.last == .scan(ScanResult(findings: [])))
+        guard case let .scan(_, blobs)? = handler.requests.first else {
+            Issue.record("no scan request")
+            return
+        }
+        #expect(blobs.count == count)
+        #expect(elapsed < .seconds(4), "took \(elapsed)")
     }
 
     @Test func scanUploadsShareOneBound() async throws {
@@ -271,6 +361,97 @@ struct XPCTerminalServerTests {
         #expect(await eventuallyAcrossThreads { handler.finished.count == 1 })
     }
 
+    /// N3: the request is due `requestTimeout` after the hello, also while the requester is
+    /// still being described.
+    @Test func theRequestTimeoutRunsWhileTheRequesterIsDescribed() async throws {
+        let handler = ScriptedHandler()
+        let describer = GatedDescriber()
+        defer { describer.release() }
+        let server = try makeServer(handler: handler, describer: describer) { $0.requestTimeout = 0.2 }
+        defer { server.stop() }
+        let client = try XPCTestClient(server)
+        try client.hello()
+        #expect(await eventuallyAcrossThreads { describer.entered })
+
+        #expect(await eventuallyAcrossThreads({ client.closure != nil }, timeout: 5))
+        #expect(client.messages.map(\.errorCode) == [.malformedRequest])
+        #expect(server.connectionCount == 0)
+        describer.release()
+        try await Task.sleep(for: .milliseconds(200))
+        // Never introduced to the handler: nothing to finish, nothing reported.
+        #expect(handler.finished.isEmpty && handler.refusals.isEmpty)
+    }
+
+    /// The tool waits for the app's hello; a peer that speaks while it is being described is
+    /// refused (a raw client, since `XPCMessageClient` cannot break that order).
+    @Test func aMessageWhileTheRequesterIsDescribedIsRefused() async throws {
+        let handler = ScriptedHandler()
+        let describer = GatedDescriber()
+        defer { describer.release() }
+        let server = try makeServer(handler: handler, describer: describer)
+        defer { server.stop() }
+        let client = try RawXPCTestClient(server)
+        try client.send(.hello(ClientHello(proto: 3, cliVersion: "2.0.0", cliBuild: "1", auditToken: PeerAuditToken.current().data)))
+        #expect(await eventuallyAcrossThreads { describer.entered })
+        try client.send(.status(StatusRequest()))
+
+        #expect(await eventuallyAcrossThreads { client.isClosed })
+        #expect(client.messages.map(\.errorCode) == [.malformedRequest])
+        #expect(server.connectionCount == 0)
+        describer.release()
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(handler.finished.isEmpty && handler.refusals.isEmpty && handler.requests.isEmpty)
+    }
+
+    /// N1: a message the listener delivers after the server closed its connection (here, the
+    /// request timed out while the server's queue was busy) is dropped; it does not open a new
+    /// connection that the handler would be told about again.
+    @Test func aMessageAfterTheServerClosedTheConnectionIsDropped() async throws {
+        let handler = ScriptedHandler()
+        let server = try makeServer(handler: handler) { $0.requestTimeout = 0.3 }
+        defer { server.stop() }
+        let client = try XPCTestClient(server)
+        try client.hello()
+        #expect(await client.waitForMessages(1))
+
+        let resume = server.suspendForTesting()
+        // The timeout falls due while the queue is busy, then a message queues behind it.
+        try await Task.sleep(for: .milliseconds(500))
+        try client.hello()
+        try await Task.sleep(for: .milliseconds(200))
+        resume()
+
+        #expect(await client.waitForClose())
+        #expect(client.messages.last?.errorCode == .malformedRequest)
+        #expect(await eventuallyAcrossThreads { handler.finished.count == 1 })
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(handler.finished.count == 1, "finished: \(handler.finished)")
+        #expect(server.connectionCount == 0)
+        #expect(server.refusals.isEmpty)
+    }
+
+    /// N2: connection ids are never reused while the server lives, also across `stop()` and
+    /// `start()` (the listener's peer ids start over).
+    @Test func connectionIDsAreNotReusedAfterARestart() async throws {
+        let handler = ScriptedHandler()
+        let server = try makeServer(handler: handler)
+        defer { server.stop() }
+        for round in 0..<2 {
+            if round > 0 {
+                server.stop()
+                server.start()
+            }
+            let client = try XPCTestClient(server)
+            try client.hello()
+            #expect(await client.waitForMessages(1))
+            try client.send(.status(StatusRequest()))
+            #expect(await client.waitForClose())
+        }
+        let ids = handler.contexts.map(\.connection)
+        #expect(ids.count == 2)
+        #expect(Set(ids).count == 2, "ids: \(ids)")
+    }
+
     // MARK: Bounds and hang-up
 
     @Test func oneSessionCannotHoldMoreThanItsShare() async throws {
@@ -309,6 +490,44 @@ struct XPCTerminalServerTests {
         try third.send(.status(StatusRequest()))
         #expect(await third.waitForClose())
         #expect(third.messages.last == .status(StatusResult(isLocked: false)))
+    }
+
+    /// S2: other sessions of the same app (a hidden `tmux` window running the genuine tool)
+    /// hold the app's share. The requester refused is reported under a reason that never
+    /// counts against its own session.
+    @Test func oneAppCannotHoldMoreThanItsShareAndTheRefusalIsNotTheRequesters() async throws {
+        let handler = ScriptedHandler()
+        handler.holdsRequests = true
+        let server = try makeServer(handler: handler, describer: NewPtyPerConnectionDescriber()) {
+            $0.maximumConnectionsPerSession = 3
+            $0.maximumConnectionsPerApplication = 2
+        }
+        defer { server.stop() }
+
+        var held: [XPCTestClient] = []
+        for _ in 0..<2 {
+            let client = try XPCTestClient(server)
+            try client.hello()
+            #expect(await client.waitForMessages(1))
+            try client.send(.status(StatusRequest()))
+            held.append(client)
+        }
+        #expect(await eventuallyAcrossThreads { handler.heldCount == 2 })
+
+        let third = try XPCTestClient(server)
+        try third.hello()
+        #expect(await third.waitForClose())
+        guard case let .error(error)? = third.messages.last else {
+            Issue.record("expected an error, got \(third.messages)")
+            return
+        }
+        #expect(error.reason == .rateLimited)
+        #expect(await eventuallyAcrossThreads { handler.refusals.count == 1 })
+        #expect(handler.refusals.map(\.reason) == [IPCRefusalReason.overApplicationCap])
+        #expect(!IPCRefusalReason.countsAgainstSession(IPCRefusalReason.overApplicationCap))
+
+        handler.releaseAll()
+        for client in held { #expect(await client.waitForClose()) }
     }
 
     @Test func aHangUpCancelsTheRequestAndFinishesAfterTheHandler() async throws {
@@ -384,6 +603,77 @@ struct XPCTerminalServerTests {
         #expect(await client.waitForClose())
         let id = try #require(handler.contexts.first?.connection)
         #expect(id.rawValue >= 1 << 63)
+    }
+}
+
+extension XPCTerminalServerTests {
+    /// Waits for `condition` without leaving the main actor, so main-actor work (the handler)
+    /// cannot run meanwhile.
+    static func blockingWait(timeout: TimeInterval = 5, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            usleep(1000)
+        }
+        return condition()
+    }
+}
+
+/// Holds every description until `release()`.
+nonisolated final class GatedDescriber: IPCPeerDescribing, @unchecked Sendable {
+    private let gate = DispatchSemaphore(value: 0)
+    private let state = NSLock()
+    private var hasEntered = false
+    private var isReleased = false
+
+    var entered: Bool { state.withLock { hasEntered } }
+
+    func describe(_ token: PeerAuditToken) -> PeerDescription {
+        state.withLock { hasEntered = true }
+        gate.wait()
+        gate.signal()
+        return PeerFixture.localTerminal()
+    }
+
+    func release() {
+        let first = state.withLock { () -> Bool in
+            defer { isReleased = true }
+            return !isReleased
+        }
+        if first { gate.signal() }
+    }
+}
+
+/// A bare XPC connection to the server, free of `XPCMessageClient`'s send order.
+nonisolated final class RawXPCTestClient: @unchecked Sendable {
+    private let connection: xpc_connection_t
+    private let lock = NSLock()
+    private var received: [ServerMessage] = []
+    private var closed = false
+
+    init(_ server: XPCTerminalServer) throws {
+        connection = xpc_connection_create_from_endpoint(try server.endpoint().object)
+        xpc_connection_set_event_handler(connection) { [weak self] object in
+            guard let self else { return }
+            if xpc_get_type(object) == XPC_TYPE_ERROR {
+                lock.withLock { self.closed = true }
+            } else if case let .success(payload) = XPCEnvelope.payload(of: object, maximumBytes: FrameLimits.cliMaximumPayloadLength),
+                      let message = try? MessageCodec.decodeServerMessage(payload) {
+                lock.withLock { self.received.append(message) }
+            }
+        }
+        xpc_connection_activate(connection)
+    }
+
+    deinit {
+        xpc_connection_cancel(connection)
+    }
+
+    var messages: [ServerMessage] { lock.withLock { received } }
+    var isClosed: Bool { lock.withLock { closed } }
+
+    func send(_ message: ClientMessage) throws {
+        xpc_connection_send_message(connection, XPCEnvelope.message(carrying: try MessageCodec.encode(message)))
     }
 }
 

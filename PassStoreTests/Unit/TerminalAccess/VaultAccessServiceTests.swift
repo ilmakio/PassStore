@@ -966,6 +966,28 @@ struct VaultAccessServiceTests {
         #expect(afterUnlock.reason == .user)
     }
 
+    /// S2: any same-user process can open sessions under the requester's app and hold the
+    /// app's (or the server's) connection slots. Refusals for those caps are logged, never
+    /// counted against the refused requester's session.
+    @Test func capsOtherSessionsFilledDoNotCountAgainstTheRequester() async throws {
+        let fixture = try Fixture()
+        for reason in [IPCRefusalReason.overApplicationCap, IPCRefusalReason.overServerCap] {
+            for _ in 0..<5 {
+                fixture.service.connectionRefused(IPCConnectionID(rawValue: 900), observed: PeerFixture.localTerminal(), reason: reason)
+            }
+        }
+        fixture.presenter.autoAnswer = .allowOnce
+        #expect(await fixture.handle(Self.get("Stripe", field: "apiKey")) == .value(ValueResult(itemID: fixture.stripeID, fieldKey: "apiKey", value: Self.apiKey)))
+        #expect(fixture.auditLog.refusals.first { $0.latest.reason == IPCRefusalReason.overApplicationCap }?.count == 5)
+
+        // Its own session full is still counted.
+        for _ in 0..<3 {
+            fixture.service.connectionRefused(IPCConnectionID(rawValue: 900), observed: PeerFixture.localTerminal(), reason: IPCRefusalReason.overSessionCap)
+        }
+        guard case let .error(blocked) = await fixture.handle(Self.get("Stripe", field: "apiKey")) else { Issue.record("served"); return }
+        #expect(blocked.reason == .rateLimited)
+    }
+
     @Test func theResetActionClearsALockout() async throws {
         let fixture = try Fixture()
         for _ in 0..<3 {
