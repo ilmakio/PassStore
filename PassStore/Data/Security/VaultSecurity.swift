@@ -113,6 +113,18 @@ final class AppSettingsStore {
         }
     }
 
+    /// Labs: serve the `passstore` command-line tool on `cli.sock`. Off by default; with it off
+    /// the socket does not exist. Not part of a backup: it opens a door on this Mac only.
+    var terminalAccessEnabled: Bool {
+        didSet { defaults.set(terminalAccessEnabled, forKey: Keys.terminalAccessEnabled) }
+    }
+
+    /// Terminal access approvals may fall back to the Mac's login password when Touch ID or an
+    /// Apple Watch cannot be used (a desktop Mac without a Touch ID keyboard, a closed lid).
+    var terminalAccessAllowsPasswordFallback: Bool {
+        didSet { defaults.set(terminalAccessAllowsPasswordFallback, forKey: Keys.terminalAccessAllowsPasswordFallback) }
+    }
+
     /// The chord PassStore ships with.
     nonisolated static let defaultHotkeyKeyCode = 35 // kVK_ANSI_P
     nonisolated static let defaultHotkeyModifiers = 0x0100 | 0x0800 // cmdKey | optionKey
@@ -204,6 +216,8 @@ final class AppSettingsStore {
         static let showsInMenuBarOnly = "settings.showsInMenuBarOnly"
         static let lastListDestination = "settings.list.lastDestination"
         static let lastSelectedItemID = "settings.list.lastSelectedItemID"
+        static let terminalAccessEnabled = "labs.terminalAccess"
+        static let terminalAccessAllowsPasswordFallback = "settings.terminalAccess.allowsPasswordFallback"
 
         static let all: [String] = [
             autoLockInterval,
@@ -231,7 +245,9 @@ final class AppSettingsStore {
             launchesAtLogin,
             showsInMenuBarOnly,
             lastListDestination,
-            lastSelectedItemID
+            lastSelectedItemID,
+            terminalAccessEnabled,
+            terminalAccessAllowsPasswordFallback
         ]
     }
 
@@ -287,6 +303,8 @@ final class AppSettingsStore {
             .flatMap { $0.count <= 64 ? $0 : nil }
         self.lastSelectedItemID = defaults.string(forKey: Keys.lastSelectedItemID)
             .flatMap(UUID.init(uuidString:))
+        self.terminalAccessEnabled = defaults.bool(forKey: Keys.terminalAccessEnabled)
+        self.terminalAccessAllowsPasswordFallback = defaults.object(forKey: Keys.terminalAccessAllowsPasswordFallback) as? Bool ?? true
     }
 
     var itemSortOrder: ItemSortOrder {
@@ -482,6 +500,8 @@ final class AppSettingsStore {
         showsInMenuBarOnly = false
         lastListDestinationToken = nil
         lastSelectedItemID = nil
+        terminalAccessEnabled = false
+        terminalAccessAllowsPasswordFallback = true
 
         for key in Keys.all {
             defaults.removeObject(forKey: key)

@@ -1,0 +1,327 @@
+import AppKit
+import Darwin
+import Foundation
+import PassStoreIPC
+import PassStorePolicy
+@testable import PassStore
+
+// MARK: - Sockets
+
+/// A fresh directory under `/tmp` (short, because of `sun_path`), removed with everything in it.
+final class TemporarySocketDirectory {
+    let path: String
+
+    init() throws {
+        var template = Array("/tmp/pst.XXXXXX".utf8CString)
+        guard let created = mkdtemp(&template) else { throw POSIXError(.EIO) }
+        path = String(cString: created)
+    }
+
+    /// `<dir>/sock/cli.sock`, the layout the app uses inside its container.
+    var socketPath: UnixSocketPath {
+        get throws { try SocketLocation.path(inContainerData: path, socketName: SocketLocation.cliSocketName) }
+    }
+
+    func remove() {
+        try? FileManager.default.removeItem(atPath: path)
+    }
+}
+
+/// The tool's side of `cli.sock`, speaking the real frames. Blocking socket calls run on a
+/// private queue so a test on the main actor never blocks the server's handler.
+final class TestIPCClient: @unchecked Sendable {
+    let descriptor: Int32
+    private let queue = DispatchQueue(label: "test.ipc.client")
+    private var decoder = FrameDecoder()
+    private var frames: [[UInt8]] = []
+
+    init(path: UnixSocketPath) throws {
+        descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { throw POSIXError(.EIO) }
+        var on: Int32 = 1
+        setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        var (address, length) = path.sockaddr()
+        let connected = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(descriptor, $0, length) }
+        }
+        guard connected == 0 else {
+            Darwin.close(descriptor)
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    deinit { Darwin.close(descriptor) }
+
+    func send(_ message: ClientMessage) throws {
+        let frame = try MessageCodec.frame(message)
+        let written = frame.withUnsafeBytes { write(descriptor, $0.baseAddress, $0.count) }
+        guard written == frame.count else { throw POSIXError(.EPIPE) }
+    }
+
+    func hello(proto: Int = ProtocolVersion.current) throws {
+        try send(.hello(ClientHello(proto: proto, cliVersion: "2.0.0", cliBuild: "1")))
+    }
+
+    enum Received: Equatable {
+        case message(ServerMessage)
+        case closed
+        case timedOut
+    }
+
+    /// The next message, `.closed` once the server has closed the connection, or `.timedOut`.
+    func receive(timeout: TimeInterval = 10) async -> Received {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: self.receiveBlocking(timeout: timeout)) }
+        }
+    }
+
+    private func receiveBlocking(timeout: TimeInterval) -> Received {
+        let deadline = Date().addingTimeInterval(timeout)
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        while frames.isEmpty {
+            let remaining = Int32(max(0, deadline.timeIntervalSinceNow * 1000))
+            var poller = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+            guard poll(&poller, 1, remaining) > 0 else { return .timedOut }
+            let count = buffer.withUnsafeMutableBytes { read(descriptor, $0.baseAddress, $0.count) }
+            guard count > 0 else { return .closed }
+            guard let complete = try? decoder.push(buffer[0..<count]) else { return .closed }
+            frames += complete
+        }
+        guard let message = try? MessageCodec.decodeServerMessage(frames.removeFirst()) else { return .closed }
+        return .message(message)
+    }
+
+    /// Every message until the server closes the connection.
+    func receiveAll(timeout: TimeInterval = 10) async -> [ServerMessage] {
+        var messages: [ServerMessage] = []
+        while case let .message(message) = await receive(timeout: timeout) {
+            messages.append(message)
+        }
+        return messages
+    }
+}
+
+// MARK: - Fakes for the server
+
+struct AcceptingVerifier: IPCPeerVerifying {
+    func verify(_ token: PeerAuditToken) -> PeerRequirementResult { .satisfied }
+}
+
+struct FixedDescriber: IPCPeerDescribing {
+    var peer: PeerDescription = PeerFixture.localTerminal()
+    func describe(_ token: PeerAuditToken) -> PeerDescription { peer }
+}
+
+/// Answers with `response`, or holds every request until it is released or cancelled.
+@MainActor
+final class ScriptedHandler: IPCRequestHandling {
+    var response: ServerMessage = .status(StatusResult(isLocked: false))
+    var holdsRequests = false
+    private(set) var requests: [IPCRequest] = []
+    private(set) var cancelled: [IPCConnectionID] = []
+    private var held: [IPCConnectionID: CheckedContinuation<Void, Never>] = [:]
+
+    var heldCount: Int { held.count }
+
+    func handle(_ request: IPCRequest, context: IPCRequestContext) async -> ServerMessage {
+        requests.append(request)
+        if holdsRequests {
+            context.sendEvent(.awaitingApproval)
+            await withCheckedContinuation { held[context.connection] = $0 }
+        }
+        return response
+    }
+
+    func cancel(_ connection: IPCConnectionID) {
+        cancelled.append(connection)
+        held.removeValue(forKey: connection)?.resume()
+    }
+
+    func releaseAll() {
+        let waiting = held
+        held = [:]
+        for continuation in waiting.values { continuation.resume() }
+    }
+}
+
+// MARK: - Fakes for approvals
+
+@MainActor
+final class RecordingPresenter: ApprovalPresenting {
+    /// Answer every approval prompt this way, as a person clicking would.
+    var autoAnswer: ApprovalChoice?
+    private(set) var presented: [ApprovalPanelContent?] = []
+
+    var approvalCount: Int {
+        presented.count { if case .approval? = $0 { true } else { false } }
+    }
+
+    /// How many times something (a prompt or an unlock request) was put on screen.
+    var shownCount: Int { presented.count { $0 != nil } }
+
+    var current: ApprovalPanelContent? { presented.last ?? nil }
+
+    var currentApproval: ApprovalRequestModel? {
+        if case let .approval(model)? = current { return model }
+        return nil
+    }
+
+    var currentUnlock: UnlockRequestModel? {
+        if case let .unlock(model)? = current { return model }
+        return nil
+    }
+
+    func present(_ content: ApprovalPanelContent?) {
+        presented.append(content)
+        if case let .approval(model)? = content, let autoAnswer {
+            Task { @MainActor in model.choose(autoAnswer) }
+        }
+    }
+}
+
+@MainActor
+final class FakeAuthenticator: ApprovalAuthenticating {
+    var results: [ApprovalAuthenticationResult] = []
+    private(set) var calls: [(reason: String, allowsPasswordFallback: Bool)] = []
+    private(set) var cancels = 0
+
+    func authenticate(reason: String, allowsPasswordFallback: Bool) async -> ApprovalAuthenticationResult {
+        calls.append((reason, allowsPasswordFallback))
+        return results.isEmpty ? .success : results.removeFirst()
+    }
+
+    func cancel() { cancels += 1 }
+}
+
+@MainActor
+final class ManualTimers: ApprovalTimerScheduling {
+    @MainActor
+    final class Token: ApprovalTimerToken {
+        var action: (@MainActor () -> Void)?
+        let interval: TimeInterval
+        init(interval: TimeInterval, action: @escaping @MainActor () -> Void) {
+            self.interval = interval
+            self.action = action
+        }
+        func cancel() { action = nil }
+    }
+
+    private(set) var tokens: [Token] = []
+
+    var liveCount: Int { tokens.count { $0.action != nil } }
+
+    func schedule(after interval: TimeInterval, _ action: @escaping @MainActor () -> Void) -> any ApprovalTimerToken {
+        let token = Token(interval: interval, action: action)
+        tokens.append(token)
+        return token
+    }
+
+    /// Fires every live timer, as if its interval had passed.
+    func fireAll() {
+        for token in tokens {
+            guard let action = token.action else { continue }
+            token.action = nil
+            action()
+        }
+    }
+}
+
+final class ManualClock: PolicyClock, @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+
+    init(_ start: Date = Date(timeIntervalSince1970: 1_800_000_000)) {
+        current = start
+    }
+
+    func now() -> Date { lock.withLock { current } }
+
+    func advance(by interval: TimeInterval) {
+        lock.withLock { current = current.addingTimeInterval(interval) }
+    }
+}
+
+/// A private, uniquely named pasteboard: tests never touch the real clipboard.
+@MainActor
+final class PrivatePasteboard: SecretPasteboard {
+    let backing = NSPasteboard.withUniqueName()
+    var changeCount: Int { backing.changeCount }
+    func prepareForNewContents(with options: NSPasteboard.ContentsOptions) -> Int { backing.prepareForNewContents(with: options) }
+    func clearContents() -> Int { backing.clearContents() }
+    func setData(_ data: Data?, forType dataType: NSPasteboard.PasteboardType) -> Bool { backing.setData(data, forType: dataType) }
+    func setString(_ string: String, forType dataType: NSPasteboard.PasteboardType) -> Bool { backing.setString(string, forType: dataType) }
+    var string: String? { backing.string(forType: .string) }
+    isolated deinit { backing.releaseGlobally() }
+}
+
+/// Waits, without sleeping, until `condition` holds: yields to let other main-actor work run.
+@MainActor
+func eventually(_ condition: () -> Bool, attempts: Int = 2_000) async -> Bool {
+    for _ in 0..<attempts {
+        if condition() { return true }
+        await Task.yield()
+    }
+    return condition()
+}
+
+/// Like `eventually`, for conditions that depend on work on other threads (socket I/O).
+@MainActor
+func eventuallyAcrossThreads(_ condition: () -> Bool, timeout: TimeInterval = 10) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if condition() { return true }
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+    return condition()
+}
+
+// MARK: - Requesters
+
+/// `PeerDescription` values for policy-facing tests, as the kernel would report them.
+enum PeerFixture {
+    static let start = ProcessStartTime(seconds: 1_800_000_000, microseconds: 0)
+    static let tty = ControllingTerminal.device(0x1000003, name: "ttys003")
+
+    static func ancestor(_ pid: pid_t, _ path: String, terminal: ControllingTerminal = .none, offset: UInt64) -> AncestorProcess {
+        AncestorProcess(
+            pid: pid,
+            executablePath: .observed(path),
+            startTime: ProcessStartTime(seconds: start.seconds - offset, microseconds: 0),
+            terminal: terminal
+        )
+    }
+
+    static func peer(ancestors: [AncestorProcess], pid: pid_t = 900) -> PeerDescription {
+        PeerDescription(
+            pid: pid,
+            pidVersion: 77,
+            euid: getuid(),
+            executablePath: .observed("/Applications/PassStore.app/Contents/Helpers/passstore"),
+            codeIdentity: .notDetermined(.notInspected),
+            startTime: .observed(start),
+            terminal: .observed(tty),
+            workingDirectory: .observed("/Users/example/code/api"),
+            ancestors: ancestors,
+            ancestryEnd: .reachedLaunchd
+        )
+    }
+
+    /// passstore ← zsh ← login ← Terminal ← launchd.
+    static func localTerminal() -> PeerDescription {
+        peer(ancestors: [
+            ancestor(800, "/bin/zsh", terminal: tty, offset: 10),
+            ancestor(700, "/usr/bin/login", terminal: tty, offset: 11),
+            ancestor(500, "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal", offset: 5000),
+            ancestor(1, "/sbin/launchd", offset: 100_000)
+        ])
+    }
+
+    /// passstore ← zsh ← sshd-session ← launchd: an SSH login into this Mac.
+    static func remoteSession() -> PeerDescription {
+        peer(ancestors: [
+            ancestor(800, "/bin/zsh", terminal: tty, offset: 10),
+            ancestor(600, "/usr/libexec/sshd-session", offset: 20),
+            ancestor(1, "/sbin/launchd", offset: 100_000)
+        ])
+    }
+}

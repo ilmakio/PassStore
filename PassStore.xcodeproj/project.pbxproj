@@ -10,6 +10,9 @@
 		C0E0EC692F7F39ED00456378 /* PassStore.icon in Resources */ = {isa = PBXBuildFile; fileRef = C0E0EC682F7F39ED00456378 /* PassStore.icon */; };
 		F1AAA0032F7D580000456378 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = F1AAA0022F7D580000456378 /* Sparkle */; };
 		F2BBB0032F7D580000456378 /* Sodium in Frameworks */ = {isa = PBXBuildFile; productRef = F2BBB0022F7D580000456378 /* Sodium */; };
+		F3CCC0032F7D580000456378 /* PassStoreRefs in Frameworks */ = {isa = PBXBuildFile; productRef = F3CCC0022F7D580000456378 /* PassStoreRefs */; };
+		F3CCC0052F7D580000456378 /* PassStoreIPC in Frameworks */ = {isa = PBXBuildFile; productRef = F3CCC0042F7D580000456378 /* PassStoreIPC */; };
+		F3CCC0072F7D580000456378 /* PassStorePolicy in Frameworks */ = {isa = PBXBuildFile; productRef = F3CCC0062F7D580000456378 /* PassStorePolicy */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -74,6 +77,9 @@
 			files = (
 				F1AAA0032F7D580000456378 /* Sparkle in Frameworks */,
 				F2BBB0032F7D580000456378 /* Sodium in Frameworks */,
+				F3CCC0032F7D580000456378 /* PassStoreRefs in Frameworks */,
+				F3CCC0052F7D580000456378 /* PassStoreIPC in Frameworks */,
+				F3CCC0072F7D580000456378 /* PassStorePolicy in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -138,6 +144,9 @@
 			packageProductDependencies = (
 				F1AAA0022F7D580000456378 /* Sparkle */,
 				F2BBB0022F7D580000456378 /* Sodium */,
+				F3CCC0022F7D580000456378 /* PassStoreRefs */,
+				F3CCC0042F7D580000456378 /* PassStoreIPC */,
+				F3CCC0062F7D580000456378 /* PassStorePolicy */,
 			);
 			productName = PassStore;
 			productReference = C0E0EB0D2F7D57E100456378 /* PassStore.app */;
@@ -223,6 +232,7 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				F1AAA0012F7D580000456378 /* XCRemoteSwiftPackageReference "Sparkle" */,
+				F3CCC0012F7D580000456378 /* XCLocalSwiftPackageReference "Packages/PassStoreKit" */,
 				F2BBB0012F7D580000456378 /* XCRemoteSwiftPackageReference "swift-sodium" */,
 			);
 			preferredProjectObjectVersion = 77;
@@ -675,6 +685,13 @@
 		};
 /* End XCConfigurationList section */
 
+/* Begin XCLocalSwiftPackageReference section */
+		F3CCC0012F7D580000456378 /* XCLocalSwiftPackageReference "Packages/PassStoreKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/PassStoreKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
 /* Begin XCRemoteSwiftPackageReference section */
 		F1AAA0012F7D580000456378 /* XCRemoteSwiftPackageReference "Sparkle" */ = {
 			isa = XCRemoteSwiftPackageReference;
@@ -704,6 +721,21 @@
 			isa = XCSwiftPackageProductDependency;
 			package = F2BBB0012F7D580000456378 /* XCRemoteSwiftPackageReference "swift-sodium" */;
 			productName = Sodium;
+		};
+		F3CCC0022F7D580000456378 /* PassStoreRefs */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = F3CCC0012F7D580000456378 /* XCLocalSwiftPackageReference "Packages/PassStoreKit" */;
+			productName = PassStoreRefs;
+		};
+		F3CCC0042F7D580000456378 /* PassStoreIPC */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = F3CCC0012F7D580000456378 /* XCLocalSwiftPackageReference "Packages/PassStoreKit" */;
+			productName = PassStoreIPC;
+		};
+		F3CCC0062F7D580000456378 /* PassStorePolicy */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = F3CCC0012F7D580000456378 /* XCLocalSwiftPackageReference "Packages/PassStoreKit" */;
+			productName = PassStorePolicy;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
