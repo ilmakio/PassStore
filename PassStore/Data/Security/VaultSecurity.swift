@@ -189,6 +189,25 @@ final class AppSettingsStore {
         didSet { defaults.set(hasShownSensitiveCopyWarning, forKey: Keys.hasShownSensitiveCopyWarning) }
     }
 
+    /// When an encrypted backup (`.pstore`) was last saved from this install. Nil until one is.
+    ///
+    /// Kept here rather than in the vault: it describes this install's habit, not what the vault
+    /// holds, and a restored vault must not arrive claiming a backup this Mac never made. Not part
+    /// of a backup either, for the same reason.
+    var lastBackupExportedAt: Date? {
+        didSet { defaults.set(lastBackupExportedAt, forKey: Keys.lastBackupExportedAt) }
+    }
+
+    /// Offer the "Export Backup…" notice in the main window when a backup is overdue.
+    var backupRemindersEnabled: Bool {
+        didSet { defaults.set(backupRemindersEnabled, forKey: Keys.backupRemindersEnabled) }
+    }
+
+    /// How old a backup may get before it is overdue. One of `allowedBackupReminderDays`.
+    var backupReminderThresholdDays: Int {
+        didSet { defaults.set(backupReminderThresholdDays, forKey: Keys.backupReminderThresholdDays) }
+    }
+
     private enum Keys {
         static let autoLockInterval = "settings.autoLockInterval"
         static let clipboardClearInterval = "settings.clipboardClearInterval"
@@ -218,6 +237,9 @@ final class AppSettingsStore {
         static let lastSelectedItemID = "settings.list.lastSelectedItemID"
         static let terminalAccessEnabled = "labs.terminalAccess"
         static let terminalAccessAllowsPasswordFallback = "settings.terminalAccess.allowsPasswordFallback"
+        static let lastBackupExportedAt = "settings.backup.lastExportedAt"
+        static let backupRemindersEnabled = "settings.backup.remindersEnabled"
+        static let backupReminderThresholdDays = "settings.backup.reminderThresholdDays"
 
         static let all: [String] = [
             autoLockInterval,
@@ -247,7 +269,10 @@ final class AppSettingsStore {
             lastListDestination,
             lastSelectedItemID,
             terminalAccessEnabled,
-            terminalAccessAllowsPasswordFallback
+            terminalAccessAllowsPasswordFallback,
+            lastBackupExportedAt,
+            backupRemindersEnabled,
+            backupReminderThresholdDays
         ]
     }
 
@@ -305,6 +330,26 @@ final class AppSettingsStore {
             .flatMap(UUID.init(uuidString:))
         self.terminalAccessEnabled = defaults.bool(forKey: Keys.terminalAccessEnabled)
         self.terminalAccessAllowsPasswordFallback = defaults.object(forKey: Keys.terminalAccessAllowsPasswordFallback) as? Bool ?? true
+        self.lastBackupExportedAt = defaults.object(forKey: Keys.lastBackupExportedAt) as? Date
+        self.backupRemindersEnabled = defaults.object(forKey: Keys.backupRemindersEnabled) as? Bool ?? true
+        self.backupReminderThresholdDays = Self.sanitizedBackupReminderDays(
+            defaults.object(forKey: Keys.backupReminderThresholdDays) as? Int ?? Self.defaultBackupReminderDays
+        )
+    }
+
+    /// The choices offered for `backupReminderThresholdDays`.
+    nonisolated static let allowedBackupReminderDays = [30, 60, 90]
+    nonisolated static let defaultBackupReminderDays = 30
+
+    nonisolated static func sanitizedBackupReminderDays(_ value: Int) -> Int {
+        allowedBackupReminderDays.contains(value) ? value : defaultBackupReminderDays
+    }
+
+    /// Forgets when the last backup was made. A different vault has a different backup history,
+    /// and the old date would vouch for files that hold none of its contents.
+    func clearBackupHistory() {
+        lastBackupExportedAt = nil
+        defaults.removeObject(forKey: Keys.lastBackupExportedAt)
     }
 
     var itemSortOrder: ItemSortOrder {
@@ -502,6 +547,9 @@ final class AppSettingsStore {
         lastSelectedItemID = nil
         terminalAccessEnabled = false
         terminalAccessAllowsPasswordFallback = true
+        lastBackupExportedAt = nil
+        backupRemindersEnabled = true
+        backupReminderThresholdDays = Self.defaultBackupReminderDays
 
         for key in Keys.all {
             defaults.removeObject(forKey: key)
