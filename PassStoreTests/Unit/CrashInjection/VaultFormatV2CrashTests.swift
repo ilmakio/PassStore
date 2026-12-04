@@ -122,6 +122,8 @@ struct VaultFormatV2CrashTests {
             guard files["vault.v2"] != nil else { return }
             // A new Mac's view: no record yet.
             guard let container = Self.reopen(outcome, defaults: suites.fresh("reopened"), in: suites) else { return }
+            // A crash between the data file and its stub: the unlock puts the stub back.
+            #expect(Self.stubVaultID(in: outcome.restarted) != nil, "\(outcome): no stub after the restart")
             do {
                 _ = try container.itemRepository.saveItem(Self.draft("First"))
             } catch {
@@ -177,4 +179,176 @@ struct VaultFormatV2CrashTests {
         #expect(names[..<rename].contains { $0.hasPrefix("synchronizeFile") })
         #expect(names[rename...].contains { $0.hasPrefix("synchronizeDirectory") })
     }
+
+    // MARK: - Conflicts and the stub (review of PR 6)
+
+    /// The disturbance hit the unlock itself, so the operation never got to the folder.
+    private struct UnlockFailed: Error {}
+
+    private static var vaultURL: URL { folder.appendingPathComponent("vault.v2", isDirectory: false) }
+    private static var packageURL: URL { folder.appendingPathComponent("vault.package", isDirectory: false) }
+
+    private static func stubVaultID(in fileSystem: SimulatedVaultFileSystem) -> Data? {
+        fileSystem.files(in: folder)["vault.package"].flatMap(VaultFormatV2.Stub.decode)?.vaultID
+    }
+
+    /// A locked vault holding "Before", and the preferences of the Mac that made it.
+    private static func vaultWithOneItem(in suites: Suites) throws -> (SimulatedVaultFileSystem.Snapshot, UserDefaults) {
+        let defaults = suites.fresh("setup")
+        let fileSystem = SimulatedVaultFileSystem()
+        let setup = makeContainer(fileSystem, defaults: defaults, in: suites)
+        setup.sessionManager.createVaultSynchronously(password: password)
+        _ = try setup.itemRepository.saveItem(draft("Before"))
+        setup.sessionManager.lock()
+        return (fileSystem.snapshot, defaults)
+    }
+
+    /// `vault.v2` as another Mac leaves it after saving "Theirs" on top of `initial`.
+    private static func theirVersion(from initial: SimulatedVaultFileSystem.Snapshot, in suites: Suites) throws -> Data {
+        let fileSystem = SimulatedVaultFileSystem(initial)
+        let other = makeContainer(fileSystem, defaults: suites.fresh("other-mac"), in: suites)
+        guard other.sessionManager.unlockWithPasswordSynchronously(password) else { throw SimulatedVaultFileSystem.Fault.injected }
+        _ = try other.itemRepository.saveItem(draft("Theirs"))
+        return try #require(fileSystem.files(in: folder)["vault.v2"])
+    }
+
+    /// The titles a freshly built app finds, or nil (with an issue recorded) if it cannot open
+    /// the folder without a false alarm.
+    private static func reopenedTitles(_ outcome: CrashMatrix.Outcome, recordFrom live: UserDefaults, in suites: Suites) -> Set<String>? {
+        guard let container = reopen(outcome, defaults: suites.fresh("reopened", recordFrom: live), in: suites) else { return nil }
+        do {
+            return try titles(in: container)
+        } catch {
+            Issue.record("\(outcome): \(error)")
+            return nil
+        }
+    }
+
+    @Test func everyStepOfKeepMyVersionLeavesEitherVersionAndNoFalseAlarm() async throws {
+        let suites = Suites()
+        defer { suites.removeAll() }
+        let (initial, setupDefaults) = try Self.vaultWithOneItem(in: suites)
+        let theirs = try Self.theirVersion(from: initial, in: suites)
+
+        var liveDefaults = setupDefaults
+        try await CrashMatrix.run(from: initial) { fileSystem in
+            liveDefaults = suites.fresh("live", recordFrom: setupDefaults)
+            let container = Self.makeContainer(fileSystem, defaults: liveDefaults, in: suites)
+            guard container.sessionManager.unlockWithPasswordSynchronously(Self.password) else { throw UnlockFailed() }
+            // Another Mac saves while this one is unlocked; this Mac's save is refused.
+            fileSystem.seed(theirs, at: Self.vaultURL)
+            _ = try? container.itemRepository.saveItem(Self.draft("Mine"))
+            try container.sessionManager.overwriteForeignChange()
+        } verify: { outcome in
+            guard let titles = Self.reopenedTitles(outcome, recordFrom: liveDefaults, in: suites) else { return }
+            if outcome.error is UnlockFailed {
+                #expect(titles == ["Before"], "\(outcome)")
+                return
+            }
+            // Theirs, or this Mac's version written above it (the refused "Mine" was rolled back).
+            #expect(titles == ["Before", "Theirs"] || titles == ["Before"], "\(outcome): \(titles)")
+            if !outcome.wasDisturbed { #expect(titles == ["Before"]) }
+            if outcome.reportedFailure { #expect(titles == ["Before", "Theirs"], "\(outcome)") }
+        }
+    }
+
+    @Test func everyStepOfSaveItAgainLeavesNoFileOrTheSavedOne() async throws {
+        let suites = Suites()
+        defer { suites.removeAll() }
+        let (initial, setupDefaults) = try Self.vaultWithOneItem(in: suites)
+
+        var liveDefaults = setupDefaults
+        try await CrashMatrix.run(from: initial) { fileSystem in
+            liveDefaults = suites.fresh("live", recordFrom: setupDefaults)
+            let container = Self.makeContainer(fileSystem, defaults: liveDefaults, in: suites)
+            guard container.sessionManager.unlockWithPasswordSynchronously(Self.password) else { throw UnlockFailed() }
+            fileSystem.evict(Self.vaultURL)
+            _ = try? container.itemRepository.saveItem(Self.draft("Mine"))
+            try container.sessionManager.overwriteForeignChange()
+        } verify: { outcome in
+            guard outcome.restarted.files(in: Self.folder)["vault.v2"] != nil else {
+                // Still missing: the lock screen waits for it (P5) rather than offering setup.
+                let container = Self.makeContainer(outcome.restarted, defaults: suites.fresh("reopened"), in: suites)
+                #expect(container.sessionManager.lockState == .locked, "\(outcome)")
+                #expect(container.sessionManager.isFormatV2DataFileMissing, "\(outcome)")
+                if !outcome.wasDisturbed { Issue.record("Save It Again wrote nothing") }
+                return
+            }
+            if outcome.reportedFailure, !(outcome.error is UnlockFailed) {
+                Issue.record("\(outcome): a failed Save It Again left a file")
+            }
+            guard let titles = Self.reopenedTitles(outcome, recordFrom: liveDefaults, in: suites) else { return }
+            #expect(titles == ["Before"], "\(outcome): \(titles)")
+        }
+    }
+
+    @Test func everyStepOfUseTheOtherVersionAndTheNextSaveLeavesNoFalseAlarm() async throws {
+        let suites = Suites()
+        defer { suites.removeAll() }
+        let (initial, setupDefaults) = try Self.vaultWithOneItem(in: suites)
+        let theirs = try Self.theirVersion(from: initial, in: suites)
+
+        var liveDefaults = setupDefaults
+        try await CrashMatrix.run(from: initial) { fileSystem in
+            liveDefaults = suites.fresh("live", recordFrom: setupDefaults)
+            let container = Self.makeContainer(fileSystem, defaults: liveDefaults, in: suites)
+            guard container.sessionManager.unlockWithPasswordSynchronously(Self.password) else { throw UnlockFailed() }
+            fileSystem.seed(theirs, at: Self.vaultURL)
+            _ = try? container.itemRepository.saveItem(Self.draft("Mine"))
+            try container.sessionManager.reloadFromDisk()
+            guard container.sessionManager.pendingVersionDecision == nil else {
+                Issue.record("A newer version was offered for confirmation")
+                return
+            }
+            _ = try container.itemRepository.saveItem(Self.draft("After"))
+        } verify: { outcome in
+            guard let titles = Self.reopenedTitles(outcome, recordFrom: liveDefaults, in: suites) else { return }
+            if outcome.error is UnlockFailed {
+                #expect(titles == ["Before"], "\(outcome)")
+                return
+            }
+            #expect(titles == ["Before", "Theirs"] || titles == ["Before", "Theirs", "After"], "\(outcome): \(titles)")
+            if !outcome.wasDisturbed { #expect(titles == ["Before", "Theirs", "After"]) }
+            if outcome.reportedFailure { #expect(titles == ["Before", "Theirs"], "\(outcome)") }
+        }
+    }
+
+    @Test func everyStepOfTheStubRewriteAtUnlockRecoversEvenAfterASecondCrash() async throws {
+        let suites = Suites()
+        defer { suites.removeAll() }
+        let (created, setupDefaults) = try Self.vaultWithOneItem(in: suites)
+        let withoutStub = SimulatedVaultFileSystem(created)
+        withoutStub.evict(Self.packageURL)
+        let initial = withoutStub.snapshot
+        let vaultFile = try #require(withoutStub.files(in: Self.folder)["vault.v2"])
+
+        let unlock: (SimulatedVaultFileSystem) async throws -> Void = { fileSystem in
+            let container = Self.makeContainer(fileSystem, defaults: suites.fresh("live", recordFrom: setupDefaults), in: suites)
+            guard container.sessionManager.unlockWithPasswordSynchronously(Self.password) else {
+                throw SimulatedVaultFileSystem.Fault.processGone
+            }
+        }
+        // After any disturbance: the data file is untouched, the vault opens without an alarm,
+        // and that unlock leaves the stub in place.
+        let check: (CrashMatrix.Outcome) -> Void = { outcome in
+            #expect(outcome.restarted.files(in: Self.folder)["vault.v2"] == vaultFile, "\(outcome)")
+            let package = outcome.restarted.files(in: Self.folder)["vault.package"]
+            #expect(package == nil || Self.stubVaultID(in: outcome.restarted) != nil, "\(outcome): vault.package is not the stub")
+            guard let titles = Self.reopenedTitles(outcome, recordFrom: setupDefaults, in: suites) else { return }
+            #expect(titles == ["Before"], "\(outcome)")
+            #expect(Self.stubVaultID(in: outcome.restarted) != nil, "\(outcome): no stub after the restart")
+        }
+
+        var secondRuns = 0
+        try await CrashMatrix.run(from: initial, operation: unlock) { outcome in
+            // A second crash during the recovery: the next unlock, interrupted in turn.
+            if outcome.crashed, Self.stubVaultID(in: outcome.restarted) == nil {
+                secondRuns += 1
+                try await CrashMatrix.run(from: outcome.restarted.snapshot, modes: CrashMatrix.Mode.crashes, operation: unlock, verify: check)
+            }
+            check(outcome)
+        }
+        #expect(secondRuns > 0)
+    }
+
 }
