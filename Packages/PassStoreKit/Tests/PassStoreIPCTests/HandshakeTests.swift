@@ -1,3 +1,4 @@
+import Foundation
 import PassStoreIPC
 import Testing
 
@@ -124,5 +125,51 @@ struct HandshakeTests {
             return
         }
         #expect(Handshake.evaluate(reply, for: clientHello) == .compatible(proto: 2, capabilities: [], warning: nil))
+    }
+}
+
+/// Protocol 3: the tool reports its own audit token; the app holds it to what XPC reports for
+/// the message that carried it.
+@Suite("Self-reported token")
+struct SelfReportedTokenTests {
+    let uid: uid_t = 501
+    var token: PeerAuditToken { .synthetic(pid: 4242, pidVersion: 77, euid: uid) }
+
+    @Test func aTokenNamingTheSenderIsAccepted() {
+        let result = SelfReportedToken.accept(token.data, from: MessageSender(pid: 4242, euid: uid), expectedUID: uid)
+        #expect(result == .success(token))
+    }
+
+    @Test func aTokenOfAnotherProcessIsRefused() {
+        let result = SelfReportedToken.accept(token.data, from: MessageSender(pid: 4243, euid: uid), expectedUID: uid)
+        #expect(result == .failure(.pidMismatch))
+    }
+
+    @Test func anotherUserIsRefusedWhicheverSideSaysSo() {
+        let foreign = PeerAuditToken.synthetic(pid: 4242, pidVersion: 77, euid: 0)
+        #expect(SelfReportedToken.accept(foreign.data, from: MessageSender(pid: 4242, euid: uid), expectedUID: uid) == .failure(.userMismatch))
+        #expect(SelfReportedToken.accept(token.data, from: MessageSender(pid: 4242, euid: 0), expectedUID: uid) == .failure(.userMismatch))
+    }
+
+    @Test func aMissingOrShortTokenIsRefused() {
+        #expect(SelfReportedToken.accept(nil, from: MessageSender(pid: 4242, euid: uid), expectedUID: uid) == .failure(.missing))
+        #expect(SelfReportedToken.accept(Data(count: 31), from: MessageSender(pid: 4242, euid: uid), expectedUID: uid) == .failure(.missing))
+    }
+
+    @Test func laterMessagesAreHeldToTheAcceptedToken() {
+        #expect(SelfReportedToken.isSameRequester(MessageSender(pid: 4242, euid: uid), as: token, expectedUID: uid))
+        #expect(!SelfReportedToken.isSameRequester(MessageSender(pid: 4243, euid: uid), as: token, expectedUID: uid))
+        #expect(!SelfReportedToken.isSameRequester(MessageSender(pid: 4242, euid: 0), as: token, expectedUID: uid))
+    }
+
+    @Test func theTokenRoundTripsThroughItsBytes() throws {
+        let own = try PeerAuditToken.current()
+        #expect(PeerAuditToken(data: own.data) == own)
+        #expect(PeerAuditToken(data: Data(count: 33)) == nil)
+        let hello = try ClientHello.xpc(cliVersion: "2.0", cliBuild: "1")
+        #expect(hello.proto == ProtocolVersion.xpcCurrent)
+        #expect(hello.auditToken == own.data)
+        #expect(ProtocolVersion.xpcSupported.contains(hello.proto))
+        #expect(!ProtocolVersion.supported.contains(hello.proto))
     }
 }

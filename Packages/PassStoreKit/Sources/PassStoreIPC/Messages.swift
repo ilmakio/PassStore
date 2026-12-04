@@ -223,12 +223,24 @@ public struct ClientHello: Codable, Hashable, Sendable {
     /// was not written in answer to this connection's `hello` (for example, written in advance
     /// by a listener that then `exec`'d a signed program), and the tool refuses it.
     public var nonce: Data?
+    /// Protocol 3 (XPC): the tool's own audit token (`PeerAuditToken.data`, 32 bytes), read
+    /// with `task_info(TASK_AUDIT_TOKEN)`. XPC does not hand the app the sender's token (that
+    /// getter is SPI), so the tool reports it; the app accepts it only if its pid is the one XPC
+    /// reports for this message and its euid is the app's user. Required in protocol 3.
+    public var auditToken: Data?
 
-    public init(proto: Int = ProtocolVersion.current, cliVersion: String, cliBuild: String, nonce: Data? = nil) {
+    public init(proto: Int = ProtocolVersion.current, cliVersion: String, cliBuild: String, nonce: Data? = nil, auditToken: Data? = nil) {
         self.proto = proto
         self.cliVersion = cliVersion
         self.cliBuild = cliBuild
         self.nonce = nonce
+        self.auditToken = auditToken
+    }
+
+    /// A protocol 3 `hello` carrying this process's own audit token. It holds nothing secret:
+    /// the tool sends it before the app has proven itself.
+    public static func xpc(cliVersion: String, cliBuild: String) throws(PeerTokenError) -> ClientHello {
+        ClientHello(proto: ProtocolVersion.xpcCurrent, cliVersion: cliVersion, cliBuild: cliBuild, auditToken: try PeerAuditToken.current().data)
     }
 }
 

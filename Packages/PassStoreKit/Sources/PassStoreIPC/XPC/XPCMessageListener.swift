@@ -76,8 +76,8 @@ public enum XPCListenerEnd: Hashable, Sendable {
 /// - Every incoming connection is held to `Configuration.peerRequirement` before it is
 ///   activated, so XPC checks every message from it and drops failing ones before any code
 ///   here runs. There is no listener-wide default and no way to skip the requirement.
-/// - On the first message of a connection the sender must also run as `expectedUID` and, for
-///   distribution requirements, under the hardened runtime.
+/// - On the first message of a connection the sender must also run under the hardened runtime
+///   for distribution requirements, and on every message it must run as `expectedUID`.
 /// - Payloads are `XPCEnvelope`s of at most `maximumMessageBytes`; anything else closes the
 ///   connection.
 ///
@@ -128,8 +128,9 @@ public final class XPCMessageListener: @unchecked Sendable {
 
     public enum Event: Sendable {
         /// A payload from an admitted peer. The first one is the first time the handler sees
-        /// this peer.
-        case message(XPCPeer, [UInt8])
+        /// this peer. `sender` is the pid and euid XPC reported while delivering this very
+        /// message (read again for every message, unlike `XPCPeer.pid`).
+        case message(XPCPeer, [UInt8], sender: MessageSender)
         /// A peer the handler has seen ended; no more events follow for it.
         case closed(XPCPeer, XPCPeerClosure)
         /// The listener accepts no more connections. Peers still open end separately, each
@@ -317,12 +318,13 @@ extension XPCMessageListener {
             guard !peer.wasCancelledLocally else { return }
 
             let admitted = peer.isAdmitted
+            // Read for this message, inside its handler: XPC updates them as messages arrive.
+            let sender = MessageSender(pid: xpc_connection_get_pid(peer.connection), euid: xpc_connection_get_euid(peer.connection))
+            guard sender.euid == configuration.expectedUID else {
+                peer.cancel(because: .wrongUser(euid: sender.euid))
+                return
+            }
             if !admitted {
-                let euid = xpc_connection_get_euid(peer.connection)
-                guard euid == configuration.expectedUID else {
-                    peer.cancel(because: .wrongUser(euid: euid))
-                    return
-                }
                 guard configuration.peerRequirement.admitsSender(of: object) else {
                     peer.cancel(because: .runtimeNotHardened)
                     return
@@ -331,9 +333,9 @@ extension XPCMessageListener {
             switch XPCEnvelope.payload(of: object, maximumBytes: configuration.maximumMessageBytes) {
             case let .success(payload):
                 if !admitted {
-                    peer.admit(pid: xpc_connection_get_pid(peer.connection), euid: xpc_connection_get_euid(peer.connection))
+                    peer.admit(pid: sender.pid, euid: sender.euid)
                 }
-                handler(.message(peer, payload))
+                handler(.message(peer, payload, sender: sender))
             case let .failure(error):
                 peer.cancel(because: .invalidMessage(error))
             }
@@ -377,8 +379,7 @@ public final class XPCPeer: @unchecked Sendable {
     ///
     /// **Limit.** Later messages are verified by XPC too, but these values are not read again:
     /// they describe the sender of the first message. Code that relies on the requester's
-    /// identity for a later message must read the pid (and the audit token it reports) for
-    /// that message.
+    /// identity for a later message must use the `sender` delivered with that message.
     public var pid: pid_t? { state.withLock { $0.pid } }
     public var euid: uid_t? { state.withLock { $0.euid } }
 

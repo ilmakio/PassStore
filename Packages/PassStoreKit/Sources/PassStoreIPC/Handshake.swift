@@ -1,14 +1,26 @@
-/// Protocol versions of the `cli.sock` protocol.
+import Foundation
+
+/// Protocol versions between the tool and the app.
 ///
-/// - 1: the tool spoke first (`hello`, then the request).
-/// - 2: the app speaks first. Right after `accept` it sends `challenge` (a fresh random nonce);
-///   the tool must not write before it has read it, and its `hello` and every message after
-///   carry that nonce in a top-level `challenge` field. See `ServerChallenge` for why.
+/// - 1: `cli.sock`; the tool spoke first (`hello`, then the request).
+/// - 2: `cli.sock`; the app speaks first. Right after `accept` it sends `challenge` (a fresh
+///   random nonce); the tool must not write before it has read it, and its `hello` and every
+///   message after carry that nonce in a top-level `challenge` field. See `ServerChallenge`.
+/// - 3: XPC. Each payload is the same JSON, carried in an `XPCEnvelope`; XPC checks the
+///   sender's code requirement on every message, so there is no challenge and no hello nonce.
+///   The tool speaks first, but only its `hello` (versions and its own audit token,
+///   `ClientHello.auditToken`) until the app's `hello` has arrived, which proves the app
+///   (`XPCMessageClient`'s send order). The app accepts the self-reported token only if it
+///   names the process XPC reports for that very message (pid) and runs as the app's user.
 public enum ProtocolVersion {
-    /// The version this build of the tool speaks.
+    /// The version this build of the tool speaks on `cli.sock`.
     public static let current = 2
-    /// The versions this build of the app serves.
+    /// The versions this build of the app serves on `cli.sock`.
     public static let supported: ClosedRange<Int> = 2...2
+    /// The version this build of the tool speaks over XPC.
+    public static let xpcCurrent = 3
+    /// The versions this build of the app serves over XPC.
+    public static let xpcSupported: ClosedRange<Int> = 3...3
 }
 
 /// Optional features the app advertises in its `hello` (`ServerHello.capabilities`).
@@ -133,5 +145,50 @@ public enum Handshake {
         let app = BuildIdentity(version: reply.appVersion, build: reply.appBuild)
         let warning = cli == app ? nil : BuildMismatchWarning(cli: cli, app: app)
         return .compatible(proto: reply.proto, capabilities: Set(reply.capabilities), warning: warning)
+    }
+}
+
+// MARK: - Protocol 3: the requester's self-reported token
+
+/// Why the app refused the audit token a protocol 3 `hello` reported.
+public enum SelfReportedTokenRefusal: Error, Hashable, Sendable {
+    /// The `hello` carried no token (or not 32 bytes).
+    case missing
+    /// The token's pid is not the pid XPC reports for the message that carried it.
+    case pidMismatch
+    /// The token, or the sender as XPC reports it, runs as another user than the app.
+    case userMismatch
+}
+
+/// What XPC reported about the sender of one message, read while that message was delivered.
+public struct MessageSender: Hashable, Sendable {
+    public var pid: pid_t
+    public var euid: uid_t
+
+    public init(pid: pid_t, euid: uid_t) {
+        self.pid = pid
+        self.euid = euid
+    }
+}
+
+public enum SelfReportedToken {
+    /// Accepts the token a protocol 3 `hello` reports only if it names the process XPC reports
+    /// for that very message and runs, like that sender, as `expectedUID`.
+    ///
+    /// This is sound because XPC has just verified the sender's code on this message: the
+    /// report comes from our own tool. The pid version cannot be checked here; token-keyed
+    /// calls on a token whose pid version is wrong fail (`PeerInspector`), so such a token
+    /// describes nothing.
+    public static func accept(_ data: Data?, from sender: MessageSender, expectedUID: uid_t) -> Result<PeerAuditToken, SelfReportedTokenRefusal> {
+        guard let data, let token = PeerAuditToken(data: data) else { return .failure(.missing) }
+        guard sender.euid == expectedUID, token.euid == expectedUID else { return .failure(.userMismatch) }
+        guard token.pid == sender.pid else { return .failure(.pidMismatch) }
+        return .success(token)
+    }
+
+    /// Whether a later message on the same connection still comes from the process whose token
+    /// was accepted: XPC's pid and euid are read again for every message, never reused.
+    public static func isSameRequester(_ sender: MessageSender, as token: PeerAuditToken, expectedUID: uid_t) -> Bool {
+        sender.pid == token.pid && sender.euid == expectedUID
     }
 }

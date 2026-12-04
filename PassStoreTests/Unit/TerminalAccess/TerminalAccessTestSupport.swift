@@ -147,8 +147,12 @@ final class ScriptedHandler: IPCRequestHandling {
 
     var heldCount: Int { held.count }
 
+    /// The context of every request handed over, in order.
+    private(set) var contexts: [IPCRequestContext] = []
+
     func handle(_ request: IPCRequest, context: IPCRequestContext) async -> ServerMessage {
         requests.append(request)
+        contexts.append(context)
         if holdsRequests {
             context.sendEvent(.awaitingApproval)
             await withCheckedContinuation { held[context.connection] = $0 }
