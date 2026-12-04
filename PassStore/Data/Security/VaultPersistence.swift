@@ -41,6 +41,13 @@ enum VaultCryptoError: LocalizedError, Equatable {
     case rollbackCopyUnusable
     /// The undo copy is in a format that cannot be brought over to a new password.
     case rollbackCopyCannotBeRewritten
+    /// The vault uses a feature from a newer PassStore that this build may show but not write.
+    case vaultIsReadOnly(featureName: String, minimumAppVersion: String)
+    /// The vault uses a feature from a newer PassStore that this build must not even read.
+    case vaultNeedsNewerVersion(minimumAppVersion: String)
+    /// The item or template uses a type or field kind from a newer PassStore. Saving it here
+    /// would replace what this build does not understand.
+    case unsupportedRecordIsReadOnly
 
     var errorDescription: String? {
         switch self {
@@ -88,6 +95,12 @@ enum VaultCryptoError: LocalizedError, Equatable {
             "The copy saved before your last import cannot be opened with this vault's key, so nothing was restored. Your vault is unchanged."
         case .rollbackCopyCannotBeRewritten:
             "The copy saved before your last import is in a format that cannot be updated to a new password."
+        case let .vaultIsReadOnly(featureName, minimumAppVersion):
+            "This vault uses \(featureName) from PassStore \(minimumAppVersion). You can view it; update PassStore to make changes."
+        case let .vaultNeedsNewerVersion(minimumAppVersion):
+            "This vault needs PassStore \(minimumAppVersion) or later."
+        case .unsupportedRecordIsReadOnly:
+            "This was created by a newer PassStore version. You can view it; update PassStore to change it."
         }
     }
 }
@@ -417,6 +430,40 @@ extension VaultSnapshot {
         for template in customTemplates where template.fieldDefinitions.count > 2_000 {
             throw VaultCryptoError.vaultContentsTooLarge
         }
+
+        try validateUnknownMemberBudget()
+    }
+
+    /// Data from a newer PassStore is kept without being understood, so it gets a budget of its
+    /// own (vault format v2, §6). Its nesting depth is bounded while decoding.
+    nonisolated private func validateUnknownMemberBudget() throws {
+        var total = 0
+        func add(_ members: [String: JSONValue]) throws {
+            guard !members.isEmpty else { return }
+            total += members.approximateEncodedSize
+            guard total <= JSONValue.maximumUnknownBytesPerVault else {
+                throw VaultCryptoError.vaultContentsTooLarge
+            }
+        }
+        try add(unknownMembers)
+        for workspace in workspaces {
+            try add(workspace.unknownMembers)
+        }
+        for item in items {
+            try add(item.unknownMembers)
+            for field in item.fields {
+                try add(field.unknownMembers)
+                for version in field.previousValues {
+                    try add(version.unknownMembers)
+                }
+            }
+        }
+        for template in customTemplates {
+            try add(template.unknownMembers)
+            for definition in template.fieldDefinitions {
+                try add(definition.unknownMembers)
+            }
+        }
     }
 }
 
@@ -430,6 +477,10 @@ final class VaultMemoryStore {
     var masterPasswordHistory: [MasterPasswordChangeEntry] = []
     /// This vault's sharing identity and contacts. Nil until sharing is first used.
     var sharing: VaultSharingState?
+    /// Top-level vault members a newer PassStore wrote. Carried to every snapshot unchanged.
+    var unknownMembers: [String: JSONValue] = [:]
+    /// Read-only when the vault uses a feature this build may show but not write.
+    private(set) var access: VaultSessionAccess = .readWrite
     private let builtInTemplates: [SecretFieldTemplateEntity]
     private var persistHandler: (() throws -> Void)?
 
@@ -452,12 +503,30 @@ final class VaultMemoryStore {
         persistHandler != nil
     }
 
+    var isReadOnly: Bool {
+        access != .readWrite
+    }
+
     var allTemplates: [SecretFieldTemplateEntity] {
         builtInTemplates + customTemplates
     }
 
-    func activate(snapshot: VaultSnapshot, persistHandler: @escaping () throws -> Void) {
-        self.persistHandler = persistHandler
+    /// A read-only session gets a persist handler that always throws, so no path that reaches
+    /// the handler can write. Transactions are also refused before they mutate anything.
+    func activate(
+        snapshot: VaultSnapshot,
+        access: VaultSessionAccess = .readWrite,
+        persistHandler: @escaping () throws -> Void
+    ) {
+        self.access = access
+        switch access {
+        case .readWrite:
+            self.persistHandler = persistHandler
+        case let .readOnly(featureName, minimumAppVersion):
+            self.persistHandler = {
+                throw VaultCryptoError.vaultIsReadOnly(featureName: featureName, minimumAppVersion: minimumAppVersion)
+            }
+        }
         load(snapshot)
         contentRevision &+= 1
     }
@@ -474,6 +543,7 @@ final class VaultMemoryStore {
             Self.clearString(&workspace.icon)
             Self.clearString(&workspace.colorHex)
             Self.clearString(&workspace.notes)
+            workspace.unknownMembers = [:]
             workspace.items = []
         }
         for item in items {
@@ -499,9 +569,11 @@ final class VaultMemoryStore {
                     field.previousValues[index].securelyClear()
                 }
                 field.previousValues.removeAll(keepingCapacity: false)
+                field.unknownMembers = [:]
                 field.item = nil
             }
             item.fields = []
+            item.unknownMembers = [:]
             item.changeHistory = []
             item.ignoredHealthIssues = []
             if var linkedFile = item.linkedFile {
@@ -524,9 +596,11 @@ final class VaultMemoryStore {
                 Self.clearString(&definition.key)
                 Self.clearString(&definition.label)
                 Self.clearString(&definition.kindRawValue)
+                definition.unknownMembers = [:]
                 definition.template = nil
             }
             template.fieldDefinitions = []
+            template.unknownMembers = [:]
         }
         workspaces = []
         items = []
@@ -534,6 +608,8 @@ final class VaultMemoryStore {
         masterPasswordHistory = []
         // The identity's private keys and the contact list go with everything else.
         sharing = nil
+        unknownMembers = [:]
+        access = .readWrite
         persistHandler = nil
     }
 
@@ -559,8 +635,16 @@ final class VaultMemoryStore {
         guard isUnlocked else { throw VaultCryptoError.vaultLocked }
     }
 
-    func persist() throws {
+    /// Unlocked, and allowed to change the vault.
+    func requireWritable() throws {
         try requireUnlocked()
+        if case let .readOnly(featureName, minimumAppVersion) = access {
+            throw VaultCryptoError.vaultIsReadOnly(featureName: featureName, minimumAppVersion: minimumAppVersion)
+        }
+    }
+
+    func persist() throws {
+        try requireWritable()
         contentRevision &+= 1
         deferredPersist?.cancel()
         deferredPersist = nil
@@ -575,7 +659,7 @@ final class VaultMemoryStore {
     /// Coalesces a multi-entity operation into one encrypted write and restores the exact
     /// pre-operation snapshot if either a mutation or that final write fails.
     func performTransaction<Result>(_ body: () throws -> Result) throws -> Result {
-        try requireUnlocked()
+        try requireWritable()
         if transactionDepth > 0 {
             transactionDepth += 1
             defer { transactionDepth -= 1 }
@@ -612,7 +696,7 @@ final class VaultMemoryStore {
     /// Selecting a row used to re-encrypt and rewrite the entire vault synchronously, so
     /// holding ⌥↓ through a list meant one full AES pass and one disk write per row.
     func persistSoon() {
-        guard isUnlocked else { return }
+        guard isUnlocked, !isReadOnly else { return }
         hasUnsavedDeferredChanges = true
         deferredPersist?.cancel()
         deferredPersist = Task { [weak self] in
@@ -678,7 +762,8 @@ final class VaultMemoryStore {
                 // Nil rather than [] so a workspace that declares no environment encodes
                 // exactly as it did before 1.3.
                 environments: $0.environments.isEmpty ? nil : $0.environments,
-                linkedFolder: $0.linkedFolder
+                linkedFolder: $0.linkedFolder,
+                unknownMembers: $0.unknownMembers
             )
         }
 
@@ -711,7 +796,8 @@ final class VaultMemoryStore {
                         isMasked: $0.isMasked,
                         sortOrder: $0.sortOrder,
                         plainValue: $0.plainValue,
-                        previousValues: $0.previousValues
+                        previousValues: $0.previousValues,
+                        unknownMembers: $0.unknownMembers
                     )
                 }.sorted {
                     if $0.sortOrder != $1.sortOrder { return $0.sortOrder < $1.sortOrder }
@@ -720,7 +806,8 @@ final class VaultMemoryStore {
                 changeHistory: item.changeHistory,
                 ignoredHealthIssues: item.ignoredHealthIssues,
                 linkedFile: item.linkedFile,
-                envLayout: item.envLayout
+                envLayout: item.envLayout,
+                unknownMembers: item.unknownMembers
             )
         }
 
@@ -740,12 +827,14 @@ final class VaultMemoryStore {
                         isSensitive: $0.isSensitive,
                         isCopyable: $0.isCopyable,
                         isMaskedByDefault: $0.isMaskedByDefault,
-                        sortOrder: $0.sortOrder
+                        sortOrder: $0.sortOrder,
+                        unknownMembers: $0.unknownMembers
                     )
                 }.sorted {
                     if $0.sortOrder != $1.sortOrder { return $0.sortOrder < $1.sortOrder }
                     return $0.id.uuidString < $1.id.uuidString
-                }
+                },
+                unknownMembers: template.unknownMembers
             )
         }
 
@@ -755,7 +844,8 @@ final class VaultMemoryStore {
             customTemplates: templateSnapshots,
             masterPasswordHistory: masterPasswordHistory,
             // Nil rather than an empty state, so a vault that never used sharing encodes as before.
-            sharing: sharing?.isEmpty == false ? sharing : nil
+            sharing: sharing?.isEmpty == false ? sharing : nil,
+            unknownMembers: unknownMembers
         )
     }
 
@@ -785,7 +875,8 @@ final class VaultMemoryStore {
                 // Snapshots also arrive from imported backups, which are untrusted input even
                 // after their password is accepted: clamp the list rather than store it as-is.
                 environments: WorkspaceEnvironment.sanitizedList(workspaceSnapshot.environments ?? []),
-                linkedFolder: workspaceSnapshot.linkedFolder
+                linkedFolder: workspaceSnapshot.linkedFolder,
+                unknownMembers: workspaceSnapshot.unknownMembers
             )
             if workspaceMap[workspaceSnapshot.id] == nil {
                 workspaceMap[workspaceSnapshot.id] = workspace
@@ -811,8 +902,11 @@ final class VaultMemoryStore {
                 name: templateSnapshot.name,
                 isBuiltIn: false,
                 createdAt: templateSnapshot.createdAt,
-                updatedAt: templateSnapshot.updatedAt
+                updatedAt: templateSnapshot.updatedAt,
+                unknownMembers: templateSnapshot.unknownMembers
             )
+            // The raw type, not the fallback: a type from a newer PassStore must survive a save.
+            template.itemTypeRawValue = templateSnapshot.itemTypeRawValue
             var seenDefinitionIDs: Set<UUID> = []
             template.fieldDefinitions = templateSnapshot.fieldDefinitions.map { fieldSnapshot in
                 let definitionID = Self.uniqueID(
@@ -820,7 +914,7 @@ final class VaultMemoryStore {
                     namespace: "template-definition|\(templateID.uuidString)",
                     seen: &seenDefinitionIDs
                 )
-                return SecretFieldDefinitionEntity(
+                let definition = SecretFieldDefinitionEntity(
                     id: definitionID,
                     key: fieldSnapshot.key,
                     label: fieldSnapshot.label,
@@ -829,8 +923,11 @@ final class VaultMemoryStore {
                     isCopyable: fieldSnapshot.isCopyable,
                     isMaskedByDefault: fieldSnapshot.isMaskedByDefault,
                     sortOrder: fieldSnapshot.sortOrder,
+                    unknownMembers: fieldSnapshot.unknownMembers,
                     template: template
                 )
+                definition.kindRawValue = fieldSnapshot.kindRawValue
+                return definition
             }.sorted {
                 if $0.sortOrder != $1.sortOrder { return $0.sortOrder < $1.sortOrder }
                 return $0.id.uuidString < $1.id.uuidString
@@ -879,8 +976,16 @@ final class VaultMemoryStore {
                 ),
                 ignoredHealthIssues: Self.uniqueIgnoredIssues(itemSnapshot.ignoredHealthIssues),
                 linkedFile: itemSnapshot.linkedFile,
-                envLayout: itemSnapshot.envLayout
+                envLayout: itemSnapshot.envLayout,
+                unknownMembers: itemSnapshot.unknownMembers
             )
+            // Raw values, not the fallbacks: a type or environment from a newer PassStore must
+            // survive a save. Such an item is read-only (`hasUnsupportedContent`).
+            item.typeRawValue = itemSnapshot.typeRawValue
+            if EnvironmentKind(rawValue: itemSnapshot.environmentRawValue) == nil {
+                item.environmentRawValue = itemSnapshot.environmentRawValue
+                item.customEnvironmentName = itemSnapshot.customEnvironmentName
+            }
             var seenFieldIDs: Set<UUID> = []
             item.fields = itemSnapshot.fields.map { fieldSnapshot in
                 let fieldID = Self.uniqueID(
@@ -888,7 +993,7 @@ final class VaultMemoryStore {
                     namespace: "item-field|\(itemID.uuidString)",
                     seen: &seenFieldIDs
                 )
-                return SecretFieldValueEntity(
+                let field = SecretFieldValueEntity(
                     id: fieldID,
                     fieldKey: fieldSnapshot.fieldKey,
                     labelSnapshot: fieldSnapshot.labelSnapshot,
@@ -904,8 +1009,11 @@ final class VaultMemoryStore {
                             namespace: "value-history|\(itemID.uuidString)|\(fieldID.uuidString)"
                         )
                         : [],
+                    unknownMembers: fieldSnapshot.unknownMembers,
                     item: item
                 )
+                field.kindRawValue = fieldSnapshot.kindRawValue
+                return field
             }.sorted {
                 if $0.sortOrder != $1.sortOrder { return $0.sortOrder < $1.sortOrder }
                 return $0.id.uuidString < $1.id.uuidString
@@ -938,6 +1046,7 @@ final class VaultMemoryStore {
             namespace: "master-password-history"
         )
         sharing = snapshot.sharing
+        unknownMembers = snapshot.unknownMembers
 
         for workspace in workspaces {
             workspace.items = items
@@ -1001,7 +1110,12 @@ final class VaultMemoryStore {
                 let value = indexed.element
                 let id = uniqueID(preferred: value.id, namespace: namespace, seen: &seen)
                 guard id != value.id else { return value }
-                return SecretValueVersion(id: id, value: value.value, replacedAt: value.replacedAt)
+                return SecretValueVersion(
+                    id: id,
+                    value: value.value,
+                    replacedAt: value.replacedAt,
+                    unknownMembers: value.unknownMembers
+                )
             }
     }
 

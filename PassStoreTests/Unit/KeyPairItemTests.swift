@@ -151,8 +151,10 @@ struct KeyPairItemTests {
         #expect(item.template == nil)
         #expect(item.fields.first?.plainValue == "not-a-real-key")
         #expect(item.fields.first?.isSensitive == true)
-        // Saved again, the type is written as generic: the type is lost, the key is not.
-        #expect(store.makeSnapshot().items.first?.typeRawValue == "generic")
+        // Saved again, the type is kept, so the newer build still finds its item (vault format
+        // v2, §6). This build shows it as generic and does not let the editor overwrite it.
+        #expect(store.makeSnapshot().items.first?.typeRawValue == "someFutureType")
+        #expect(item.hasUnsupportedContent)
     }
 
     // MARK: - Generation fills the fields

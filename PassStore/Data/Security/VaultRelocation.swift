@@ -77,6 +77,8 @@ final class VaultRelocationService {
     func moveVault(to folder: URL) throws {
         guard let relocatable else { throw VaultCryptoError.vaultLocked }
         guard sessionManager.lockState == .unlocked else { throw VaultCryptoError.vaultLocked }
+        // The move ends with a save in the new home, which a read-only session cannot make.
+        try sessionManager.requireWritableSession()
         try requireNoVaultFiles(in: folder)
 
         let origin = relocatable.currentDirectory
@@ -116,6 +118,7 @@ final class VaultRelocationService {
             return
         }
         guard sessionManager.lockState == .unlocked else { throw VaultCryptoError.vaultLocked }
+        try sessionManager.requireWritableSession()
         try requireNoVaultFiles(in: target)
 
         sessionManager.flushPendingWrites()

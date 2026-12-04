@@ -1129,6 +1129,16 @@ final class VaultViewModel {
         let sources = itemIDs.compactMap { id in items.first { $0.id == id } }
         guard let first = sources.first,
               let workspaceID = first.workspace?.id else { return }
+        // A copy is built from a draft, which can only hold what this build knows: an item from a
+        // newer PassStore would arrive as a generic one without its unknown data. Refused like
+        // Duplicate, before the sheet offers anything.
+        guard !sources.contains(where: \.hasUnsupportedContent) else {
+            presentFailure(
+                "Couldn’t Copy",
+                message: VaultCryptoError.unsupportedRecordIsReadOnly.localizedDescription
+            )
+            return
+        }
 
         let currentKeys = Set(sources.map { WorkspaceEnvironment.matchKey(for: $0.environmentValue.title) })
         var options = offeredEnvironments(inWorkspace: workspaceID).map(\.environmentValue)
@@ -1238,6 +1248,11 @@ final class VaultViewModel {
             try container.memoryStore.performTransaction {
                 for id in plan.sourceIDs {
                     guard let source = items.first(where: { $0.id == id }) else { continue }
+                    // Also checked when the plan is built; the copy goes through `saveItem` as a
+                    // new item, so the repository's read-only check never sees the source.
+                    guard !source.hasUnsupportedContent else {
+                        throw VaultCryptoError.unsupportedRecordIsReadOnly
+                    }
                     let draft = makeCopyDraft(from: source, plan: plan)
                     let saved = try container.itemRepository.saveItem(draft)
                     created.append(saved.id)
@@ -4680,6 +4695,7 @@ final class VaultViewModel {
                     || (sameID.name.hasPrefix("\(incoming.name) (imported")
                         && Self.isSameWorkspaceBody(sameID, incoming)) {
                     workspaceRemap[incoming.id] = sameID.id
+                    Self.adoptUnknownMembers(of: incoming, intoWorkspaceWithID: sameID.id, in: &merged)
                     continue
                 }
                 var attempt = 0
@@ -4691,6 +4707,7 @@ final class VaultViewModel {
                 while let occupied = merged.workspaces.first(where: { $0.id == importedID }) {
                     if Self.isSameWorkspaceBody(occupied, incoming) {
                         workspaceRemap[incoming.id] = occupied.id
+                        Self.adoptUnknownMembers(of: incoming, intoWorkspaceWithID: occupied.id, in: &merged)
                         break
                     }
                     attempt += 1
@@ -4741,6 +4758,7 @@ final class VaultViewModel {
                     || (sameID.name.hasPrefix("\(incoming.name) (imported")
                         && Self.isSameTemplateBody(sameID, incoming)) {
                     templateRemap[incoming.id] = sameID.id
+                    Self.adoptUnknownMembers(of: incoming, intoTemplateWithID: sameID.id, in: &merged)
                     continue
                 }
                 var attempt = 0
@@ -4752,6 +4770,7 @@ final class VaultViewModel {
                 while let occupied = merged.customTemplates.first(where: { $0.id == importedID }) {
                     if Self.isSameTemplateBody(occupied, incoming) {
                         templateRemap[incoming.id] = occupied.id
+                        Self.adoptUnknownMembers(of: incoming, intoTemplateWithID: occupied.id, in: &merged)
                         break
                     }
                     attempt += 1
@@ -4828,6 +4847,10 @@ final class VaultViewModel {
             added += 1
         }
 
+        // Top-level members a newer PassStore wrote: added where this vault has none, never
+        // overwritten, like everything else a merge brings in.
+        merged.unknownMembers.merge(snapshot.unknownMembers) { local, _ in local }
+
         // The backup's master-password history belongs to its export password, not this
         // vault's credential. `merged` started from the current snapshot, so it stays local.
         try container.memoryStore.replaceContents(with: merged)
@@ -4860,7 +4883,8 @@ final class VaultViewModel {
             changeHistory: item.changeHistory,
             ignoredHealthIssues: item.ignoredHealthIssues,
             linkedFile: item.linkedFile,
-            envLayout: item.envLayout
+            envLayout: item.envLayout,
+            unknownMembers: item.unknownMembers
         )
     }
 
@@ -4881,7 +4905,8 @@ final class VaultViewModel {
             createdAt: workspace.createdAt,
             updatedAt: workspace.updatedAt,
             sortOrder: workspace.sortOrder,
-            environments: workspace.environments
+            environments: workspace.environments,
+            unknownMembers: workspace.unknownMembers
         )
     }
 
@@ -4900,6 +4925,37 @@ final class VaultViewModel {
             && lhs.notes == rhs.notes
             && lhs.isArchived == rhs.isArchived
             && lhs.sortOrder == rhs.sortOrder
+    }
+
+    /// Members a newer PassStore wrote on a workspace the merge matched to a local one: added
+    /// where the local workspace has none, never overwritten — the rule for the vault's top level.
+    ///
+    /// They are not part of a workspace's identity, any more than its declared environments: a
+    /// backup written by a newer build would otherwise turn every workspace into an "(imported)"
+    /// copy and move every item into it as a conflict. Items differ on purpose (their unknown
+    /// members are content, so different data arrives as a conflict copy).
+    private static func adoptUnknownMembers(
+        of incoming: WorkspaceSnapshot,
+        intoWorkspaceWithID id: UUID,
+        in merged: inout VaultSnapshot
+    ) {
+        guard !incoming.unknownMembers.isEmpty,
+              let index = merged.workspaces.firstIndex(where: { $0.id == id }) else { return }
+        let local = merged.workspaces[index]
+        merged.workspaces[index] = WorkspaceSnapshot(
+            id: local.id,
+            name: local.name,
+            icon: local.icon,
+            colorHex: local.colorHex,
+            notes: local.notes,
+            isArchived: local.isArchived,
+            createdAt: local.createdAt,
+            updatedAt: local.updatedAt,
+            sortOrder: local.sortOrder,
+            environments: local.environments,
+            linkedFolder: local.linkedFolder,
+            unknownMembers: local.unknownMembers.merging(incoming.unknownMembers) { local, _ in local }
+        )
     }
 
     private static func availableImportedName(for base: String, among existingNames: [String]) -> String {
@@ -4955,6 +5011,7 @@ final class VaultViewModel {
             && lhs.linkedFile == rhs.linkedFile
             && lhs.ignoredHealthIssues == rhs.ignoredHealthIssues
             && lhs.changeHistory == rhs.changeHistory
+            && lhs.unknownMembers == rhs.unknownMembers
             && Self.isSameFields(lhs.fields, rhs.fields)
     }
 
@@ -4970,6 +5027,7 @@ final class VaultViewModel {
                 && left.sortOrder == right.sortOrder
                 && left.plainValue == right.plainValue
                 && left.previousValues == right.previousValues
+                && left.unknownMembers == right.unknownMembers
         }
     }
 
@@ -5016,6 +5074,45 @@ final class VaultViewModel {
         }
     }
 
+    /// The template counterpart of `adoptUnknownMembers(of:intoWorkspaceWithID:in:)`, on the
+    /// template and on each field definition. Only called once `isSameTemplateBody` matched the
+    /// two, so the definitions pair up in the order that comparison used.
+    private static func adoptUnknownMembers(
+        of incoming: TemplateSnapshot,
+        intoTemplateWithID id: UUID,
+        in merged: inout VaultSnapshot
+    ) {
+        guard let index = merged.customTemplates.firstIndex(where: { $0.id == id }) else { return }
+        let local = merged.customTemplates[index]
+        let incomingDefinitions = incoming.fieldDefinitions.sorted(by: templateFieldSnapshotPrecedes)
+        guard !incoming.unknownMembers.isEmpty || incomingDefinitions.contains(where: { !$0.unknownMembers.isEmpty }),
+              incomingDefinitions.count == local.fieldDefinitions.count else { return }
+        var incomingMembersByLocalID: [UUID: [String: JSONValue]] = [:]
+        for (localDefinition, incomingDefinition) in zip(
+            local.fieldDefinitions.sorted(by: templateFieldSnapshotPrecedes),
+            incomingDefinitions
+        ) {
+            incomingMembersByLocalID[localDefinition.id] = incomingDefinition.unknownMembers
+        }
+        var adopted = TemplateSnapshot(
+            id: local.id,
+            itemTypeRawValue: local.itemTypeRawValue,
+            name: local.name,
+            createdAt: local.createdAt,
+            updatedAt: local.updatedAt,
+            fieldDefinitions: local.fieldDefinitions.map { definition in
+                var definition = definition
+                if let incomingMembers = incomingMembersByLocalID[definition.id] {
+                    definition.unknownMembers.merge(incomingMembers) { local, _ in local }
+                }
+                return definition
+            },
+            unknownMembers: local.unknownMembers
+        )
+        adopted.unknownMembers.merge(incoming.unknownMembers) { local, _ in local }
+        merged.customTemplates[index] = adopted
+    }
+
     private static func templateFieldSnapshotPrecedes(_ lhs: TemplateFieldSnapshot, _ rhs: TemplateFieldSnapshot) -> Bool {
         if lhs.sortOrder != rhs.sortOrder { return lhs.sortOrder < rhs.sortOrder }
         if lhs.key != rhs.key { return lhs.key < rhs.key }
@@ -5034,7 +5131,8 @@ final class VaultViewModel {
             name: name,
             createdAt: template.createdAt,
             updatedAt: template.updatedAt,
-            fieldDefinitions: template.fieldDefinitions
+            fieldDefinitions: template.fieldDefinitions,
+            unknownMembers: template.unknownMembers
         )
     }
 

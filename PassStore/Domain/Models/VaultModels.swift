@@ -21,6 +21,8 @@ final class WorkspaceEntity: Identifiable, Hashable {
     var environments: [WorkspaceEnvironment]
     /// The folder on disk this workspace belongs to, once the owner has linked one.
     var linkedFolder: LinkedFolderReference?
+    /// Members a newer PassStore wrote on this record. Carried to the snapshot unchanged.
+    var unknownMembers: [String: JSONValue]
 
     init(
         id: UUID = UUID(),
@@ -34,7 +36,8 @@ final class WorkspaceEntity: Identifiable, Hashable {
         sortOrder: Int = 0,
         items: [SecretItemEntity] = [],
         environments: [WorkspaceEnvironment] = [],
-        linkedFolder: LinkedFolderReference? = nil
+        linkedFolder: LinkedFolderReference? = nil,
+        unknownMembers: [String: JSONValue] = [:]
     ) {
         self.id = id
         self.name = name
@@ -48,6 +51,7 @@ final class WorkspaceEntity: Identifiable, Hashable {
         self.items = items
         self.environments = environments
         self.linkedFolder = linkedFolder
+        self.unknownMembers = unknownMembers
     }
 
     static func == (lhs: WorkspaceEntity, rhs: WorkspaceEntity) -> Bool {
@@ -96,6 +100,8 @@ final class SecretItemEntity: Identifiable, Hashable {
     /// The shape of the `.env` this item holds — comments, ordering, blank lines, quoting — with
     /// no values in it. Nil for items that were never imported from one.
     var envLayout: EnvDocumentLayout?
+    /// Members a newer PassStore wrote on this record. Carried to the snapshot unchanged.
+    var unknownMembers: [String: JSONValue]
 
     init(
         id: UUID = UUID(),
@@ -117,7 +123,8 @@ final class SecretItemEntity: Identifiable, Hashable {
         changeHistory: [SecretItemChangeEntry] = [],
         ignoredHealthIssues: [IgnoredHealthIssue] = [],
         linkedFile: LinkedFileReference? = nil,
-        envLayout: EnvDocumentLayout? = nil
+        envLayout: EnvDocumentLayout? = nil,
+        unknownMembers: [String: JSONValue] = [:]
     ) {
         self.id = id
         self.title = title
@@ -140,6 +147,7 @@ final class SecretItemEntity: Identifiable, Hashable {
         self.ignoredHealthIssues = ignoredHealthIssues
         self.linkedFile = linkedFile
         self.envLayout = envLayout
+        self.unknownMembers = unknownMembers
     }
 
     static func == (lhs: SecretItemEntity, rhs: SecretItemEntity) -> Bool {
@@ -170,6 +178,8 @@ final class SecretFieldValueEntity: Identifiable, Hashable {
     /// the same encrypted envelope as everything else and is capped by
     /// `SecretItemRepository.valueHistoryLimit`; the owner can switch it off or purge it.
     var previousValues: [SecretValueVersion]
+    /// Members a newer PassStore wrote on this record. Carried to the snapshot unchanged.
+    var unknownMembers: [String: JSONValue]
     weak var item: SecretItemEntity?
 
     init(
@@ -184,6 +194,7 @@ final class SecretFieldValueEntity: Identifiable, Hashable {
         secretReference: String? = nil,
         plainValue: String = "",
         previousValues: [SecretValueVersion] = [],
+        unknownMembers: [String: JSONValue] = [:],
         item: SecretItemEntity? = nil
     ) {
         self.id = id
@@ -197,6 +208,7 @@ final class SecretFieldValueEntity: Identifiable, Hashable {
         self.secretReference = secretReference
         self.plainValue = plainValue
         self.previousValues = previousValues
+        self.unknownMembers = unknownMembers
         self.item = item
     }
 
@@ -218,6 +230,8 @@ final class SecretFieldTemplateEntity: Identifiable, Hashable {
     var createdAt: Date
     var updatedAt: Date
     var fieldDefinitions: [SecretFieldDefinitionEntity]
+    /// Members a newer PassStore wrote on this record. Carried to the snapshot unchanged.
+    var unknownMembers: [String: JSONValue]
 
     init(
         id: UUID = UUID(),
@@ -226,7 +240,8 @@ final class SecretFieldTemplateEntity: Identifiable, Hashable {
         isBuiltIn: Bool,
         createdAt: Date = .now,
         updatedAt: Date = .now,
-        fieldDefinitions: [SecretFieldDefinitionEntity] = []
+        fieldDefinitions: [SecretFieldDefinitionEntity] = [],
+        unknownMembers: [String: JSONValue] = [:]
     ) {
         self.id = id
         self.itemTypeRawValue = itemType.rawValue
@@ -235,6 +250,7 @@ final class SecretFieldTemplateEntity: Identifiable, Hashable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.fieldDefinitions = fieldDefinitions
+        self.unknownMembers = unknownMembers
     }
 
     static func == (lhs: SecretFieldTemplateEntity, rhs: SecretFieldTemplateEntity) -> Bool {
@@ -256,6 +272,8 @@ final class SecretFieldDefinitionEntity: Identifiable, Hashable {
     var isCopyable: Bool
     var isMaskedByDefault: Bool
     var sortOrder: Int
+    /// Members a newer PassStore wrote on this record. Carried to the snapshot unchanged.
+    var unknownMembers: [String: JSONValue]
     weak var template: SecretFieldTemplateEntity?
 
     init(
@@ -267,6 +285,7 @@ final class SecretFieldDefinitionEntity: Identifiable, Hashable {
         isCopyable: Bool = true,
         isMaskedByDefault: Bool = false,
         sortOrder: Int = 0,
+        unknownMembers: [String: JSONValue] = [:],
         template: SecretFieldTemplateEntity? = nil
     ) {
         self.id = id
@@ -277,6 +296,7 @@ final class SecretFieldDefinitionEntity: Identifiable, Hashable {
         self.isCopyable = isCopyable
         self.isMaskedByDefault = isMaskedByDefault
         self.sortOrder = sortOrder
+        self.unknownMembers = unknownMembers
         self.template = template
     }
 
@@ -472,11 +492,20 @@ nonisolated struct SecretValueVersion: Identifiable, Codable, Hashable, Sendable
     private(set) var value: String
     /// When this value was replaced by a newer one.
     let replacedAt: Date
+    /// Members written by a newer PassStore, kept and written back unchanged.
+    private(set) var unknownMembers: [String: JSONValue]
 
-    init(id: UUID = UUID(), value: String, replacedAt: Date = .now) {
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case id, value, replacedAt
+    }
+
+    private static let knownMemberNames = UnknownMembers.names(of: CodingKeys.self)
+
+    init(id: UUID = UUID(), value: String, replacedAt: Date = .now, unknownMembers: [String: JSONValue] = [:]) {
         self.id = id
         self.value = value
         self.replacedAt = replacedAt
+        self.unknownMembers = unknownMembers
     }
 
     init(from decoder: Decoder) throws {
@@ -484,9 +513,20 @@ nonisolated struct SecretValueVersion: Identifiable, Codable, Hashable, Sendable
         id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         value = try container.decodeIfPresent(String.self, forKey: .value) ?? ""
         replacedAt = try container.decodeIfPresent(Date.self, forKey: .replacedAt) ?? .now
+        unknownMembers = try UnknownMembers.decode(from: decoder, knownNames: Self.knownMemberNames)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(value, forKey: .value)
+        try container.encode(replacedAt, forKey: .replacedAt)
+        try UnknownMembers.encode(unknownMembers, to: encoder, knownNames: Self.knownMemberNames)
     }
 
     mutating func securelyClear() {
+        // Unknown members may hold secret material too; dropping them is the best available.
+        unknownMembers = [:]
         guard !value.isEmpty else { return }
         value = String(repeating: "\0", count: value.utf8.count)
         value.removeAll(keepingCapacity: false)
@@ -976,6 +1016,15 @@ nonisolated struct VaultSnapshot: Codable, Sendable {
     /// absent and the vault encodes exactly as before — until sharing is first used. PassStore
     /// 1.4.x and earlier ignore the key and drop it the next time they save the vault.
     var sharing: VaultSharingState?
+    /// Top-level members written by a newer PassStore, kept and written back unchanged.
+    var unknownMembers: [String: JSONValue]
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case workspaces, items, customTemplates, masterPasswordHistory
+        case privateSidebarTagsOrder, privateSidebarEnvironmentsOrder, sharing
+    }
+
+    private static let knownMemberNames = UnknownMembers.names(of: CodingKeys.self)
 
     static let empty = VaultSnapshot(
         workspaces: [],
@@ -993,7 +1042,8 @@ nonisolated struct VaultSnapshot: Codable, Sendable {
         masterPasswordHistory: [MasterPasswordChangeEntry] = [],
         privateSidebarTagsOrder: [String]? = [],
         privateSidebarEnvironmentsOrder: [String]? = [],
-        sharing: VaultSharingState? = nil
+        sharing: VaultSharingState? = nil,
+        unknownMembers: [String: JSONValue] = [:]
     ) {
         self.workspaces = workspaces
         self.items = items
@@ -1002,6 +1052,7 @@ nonisolated struct VaultSnapshot: Codable, Sendable {
         self.privateSidebarTagsOrder = privateSidebarTagsOrder
         self.privateSidebarEnvironmentsOrder = privateSidebarEnvironmentsOrder
         self.sharing = sharing
+        self.unknownMembers = unknownMembers
     }
 
     init(from decoder: Decoder) throws {
@@ -1013,6 +1064,19 @@ nonisolated struct VaultSnapshot: Codable, Sendable {
         privateSidebarTagsOrder = try container.decodeIfPresent([String].self, forKey: .privateSidebarTagsOrder)
         privateSidebarEnvironmentsOrder = try container.decodeIfPresent([String].self, forKey: .privateSidebarEnvironmentsOrder)
         sharing = try container.decodeIfPresent(VaultSharingState.self, forKey: .sharing)
+        unknownMembers = try UnknownMembers.decode(from: decoder, knownNames: Self.knownMemberNames)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(workspaces, forKey: .workspaces)
+        try container.encode(items, forKey: .items)
+        try container.encode(customTemplates, forKey: .customTemplates)
+        try container.encode(masterPasswordHistory, forKey: .masterPasswordHistory)
+        try container.encodeIfPresent(privateSidebarTagsOrder, forKey: .privateSidebarTagsOrder)
+        try container.encodeIfPresent(privateSidebarEnvironmentsOrder, forKey: .privateSidebarEnvironmentsOrder)
+        try container.encodeIfPresent(sharing, forKey: .sharing)
+        try UnknownMembers.encode(unknownMembers, to: encoder, knownNames: Self.knownMemberNames)
     }
 }
 
@@ -1032,6 +1096,15 @@ nonisolated struct WorkspaceSnapshot: Codable, Sendable {
     let environments: [WorkspaceEnvironment]?
     /// Added in 1.3.0, and absent unless the owner linked a folder.
     let linkedFolder: LinkedFolderReference?
+    /// Members written by a newer PassStore, kept and written back unchanged.
+    let unknownMembers: [String: JSONValue]
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case id, name, icon, colorHex, notes, isArchived, createdAt, updatedAt, sortOrder
+        case environments, linkedFolder
+    }
+
+    private static let knownMemberNames = UnknownMembers.names(of: CodingKeys.self)
 
     init(
         id: UUID,
@@ -1044,7 +1117,8 @@ nonisolated struct WorkspaceSnapshot: Codable, Sendable {
         updatedAt: Date,
         sortOrder: Int = 0,
         environments: [WorkspaceEnvironment]? = nil,
-        linkedFolder: LinkedFolderReference? = nil
+        linkedFolder: LinkedFolderReference? = nil,
+        unknownMembers: [String: JSONValue] = [:]
     ) {
         self.id = id
         self.name = name
@@ -1057,6 +1131,7 @@ nonisolated struct WorkspaceSnapshot: Codable, Sendable {
         self.sortOrder = sortOrder
         self.environments = environments
         self.linkedFolder = linkedFolder
+        self.unknownMembers = unknownMembers
     }
 
     init(from decoder: Decoder) throws {
@@ -1072,6 +1147,23 @@ nonisolated struct WorkspaceSnapshot: Codable, Sendable {
         sortOrder = try container.decodeIfPresent(Int.self, forKey: .sortOrder) ?? 0
         environments = try container.decodeIfPresent([WorkspaceEnvironment].self, forKey: .environments)
         linkedFolder = try container.decodeIfPresent(LinkedFolderReference.self, forKey: .linkedFolder)
+        unknownMembers = try UnknownMembers.decode(from: decoder, knownNames: Self.knownMemberNames)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(icon, forKey: .icon)
+        try container.encode(colorHex, forKey: .colorHex)
+        try container.encode(notes, forKey: .notes)
+        try container.encode(isArchived, forKey: .isArchived)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(updatedAt, forKey: .updatedAt)
+        try container.encode(sortOrder, forKey: .sortOrder)
+        try container.encodeIfPresent(environments, forKey: .environments)
+        try container.encodeIfPresent(linkedFolder, forKey: .linkedFolder)
+        try UnknownMembers.encode(unknownMembers, to: encoder, knownNames: Self.knownMemberNames)
     }
 }
 
@@ -1102,6 +1194,16 @@ nonisolated struct SecretItemSnapshot: Codable, Sendable {
     let linkedFile: LinkedFileReference?
     /// Added in 1.2.1. Absent in vaults written earlier, and in items never imported from a file.
     let envLayout: EnvDocumentLayout?
+    /// Members written by a newer PassStore, kept and written back unchanged.
+    let unknownMembers: [String: JSONValue]
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case id, title, typeRawValue, environmentRawValue, customEnvironmentName, notes, tagsRawValue
+        case isFavorite, isArchived, createdAt, updatedAt, lastAccessedAt, expiresAt, deletedAt
+        case workspaceID, templateID, fields, changeHistory, ignoredHealthIssues, linkedFile, envLayout
+    }
+
+    private static let knownMemberNames = UnknownMembers.names(of: CodingKeys.self)
 
     init(
         id: UUID,
@@ -1124,7 +1226,8 @@ nonisolated struct SecretItemSnapshot: Codable, Sendable {
         changeHistory: [SecretItemChangeEntry] = [],
         ignoredHealthIssues: [IgnoredHealthIssue] = [],
         linkedFile: LinkedFileReference? = nil,
-        envLayout: EnvDocumentLayout? = nil
+        envLayout: EnvDocumentLayout? = nil,
+        unknownMembers: [String: JSONValue] = [:]
     ) {
         self.id = id
         self.title = title
@@ -1147,6 +1250,7 @@ nonisolated struct SecretItemSnapshot: Codable, Sendable {
         self.ignoredHealthIssues = ignoredHealthIssues
         self.linkedFile = linkedFile
         self.envLayout = envLayout
+        self.unknownMembers = unknownMembers
     }
 
     init(from decoder: Decoder) throws {
@@ -1172,6 +1276,33 @@ nonisolated struct SecretItemSnapshot: Codable, Sendable {
         ignoredHealthIssues = try container.decodeIfPresent([IgnoredHealthIssue].self, forKey: .ignoredHealthIssues) ?? []
         linkedFile = try container.decodeIfPresent(LinkedFileReference.self, forKey: .linkedFile)
         envLayout = try container.decodeIfPresent(EnvDocumentLayout.self, forKey: .envLayout)
+        unknownMembers = try UnknownMembers.decode(from: decoder, knownNames: Self.knownMemberNames)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(title, forKey: .title)
+        try container.encode(typeRawValue, forKey: .typeRawValue)
+        try container.encode(environmentRawValue, forKey: .environmentRawValue)
+        try container.encodeIfPresent(customEnvironmentName, forKey: .customEnvironmentName)
+        try container.encode(notes, forKey: .notes)
+        try container.encode(tagsRawValue, forKey: .tagsRawValue)
+        try container.encode(isFavorite, forKey: .isFavorite)
+        try container.encode(isArchived, forKey: .isArchived)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(updatedAt, forKey: .updatedAt)
+        try container.encodeIfPresent(lastAccessedAt, forKey: .lastAccessedAt)
+        try container.encodeIfPresent(expiresAt, forKey: .expiresAt)
+        try container.encodeIfPresent(deletedAt, forKey: .deletedAt)
+        try container.encodeIfPresent(workspaceID, forKey: .workspaceID)
+        try container.encodeIfPresent(templateID, forKey: .templateID)
+        try container.encode(fields, forKey: .fields)
+        try container.encode(changeHistory, forKey: .changeHistory)
+        try container.encode(ignoredHealthIssues, forKey: .ignoredHealthIssues)
+        try container.encodeIfPresent(linkedFile, forKey: .linkedFile)
+        try container.encodeIfPresent(envLayout, forKey: .envLayout)
+        try UnknownMembers.encode(unknownMembers, to: encoder, knownNames: Self.knownMemberNames)
     }
 }
 
@@ -1187,6 +1318,15 @@ nonisolated struct FieldValueSnapshot: Codable, Sendable {
     let plainValue: String
     /// Added in 1.2.0. Absent in vaults written earlier.
     let previousValues: [SecretValueVersion]
+    /// Members written by a newer PassStore, kept and written back unchanged.
+    let unknownMembers: [String: JSONValue]
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case id, fieldKey, labelSnapshot, kindRawValue, isSensitive, isCopyable, isMasked, sortOrder
+        case plainValue, previousValues
+    }
+
+    private static let knownMemberNames = UnknownMembers.names(of: CodingKeys.self)
 
     init(
         id: UUID,
@@ -1198,7 +1338,8 @@ nonisolated struct FieldValueSnapshot: Codable, Sendable {
         isMasked: Bool,
         sortOrder: Int,
         plainValue: String,
-        previousValues: [SecretValueVersion] = []
+        previousValues: [SecretValueVersion] = [],
+        unknownMembers: [String: JSONValue] = [:]
     ) {
         self.id = id
         self.fieldKey = fieldKey
@@ -1210,6 +1351,7 @@ nonisolated struct FieldValueSnapshot: Codable, Sendable {
         self.sortOrder = sortOrder
         self.plainValue = plainValue
         self.previousValues = previousValues
+        self.unknownMembers = unknownMembers
     }
 
     init(from decoder: Decoder) throws {
@@ -1224,6 +1366,22 @@ nonisolated struct FieldValueSnapshot: Codable, Sendable {
         sortOrder = try container.decode(Int.self, forKey: .sortOrder)
         plainValue = try container.decode(String.self, forKey: .plainValue)
         previousValues = try container.decodeIfPresent([SecretValueVersion].self, forKey: .previousValues) ?? []
+        unknownMembers = try UnknownMembers.decode(from: decoder, knownNames: Self.knownMemberNames)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(fieldKey, forKey: .fieldKey)
+        try container.encode(labelSnapshot, forKey: .labelSnapshot)
+        try container.encode(kindRawValue, forKey: .kindRawValue)
+        try container.encode(isSensitive, forKey: .isSensitive)
+        try container.encode(isCopyable, forKey: .isCopyable)
+        try container.encode(isMasked, forKey: .isMasked)
+        try container.encode(sortOrder, forKey: .sortOrder)
+        try container.encode(plainValue, forKey: .plainValue)
+        try container.encode(previousValues, forKey: .previousValues)
+        try UnknownMembers.encode(unknownMembers, to: encoder, knownNames: Self.knownMemberNames)
     }
 }
 
@@ -1234,6 +1392,39 @@ nonisolated struct TemplateSnapshot: Codable, Sendable {
     let createdAt: Date
     let updatedAt: Date
     let fieldDefinitions: [TemplateFieldSnapshot]
+    /// Members written by a newer PassStore, kept and written back unchanged.
+    var unknownMembers: [String: JSONValue] = [:]
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case id, itemTypeRawValue, name, createdAt, updatedAt, fieldDefinitions
+    }
+
+    private static let knownMemberNames = UnknownMembers.names(of: CodingKeys.self)
+}
+
+extension TemplateSnapshot {
+    // In an extension so the memberwise initialiser stays available.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        itemTypeRawValue = try container.decode(String.self, forKey: .itemTypeRawValue)
+        name = try container.decode(String.self, forKey: .name)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        fieldDefinitions = try container.decode([TemplateFieldSnapshot].self, forKey: .fieldDefinitions)
+        unknownMembers = try UnknownMembers.decode(from: decoder, knownNames: Self.knownMemberNames)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(itemTypeRawValue, forKey: .itemTypeRawValue)
+        try container.encode(name, forKey: .name)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(updatedAt, forKey: .updatedAt)
+        try container.encode(fieldDefinitions, forKey: .fieldDefinitions)
+        try UnknownMembers.encode(unknownMembers, to: encoder, knownNames: Self.knownMemberNames)
+    }
 }
 
 nonisolated struct TemplateFieldSnapshot: Codable, Sendable {
@@ -1245,6 +1436,43 @@ nonisolated struct TemplateFieldSnapshot: Codable, Sendable {
     let isCopyable: Bool
     let isMaskedByDefault: Bool
     let sortOrder: Int
+    /// Members written by a newer PassStore, kept and written back unchanged.
+    var unknownMembers: [String: JSONValue] = [:]
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case id, key, label, kindRawValue, isSensitive, isCopyable, isMaskedByDefault, sortOrder
+    }
+
+    private static let knownMemberNames = UnknownMembers.names(of: CodingKeys.self)
+}
+
+extension TemplateFieldSnapshot {
+    // In an extension so the memberwise initialiser stays available.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        key = try container.decode(String.self, forKey: .key)
+        label = try container.decode(String.self, forKey: .label)
+        kindRawValue = try container.decode(String.self, forKey: .kindRawValue)
+        isSensitive = try container.decode(Bool.self, forKey: .isSensitive)
+        isCopyable = try container.decode(Bool.self, forKey: .isCopyable)
+        isMaskedByDefault = try container.decode(Bool.self, forKey: .isMaskedByDefault)
+        sortOrder = try container.decode(Int.self, forKey: .sortOrder)
+        unknownMembers = try UnknownMembers.decode(from: decoder, knownNames: Self.knownMemberNames)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(key, forKey: .key)
+        try container.encode(label, forKey: .label)
+        try container.encode(kindRawValue, forKey: .kindRawValue)
+        try container.encode(isSensitive, forKey: .isSensitive)
+        try container.encode(isCopyable, forKey: .isCopyable)
+        try container.encode(isMaskedByDefault, forKey: .isMaskedByDefault)
+        try container.encode(sortOrder, forKey: .sortOrder)
+        try UnknownMembers.encode(unknownMembers, to: encoder, knownNames: Self.knownMemberNames)
+    }
 }
 
 // MARK: - Vault health audit
@@ -1518,6 +1746,28 @@ nonisolated enum SecretItemExpiryState: Equatable, Sendable {
     }
 }
 
+// MARK: - Records from a newer PassStore
+
+extension SecretItemEntity {
+    /// True when a newer PassStore wrote this item with a type, environment or field kind this
+    /// build does not know. The raw values are kept, so the item is shown but not edited here:
+    /// saving it through the editor would replace them with `.generic`, `.dev` or `.text`.
+    var hasUnsupportedContent: Bool {
+        SecretItemType(rawValue: typeRawValue) == nil
+            || EnvironmentKind(rawValue: environmentRawValue) == nil
+            || fields.contains { FieldKind(rawValue: $0.kindRawValue) == nil }
+    }
+}
+
+extension SecretFieldTemplateEntity {
+    /// True when a newer PassStore wrote this template with an item type or field kind this
+    /// build does not know. Read-only here for the same reason as an item.
+    var hasUnsupportedContent: Bool {
+        SecretItemType(rawValue: itemTypeRawValue) == nil
+            || fieldDefinitions.contains { FieldKind(rawValue: $0.kindRawValue) == nil }
+    }
+}
+
 extension SecretFieldValueEntity {
     var kind: FieldKind {
         get { FieldKind(rawValue: kindRawValue) ?? .text }
@@ -1537,4 +1787,17 @@ extension SecretFieldDefinitionEntity {
         get { FieldKind(rawValue: kindRawValue) ?? .text }
         set { kindRawValue = newValue.rawValue }
     }
+}
+
+// MARK: - Session access
+
+/// Whether an unlocked session may write the vault.
+///
+/// A vault in format v2 lists the features it uses. One this build does not know may say that an
+/// unaware app can read but must not write (level 1), and the session then opens read-only:
+/// everything is visible and nothing is saved. Vault format 1 always opens read-write.
+nonisolated enum VaultSessionAccess: Equatable, Sendable {
+    case readWrite
+    /// `featureName` and `minimumAppVersion` come from the feature that forbids writing.
+    case readOnly(featureName: String, minimumAppVersion: String)
 }

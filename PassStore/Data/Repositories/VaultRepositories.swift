@@ -144,6 +144,9 @@ final class TemplateRepository: TemplateRepositoryProtocol {
     private func saveTemplateMutation(_ draft: TemplateDraft, isBuiltIn: Bool) throws -> SecretFieldTemplateEntity {
         try store.requireUnlocked()
         let existingCustom = draft.id.flatMap { id in store.customTemplates.first(where: { $0.id == id }) }
+        if existingCustom?.hasUnsupportedContent == true {
+            throw VaultCryptoError.unsupportedRecordIsReadOnly
+        }
         let requestedID = draft.id ?? UUID()
         let templateID = existingCustom == nil
             && store.allTemplates.contains(where: { $0.id == requestedID })
@@ -331,6 +334,9 @@ final class SecretItemRepository: SecretItemRepositoryProtocol {
         let isNewItem: Bool
         if let id = draft.id,
            let existing = store.items.first(where: { $0.id == id }) {
+            guard !existing.hasUnsupportedContent else {
+                throw VaultCryptoError.unsupportedRecordIsReadOnly
+            }
             item = existing
             isNewItem = false
         } else {
@@ -763,6 +769,8 @@ final class SecretItemRepository: SecretItemRepositoryProtocol {
     /// list with ⌥↓. The timestamp is worth keeping, but not at that price.
     func recordItemAccess(_ item: SecretItemEntity) throws {
         try store.requireUnlocked()
+        // A read-only session could never save the stamp, and memory must keep matching the file.
+        guard !store.isReadOnly else { return }
         guard let storedItem = store.items.first(where: { $0.id == item.id }) else { return }
         storedItem.lastAccessedAt = .now
         store.persistSoon()
@@ -781,6 +789,16 @@ final class SecretItemRepository: SecretItemRepositoryProtocol {
 
     @discardableResult
     func duplicateItem(_ item: SecretItemEntity) throws -> SecretItemEntity {
+        try store.performTransaction {
+            try duplicateItemMutation(item)
+        }
+    }
+
+    private func duplicateItemMutation(_ item: SecretItemEntity) throws -> SecretItemEntity {
+        // The draft below can only express what this build knows; a copy would lose the rest.
+        guard !item.hasUnsupportedContent else {
+            throw VaultCryptoError.unsupportedRecordIsReadOnly
+        }
         let resolved = try resolveFields(for: item)
         let duplicateDraft = SecretItemDraft(
             id: nil,
@@ -810,7 +828,17 @@ final class SecretItemRepository: SecretItemRepositoryProtocol {
             // `.env`: it should copy out looking like one.
             envLayout: item.envLayout
         )
-        return try saveItem(duplicateDraft)
+        let duplicate = try saveItemMutation(duplicateDraft)
+        // Members a newer PassStore wrote travel with the copy, as everything else does. Fields
+        // are matched by key, which `withUniqueKeys` keeps for every field of a stored item.
+        duplicate.unknownMembers = item.unknownMembers
+        let sourceFields = Dictionary(item.fields.map { ($0.fieldKey, $0) }, uniquingKeysWith: { first, _ in first })
+        for field in duplicate.fields {
+            if let source = sourceFields[field.fieldKey] {
+                field.unknownMembers = source.unknownMembers
+            }
+        }
+        return duplicate
     }
 
     /// How long the trash keeps something before emptying itself.
