@@ -54,7 +54,8 @@ final class AppContainer {
             vaultStore: activeVaultStore,
             keyStore: activeKeyStore,
             memoryStore: memoryStore,
-            installIdentifier: locationStore.installIdentifier
+            installIdentifier: locationStore.installIdentifier,
+            formatV2Policy: Self.formatV2Policy(inMemory: inMemory)
         )
         self.sessionManager = sessionManager
         self.relocation = VaultRelocationService(
@@ -97,6 +98,16 @@ final class AppContainer {
         terminalAccess.shutdown()
         memoryStore.flushPendingPersist()
         clipboard.resetSessionState()
+    }
+
+    /// Format 2 key derivation: production costs, except for the cheap KDF that previews and
+    /// tests use (`inMemory`), which only debug builds have.
+    private static func formatV2Policy(inMemory: Bool) -> VaultFormatV2.KDFPolicy {
+        #if DEBUG
+        inMemory ? .testing() : .production
+        #else
+        .production
+        #endif
     }
 
     static let live = AppContainer()

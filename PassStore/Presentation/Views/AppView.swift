@@ -201,19 +201,9 @@ struct AppView: View {
         } message: {
             Text(viewModel.alertMessage ?? "")
         }
-        // A vault in a synced folder can be open on two Macs. Whichever saves second lands here,
-        // and gets to say which version survives — rather than finding out afterwards that it did
-        // not.
-        .alert("This vault changed somewhere else", isPresented: Binding(
-            get: { viewModel.hasForeignVaultChange },
-            set: { if !$0 { viewModel.dismissForeignVaultChangeNotice() } }
-        )) {
-            Button("Keep My Version") { viewModel.overwriteVaultOnDisk() }
-            Button("Use the Other Version", role: .destructive) { viewModel.reloadVaultFromDisk() }
-            Button("Decide Later", role: .cancel) { viewModel.dismissForeignVaultChangeNotice() }
-        } message: {
-            Text("Another copy of PassStore wrote this vault after you unlocked it. Keeping your version replaces theirs; using theirs discards the changes you have made since unlocking.")
-        }
+        // A vault in a synced folder can be open on two Macs, and a format 2 vault can have gone
+        // or changed key: see `VaultFileAlerts`. Kept out of this chain so it type-checks in time.
+        .modifier(VaultFileAlerts(viewModel: viewModel, perform: perform))
         .confirmationDialog(
             viewModel.workspacePendingDeletion.map { "Delete “\($0.name)”?" } ?? "Delete workspace?",
             isPresented: Binding(
@@ -252,6 +242,33 @@ struct AppView: View {
 
     private var isVaultLocked: Bool {
         viewModel.container.sessionManager.lockState != .unlocked
+    }
+
+    /// A vault alert button. The default one gets `.defaultAction`, which SwiftUI alerts on macOS
+    /// use for Return, so it does not depend on how the roles happen to be ordered.
+    @ViewBuilder
+    fileprivate static func alertButton(_ action: VaultAlertAction, perform: @escaping () -> Void) -> some View {
+        let role: ButtonRole? = switch action.role {
+        case .plain: nil
+        case .destructive: .destructive
+        case .cancel: .cancel
+        }
+        if action.isDefault {
+            Button(action.title, role: role, action: perform).keyboardShortcut(.defaultAction)
+        } else {
+            Button(action.title, role: role, action: perform)
+        }
+    }
+
+    private func perform(_ action: VaultAlertAction.Kind) {
+        switch action {
+        case .keepMyVersion, .saveAgain: viewModel.overwriteVaultOnDisk()
+        case .useOtherVersion: viewModel.reloadVaultFromDisk()
+        case .lock: viewModel.lockAfterForeignVaultChange()
+        case .decideLater: viewModel.dismissForeignVaultChangeNotice()
+        case .useThisVersion: viewModel.useOfferedVaultVersion()
+        case .decline: viewModel.declineOfferedVaultVersion()
+        }
     }
 
     @ViewBuilder
@@ -3814,7 +3831,8 @@ private struct LockedVaultOverlay: View {
 
             LockedVaultView(
                 sessionManager: viewModel.container.sessionManager,
-                settings: viewModel.container.settings
+                settings: viewModel.container.settings,
+                chooseAnotherFolder: { viewModel.openVaultInChosenFolder() }
             )
             .vaultHeroContent()
         }
@@ -3824,6 +3842,8 @@ private struct LockedVaultOverlay: View {
 private struct LockedVaultView: View {
     @Bindable var sessionManager: VaultSessionManager
     @Bindable var settings: AppSettingsStore
+    /// P5's way out: open the vault in another folder.
+    let chooseAnotherFolder: () -> Void
 
     @State private var password = ""
     @State private var isConfirmingReset = false
@@ -3835,6 +3855,11 @@ private struct LockedVaultView: View {
     @Environment(\.controlActiveState) private var controlActiveState
 
     private var isSetup: Bool { sessionManager.lockState == .setupRequired }
+
+    /// P5: the folder says the vault was upgraded, but its data file is not there (yet).
+    private var isDataFileMissing: Bool {
+        sessionManager.lockState == .locked && sessionManager.isFormatV2DataFileMissing
+    }
 
     private var showTouchIDBadge: Bool {
         sessionManager.lockState == .locked
@@ -3864,7 +3889,7 @@ private struct LockedVaultView: View {
                     .vaultHeroField(isFocused: isPasswordFocused)
                     .frame(width: 300)
                     .focused($isPasswordFocused)
-                    .disabled(sessionManager.isBusy)
+                    .disabled(sessionManager.isBusy || isDataFileMissing)
                     .onSubmit { submit() }
                     .accessibilityLabel(isSetup ? "New master password" : "Master password")
                     .accessibilityIdentifier("lock-password-field")
@@ -3959,7 +3984,10 @@ private struct LockedVaultView: View {
             }
             .frame(maxWidth: .infinity)
             .accessibilityIdentifier("lock-busy")
-        } else if let message = sessionManager.lastErrorMessage, !message.isEmpty {
+        } else if let message = isDataFileMissing
+                    ? VaultCryptoError.vaultDataFileMissing.localizedDescription
+                    : sessionManager.lastErrorMessage,
+                  !message.isEmpty {
             Text(message)
                 .foregroundStyle(.red)
                 .font(.vaultFootnote)
@@ -3974,7 +4002,24 @@ private struct LockedVaultView: View {
         }
     }
 
+    @ViewBuilder
     private var actions: some View {
+        if isDataFileMissing {
+            HStack(spacing: VaultSpacing.m) {
+                Button("Try Again") { sessionManager.recheckVaultFolder() }
+                    .buttonStyle(VaultButtonStyle(.primary))
+                    .keyboardShortcut(.defaultAction)
+                    .accessibilityIdentifier("lock-data-missing-retry")
+                Button("Choose Another Folder…") { chooseAnotherFolder() }
+                    .buttonStyle(VaultButtonStyle(.secondary))
+                    .accessibilityIdentifier("lock-data-missing-choose-folder")
+            }
+        } else {
+            unlockActions
+        }
+    }
+
+    private var unlockActions: some View {
         HStack(spacing: VaultSpacing.m) {
             // The default action and the visually prominent button are the same button now.
             // They used to be different ones, so Return did not do what the UI implied.
@@ -4066,4 +4111,48 @@ private func uiIdentifierSlug(_ value: String) -> String {
         .replacingOccurrences(of: "[^a-zA-Z0-9]+", with: "-", options: .regularExpression)
         .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
         .lowercased()
+}
+
+/// The alerts about the vault file itself: saved somewhere else, gone, changed key (design §5.3),
+/// or an older or parallel version to decide on (§5.2).
+private struct VaultFileAlerts: ViewModifier {
+    @Bindable var viewModel: VaultViewModel
+    let perform: (VaultAlertAction.Kind) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            // A vault in a synced folder can be open on two Macs. Whichever saves second lands here,
+            // and gets to say which version survives — rather than finding out afterwards that it did
+            // not. A format 2 vault can also have gone, or changed key (design §5.3).
+            .alert(
+                viewModel.foreignVaultChange?.title ?? VaultForeignChange.changedElsewhere.title,
+                isPresented: Binding(
+                    get: { viewModel.hasForeignVaultChange },
+                    set: { if !$0 { viewModel.dismissForeignVaultChangeNotice() } }
+                ),
+                presenting: viewModel.foreignVaultChange
+            ) { change in
+                ForEach(change.actions, id: \.kind) { action in
+                    AppView.alertButton(action) { perform(action.kind) }
+                }
+            } message: { change in
+                Text(change.message)
+            }
+            // §5.2: a version older than, or parallel to, the one this Mac opened last. On the lock
+            // screen, or after "Use the Other Version". Declining is the default.
+            .alert(
+                viewModel.vaultVersionDecision?.title ?? "",
+                isPresented: Binding(
+                    get: { viewModel.vaultVersionDecision != nil },
+                    set: { if !$0 { viewModel.declineOfferedVaultVersion() } }
+                ),
+                presenting: viewModel.vaultVersionDecision
+            ) { decision in
+                ForEach(decision.actions, id: \.kind) { action in
+                    AppView.alertButton(action) { perform(action.kind) }
+                }
+            } message: { decision in
+                Text(decision.message)
+            }
+    }
 }

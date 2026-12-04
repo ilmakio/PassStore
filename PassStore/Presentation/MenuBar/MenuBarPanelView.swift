@@ -67,7 +67,11 @@ struct MenuBarPanelView: View {
             // Unlocking used to require finding and opening the main window first, even when the
             // Mac could do it with a fingerprint.
             Button {
-                Task { await viewModel.unlockWithBiometrics() }
+                Task {
+                    await viewModel.unlockWithBiometrics()
+                    // An older copy of the vault is the owner's call, asked in the main window.
+                    if viewModel.isWaitingForVersionDecision { openMainWindow() }
+                }
             } label: {
                 Label("Unlock with Touch ID", systemImage: "touchid")
             }

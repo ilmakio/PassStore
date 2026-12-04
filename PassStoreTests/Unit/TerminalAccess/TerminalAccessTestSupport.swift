@@ -358,13 +358,23 @@ func eventually(_ condition: () -> Bool, attempts: Int = 2_000) async -> Bool {
     return condition()
 }
 
-/// Like `eventually`, for conditions that depend on work on other threads (socket I/O).
+/// Like `eventually`, for conditions that depend on work on other threads (socket I/O, XPC).
+///
+/// Gives up only once `timeout` has passed *and* this wait has had as many turns on the main
+/// actor as it gets in that time on an idle one. On a busy CI runner, other suites hold the
+/// main actor for half a minute at a time; the work being waited for (a request handler, which
+/// runs there) is held up just as long, so a wall-clock deadline alone gave up on it while it
+/// was still queued. A condition that never holds still fails, only later.
 @MainActor
 func eventuallyAcrossThreads(_ condition: () -> Bool, timeout: TimeInterval = 10) async -> Bool {
+    let interval = 0.005
+    let turns = Int(timeout / interval)
     let deadline = Date().addingTimeInterval(timeout)
-    while Date() < deadline {
+    var taken = 0
+    while Date() < deadline || taken < turns {
         if condition() { return true }
-        try? await Task.sleep(for: .milliseconds(5))
+        try? await Task.sleep(for: .seconds(interval))
+        taken += 1
     }
     return condition()
 }
