@@ -60,10 +60,9 @@ final class VaultRelocationService {
     ///
     /// The move itself has succeeded by the time this runs, so a failure here is reported as
     /// exactly that: the vault works from its new home, and an old copy needs deleting by hand.
-    private func removeDepartedCopy(from origin: URL) throws {
-        let departed = FileEncryptedVaultStore(baseDirectory: origin)
+    private func removeDepartedCopy(from origin: URL, using relocatable: RelocatableVaultStore) throws {
         do {
-            try departed.removeArtifactsFromCurrentDirectory()
+            try relocatable.removeArtifacts(in: origin)
         } catch {
             throw VaultCryptoError.previousVaultFolderNotCleared(origin.path)
         }
@@ -105,7 +104,7 @@ final class VaultRelocationService {
 
         // The move is complete and verified; the copy left behind is now a stale duplicate of a
         // vault that has moved on, which is worse than no copy at all.
-        try removeDepartedCopy(from: origin)
+        try removeDepartedCopy(from: origin, using: relocatable)
     }
 
     /// Puts the vault back in Application Support.
@@ -134,7 +133,7 @@ final class VaultRelocationService {
             throw error
         }
 
-        try removeDepartedCopy(from: origin)
+        try removeDepartedCopy(from: origin, using: relocatable)
     }
 
     // MARK: - Opening a vault that is already somewhere

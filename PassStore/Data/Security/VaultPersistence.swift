@@ -33,6 +33,14 @@ enum VaultCryptoError: LocalizedError, Equatable {
     /// The vault moved and works from its new folder, but the copy in the old one could not be
     /// deleted. Carries the old folder's path so the owner knows what to remove by hand.
     case previousVaultFolderNotCleared(String)
+    /// The undo copy of the last import could not be brought over to the new master password
+    /// (usually: no free space), so the password was not changed.
+    case rollbackCopyBlocksPasswordChange
+    /// The undo copy of the last import does not open with this vault's key — damaged, or from
+    /// another vault — so nothing was restored.
+    case rollbackCopyUnusable
+    /// The undo copy is in a format that cannot be brought over to a new password.
+    case rollbackCopyCannotBeRewritten
 
     var errorDescription: String? {
         switch self {
@@ -74,6 +82,12 @@ enum VaultCryptoError: LocalizedError, Equatable {
             "That folder does not hold a PassStore vault."
         case let .previousVaultFolderNotCleared(path):
             "Your vault was moved and works from its new folder, but its old copy in \(path) could not be deleted. Delete the vault files there yourself."
+        case .rollbackCopyBlocksPasswordChange:
+            "Your master password was not changed: the copy saved before your last import could not be updated to the new password. Free up disk space, or discard that copy in Settings, then try again."
+        case .rollbackCopyUnusable:
+            "The copy saved before your last import cannot be opened with this vault's key, so nothing was restored. Your vault is unchanged."
+        case .rollbackCopyCannotBeRewritten:
+            "The copy saved before your last import is in a format that cannot be updated to a new password."
         }
     }
 }
@@ -629,6 +643,16 @@ final class VaultMemoryStore {
         hasUnsavedDeferredChanges = false
     }
 
+    /// Takes over a write `persistSoon` still owes without performing it, and says whether one
+    /// was owed. For the lock, which encrypts that write while the key is there and performs it
+    /// only after the key is gone.
+    func takePendingPersist() -> Bool {
+        deferredPersist?.cancel()
+        deferredPersist = nil
+        defer { hasUnsavedDeferredChanges = false }
+        return hasUnsavedDeferredChanges && isUnlocked
+    }
+
     private static let deferredPersistDelay: Double = 2
 
     /// Replaces the entire vault contents with the given snapshot and persists.
@@ -1049,8 +1073,9 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
     /// The app's own container folder. Only there is a failure to keep the folder owner-only
     /// (0700) treated as a failed save; a folder the owner chose is theirs to set up.
     private let managedDirectoryURL: URL
-    /// Used to create and tighten the vault folder on save.
-    private let fileManager: FileManager
+    /// Every file operation goes through here, so tests can interrupt a write sequence after any
+    /// step and check that the folder still holds an openable vault.
+    private let fileSystem: VaultFileSystem
     private var cachedPrimaryPackage: PrimaryPackage?
 
     /// Derived rather than stored, so moving the vault is one assignment and cannot leave one
@@ -1065,16 +1090,16 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
     }
 
     init(
-        fileManager: FileManager = .default,
+        fileSystem: VaultFileSystem = PosixVaultFileSystem(),
         baseDirectory: URL? = nil,
         managedDirectory: URL? = nil,
         bundleIdentifier: String = Bundle.main.bundleIdentifier ?? "app.makio.PassStore"
     ) {
-        let containerDirectory = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let containerDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent(bundleIdentifier, isDirectory: true)
         self.directoryURL = baseDirectory ?? containerDirectory
         self.managedDirectoryURL = managedDirectory ?? containerDirectory
-        self.fileManager = fileManager
+        self.fileSystem = fileSystem
     }
 
     /// True while the vault lives in the app's own container rather than a folder the owner chose.
@@ -1110,33 +1135,27 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
     /// recoverable mistake.
     @discardableResult
     func copyArtifacts(to destination: URL) throws -> [URL] {
-        let fm = FileManager.default
-        try fm.createDirectory(
-            at: destination,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: destination.path)
+        try createDirectoryIfMissing(destination)
+        try? fileSystem.setPermissions(0o700, at: destination)
 
         var written: [URL] = []
         do {
             for artifact in artifactNames {
                 let source = directoryURL.appendingPathComponent(artifact.name, isDirectory: false)
-                guard fm.fileExists(atPath: source.path) else {
+                guard fileSystem.fileExists(at: source) else {
                     if artifact.isRequired { throw VaultCryptoError.metadataMissing }
                     continue
                 }
                 let target = destination.appendingPathComponent(artifact.name, isDirectory: false)
-                if fm.fileExists(atPath: target.path) {
-                    try fm.removeItem(at: target)
-                }
-                try fm.copyItem(at: source, to: target)
-                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+                // Each copy is written like any other vault file: a crash mid-copy leaves either
+                // no file or a whole one in the destination, never a truncated package.
+                try fileSystem.writeDurably(try readBoundedData(from: source), to: target, synchronizingDirectory: false)
                 written.append(target)
             }
+            _ = try? fileSystem.synchronizeDirectory(at: destination, .full)
         } catch {
             // Leave nothing half-written behind in somebody's Dropbox folder.
-            for url in written { try? fm.removeItem(at: url) }
+            try? fileSystem.removeDurably(written)
             throw error
         }
         return written
@@ -1145,22 +1164,37 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
     /// Removes the vault files from the folder the store is currently pointing at, including
     /// temporary files an interrupted write left behind — they can hold a whole vault package.
     func removeArtifactsFromCurrentDirectory() throws {
-        let urls = artifactNames.map { directoryURL.appendingPathComponent($0.name, isDirectory: false) }
-        cachedPrimaryPackage = nil
-        try removeExistingFiles(urls + leftoverTemporaryFiles())
+        try removeArtifacts(in: directoryURL)
+    }
+
+    func removeArtifacts(in directory: URL) throws {
+        if directory.standardizedFileURL == directoryURL.standardizedFileURL {
+            cachedPrimaryPackage = nil
+        }
+        let urls = artifactNames.map { directory.appendingPathComponent($0.name, isDirectory: false) }
+        try fileSystem.removeDurably(urls + leftoverTemporaryFiles(in: directory))
     }
 
     /// `.vault.*.tmp` files from writes that never reached their rename, e.g. after a crash.
-    private func leftoverTemporaryFiles() -> [URL] {
-        guard let candidates = try? FileManager.default.contentsOfDirectory(
-            at: directoryURL,
-            includingPropertiesForKeys: nil
-        ) else { return [] }
-        return candidates.filter { url in
-            let name = url.lastPathComponent
-            return name.hasPrefix(".vault.") && name.hasSuffix(".tmp")
-        }
+    ///
+    /// With `olderThan`, only files last modified at least that long ago: a fresh one may be
+    /// another PassStore's write still in progress (the same vault open on two Macs), and
+    /// removing it would make that save fail.
+    private func leftoverTemporaryFiles(in directory: URL? = nil, olderThan age: TimeInterval? = nil) -> [URL] {
+        let directory = directory ?? directoryURL
+        guard let names = try? fileSystem.contentsOfDirectory(at: directory) else { return [] }
+        return names
+            .filter { $0.hasPrefix(".vault.") && $0.hasSuffix(".tmp") }
+            .map { directory.appendingPathComponent($0, isDirectory: false) }
+            .filter { url in
+                guard let age else { return true }
+                guard let modified = fileSystem.linkStatus(at: url)?.modified else { return false }
+                return Date().timeIntervalSince(modified) >= age
+            }
     }
+
+    /// How old a temporary file must be before housekeeping treats it as a crash leftover.
+    static let staleTemporaryFileAge: TimeInterval = 10 * 60
 
     /// Points the store at another folder. The cache is dropped because it describes the old one.
     func relocate(to destination: URL) {
@@ -1169,9 +1203,8 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
     }
 
     func hasVault() -> Bool {
-        let fm = FileManager.default
-        return fm.fileExists(atPath: primaryPackageURL.path)
-            || (fm.fileExists(atPath: envelopeURL.path) && fm.fileExists(atPath: metadataURL.path))
+        fileSystem.fileExists(at: primaryPackageURL)
+            || (fileSystem.fileExists(at: envelopeURL) && fileSystem.fileExists(at: metadataURL))
     }
 
     func loadMetadata() throws -> VaultMetadata {
@@ -1197,67 +1230,293 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
     }
 
     func save(metadata: VaultMetadata, envelope: VaultEnvelope) throws {
-        let fm = fileManager
-        // Owner-only directory: rwx------ (0700)
-        try fm.createDirectory(
-            at: directoryURL,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        if isInManagedDirectory {
-            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directoryURL.path)
-        } else {
-            // A folder the owner chose (a synced folder, an external drive) may not allow its
-            // mode to be changed. Every vault file inside it is still written 0600, so failing
-            // to tighten the folder must not turn into a failed save.
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directoryURL.path)
-        }
-        // Read before the package is replaced: a save that changes the wrapped vault key (a
-        // master password change) must not leave the previous wrapper behind in the mirror.
-        let previousWrappedKey = try? loadMetadata().wrappedVaultKey
-        let changesWrappedKey = previousWrappedKey != metadata.wrappedVaultKey
-        let packageData = try JSONEncoder.vaultEncoder.encode(
-            PrimaryPackage(metadata: metadata, envelope: envelope)
-        )
-        guard packageData.count <= Self.maximumVaultFileSize else {
-            throw VaultCryptoError.vaultContentsTooLarge
-        }
-        let metadataData = try JSONEncoder.vaultEncoder.encode(metadata)
-        let envelopeData = try JSONEncoder.vaultEncoder.encode(envelope)
+        // Read before anything is replaced. Only a vault that was read successfully and wraps
+        // the key differently makes this a master password change. One that cannot be read is
+        // not written over at all: what is there may be a newer version, or a newer format,
+        // that another Mac saved — and guessing would either skip the password change's own
+        // order or clear files out on a misreading.
+        let onDisk = onDiskWrapper()
+        if case let .unreadable(error) = onDisk { throw VaultWriteNotStarted(reason: error) }
+        let changesWrapper = if case let .readable(previous) = onDisk { previous != metadata.wrappedVaultKey } else { false }
 
-        // This package is authoritative. One atomic rename means metadata (including the
-        // wrapped master key) and ciphertext can never come from different save attempts.
-        try writeOwnerOnlyAtomically(packageData, to: primaryPackageURL)
+        let packageData: Data
+        let mirror: (metadata: Data, envelope: Data)
+        do {
+            // Owner-only directory: rwx------ (0700)
+            try createDirectoryIfMissing(directoryURL)
+            if isInManagedDirectory {
+                try fileSystem.setPermissions(0o700, at: directoryURL)
+            } else {
+                // A folder the owner chose (a synced folder, an external drive) may not allow its
+                // mode to be changed. Every vault file inside it is still written 0600, so failing
+                // to tighten the folder must not turn into a failed save.
+                try? fileSystem.setPermissions(0o700, at: directoryURL)
+            }
+            packageData = try JSONEncoder.vaultEncoder.encode(
+                PrimaryPackage(metadata: metadata, envelope: envelope)
+            )
+            guard packageData.count <= Self.maximumVaultFileSize else {
+                throw VaultCryptoError.vaultContentsTooLarge
+            }
+            mirror = (
+                metadata: try JSONEncoder.vaultEncoder.encode(metadata),
+                envelope: try JSONEncoder.vaultEncoder.encode(envelope)
+            )
+        } catch {
+            // Nothing has been written yet; a password change says so, see `saveChangingWrapper`.
+            throw changesWrapper ? VaultWriteNotStarted(reason: error) : error
+        }
+
+        switch onDisk {
+        case .readable where changesWrapper:
+            try saveChangingWrapper(metadata: metadata, envelope: envelope, packageData: packageData, mirror: mirror)
+        case .readable:
+            try saveKeepingWrapper(metadata: metadata, envelope: envelope, packageData: packageData, mirror: mirror, mirrorMustMatch: false)
+        case .absent, .unreadable:
+            try saveKeepingWrapper(metadata: metadata, envelope: envelope, packageData: packageData, mirror: mirror, mirrorMustMatch: true)
+        }
+    }
+
+    private enum OnDiskWrapper {
+        case absent
+        case unreadable(Error)
+        case readable(WrappedVaultKey)
+    }
+
+    private func onDiskWrapper() -> OnDiskWrapper {
+        if cachedPrimaryPackage == nil,
+           !fileSystem.fileExists(at: primaryPackageURL),
+           !fileSystem.fileExists(at: metadataURL) {
+            return .absent
+        }
+        do {
+            return .readable(try loadMetadata().wrappedVaultKey)
+        } catch {
+            return .unreadable(error)
+        }
+    }
+
+    /// An ordinary save.
+    ///
+    /// **Commit point: the package's rename.** Its contents are flushed with a barrier first, so
+    /// they reach the medium before the new name can. The folder gets one full flush at the end,
+    /// after the mirror pair: until then a power cut leaves the previous package, which is still
+    /// a whole vault, and the mirror is a best-effort copy whose halves may come from different
+    /// saves anyway. Each full flush costs a few milliseconds whatever the size, and ordinary
+    /// saves are almost all of them.
+    private func saveKeepingWrapper(
+        metadata: VaultMetadata,
+        envelope: VaultEnvelope,
+        packageData: Data,
+        mirror: (metadata: Data, envelope: Data),
+        mirrorMustMatch: Bool
+    ) throws {
+        // One atomic rename means metadata (including the wrapped master key) and ciphertext can
+        // never come from different save attempts.
+        try writeOwnerOnlyAtomically(packageData, to: primaryPackageURL, synchronizingDirectory: false)
         cachedPrimaryPackage = PrimaryPackage(metadata: metadata, envelope: envelope)
+        defer {
+            // After the rename, never a reason to fail the save; see `writeDurably`.
+            _ = try? fileSystem.synchronizeDirectory(at: directoryURL, .full)
+        }
 
         // Keep the 1.1.1 pair as a best-effort downgrade mirror. A mirror failure must not
-        // turn an already durable package save into a reported failure or trigger rollback —
-        // with one exception: a mirror still holding a different wrapped key.
+        // turn an already written package into a reported failure or trigger rollback — with one
+        // exception: a mirror that may still hold a different wrapped key.
         do {
-            try writeOwnerOnlyAtomically(metadataData, to: metadataURL)
-            try writeOwnerOnlyAtomically(envelopeData, to: envelopeURL)
+            try writeOwnerOnlyAtomically(mirror.metadata, to: metadataURL, synchronizingDirectory: false)
+            try writeOwnerOnlyAtomically(mirror.envelope, to: envelopeURL, synchronizingDirectory: false)
         } catch {
             // The package above remains complete and is always preferred by this version. A
             // stale or half-updated mirror is worse than none, so it goes.
             try? removeExistingFiles([metadataURL, envelopeURL])
-            // After a master password change, a mirror that survived both the write and the
-            // removal would keep opening with the old password. Report it, so the caller puts
-            // the previous password back and disk never holds two passwords at once.
-            if changesWrappedKey, !compatibilityMirrorIsAbsentOrWraps(metadata.wrappedVaultKey) {
+            // A mirror that survived both the write and the removal could keep opening with
+            // another password. Report it, so the caller puts the previous state back.
+            if mirrorMustMatch, !compatibilityMirrorIsAbsentOrWraps(metadata.wrappedVaultKey) {
                 throw error
             }
         }
-        if changesWrappedKey {
-            // Interrupted writes may have left a temporary copy of an older package or mirror.
-            // Best effort: these are crash leftovers, and failing here would undo a password
-            // change that is already durable for something the next change retries.
-            try? removeExistingFiles(leftoverTemporaryFiles())
+    }
+
+    /// A save that changes the wrapped vault key: a master password change, or the write that
+    /// puts the previous password back after one failed.
+    ///
+    /// 1. **Prepare.** Every file the change needs is written to a temporary file and flushed:
+    ///    the rollback copy under the new wrapper, the rollback copy as it is now (to put back),
+    ///    the package, and the mirror pair. Nothing anyone opens has changed yet, so any failure
+    ///    — a full disk included — removes what was prepared and leaves the folder as it was. A
+    ///    rollback copy that cannot be prepared stops the change: it may be all that is left of
+    ///    the owner's data after a mistaken import, and is never traded for a new password.
+    /// 2. **Clear the way.** The mirror (holding the outgoing wrapper) is removed, and the
+    ///    rollback copy takes the new wrapper, each flushed before the next step. The copy is
+    ///    then ahead of the package — the safe direction: it opens with a password that has not
+    ///    taken effect, never with a retired one, and the next unlock puts it back in line.
+    /// 3. **Commit point: the package's rename**, right after checking that nobody else has
+    ///    written the package since it was read. Before it the vault opens with the previous
+    ///    password, after it with the new one. If the check or the rename fails, the rollback copy
+    ///    is put back from its prepared original — a rename, which needs no free space.
+    /// 4. After the commit nothing fails the save (unless the package turns out to have been
+    ///    swapped by someone else, which fails loudly). The prepared original of the rollback
+    ///    copy — the last file holding the outgoing wrapper — goes first, then the mirror comes
+    ///    back under the new wrapper (only if the commit's flush succeeded).
+    ///
+    /// Every failure before the commit throws `VaultWriteNotStarted`: nothing anyone opens has
+    /// changed (at most the best-effort mirror is gone), so there is nothing for the caller to
+    /// repair. Each ordering point is a full flush of the folder; one that fails with a real error
+    /// aborts the change, while a volume that cannot flush directories at all (some network
+    /// shares) gets the order of the calls and no more.
+    private func saveChangingWrapper(
+        metadata: VaultMetadata,
+        envelope: VaultEnvelope,
+        packageData: Data,
+        mirror: (metadata: Data, envelope: Data)
+    ) throws {
+        // Leftovers of interrupted writes can hold a whole package under the outgoing wrapper.
+        try? removeExistingFiles(leftoverTemporaryFiles(olderThan: Self.staleTemporaryFileAge))
+
+        // Prepared files not yet renamed into place; whatever is left here on the way out goes.
+        var pending: [PreparedFile] = []
+        func abandon(_ error: Error) -> Error {
+            for file in pending { fileSystem.discard(file) }
+            pending = []
+            _ = try? fileSystem.synchronizeDirectory(at: directoryURL, .full)
+            return error is VaultWriteNotStarted ? error : VaultWriteNotStarted(reason: error)
+        }
+
+        // 1. Prepare.
+        let packageOnDisk: VaultMetadata?
+        let rollback: (rewrapped: PreparedFile, original: PreparedFile)?
+        let packageFile: PreparedFile
+        var mirrorFiles: (metadata: PreparedFile, envelope: PreparedFile)?
+        do {
+            packageOnDisk = try currentPackageMetadataOnDisk()
+            rollback = try prepareRollbackCopy(for: metadata.wrappedVaultKey)
+            if let rollback { pending += [rollback.rewrapped, rollback.original] }
+            packageFile = try fileSystem.prepareTemporaryFile(packageData, for: primaryPackageURL)
+            pending.append(packageFile)
+            // The mirror is a best-effort copy: if it cannot be prepared, the change goes ahead
+            // and leaves none rather than a stale one.
+            if let metadataFile = try? fileSystem.prepareTemporaryFile(mirror.metadata, for: metadataURL) {
+                pending.append(metadataFile)
+                if let envelopeFile = try? fileSystem.prepareTemporaryFile(mirror.envelope, for: envelopeURL) {
+                    pending.append(envelopeFile)
+                    mirrorFiles = (metadataFile, envelopeFile)
+                }
+            }
+            // Everything prepared is on the medium before anything is replaced.
+            try fileSystem.synchronizeDirectory(at: directoryURL, .full)
+        } catch {
+            throw abandon(error)
+        }
+
+        // 2. Clear the way.
+        var rollbackReplaced = false
+        func putRollbackCopyBack() {
+            guard rollbackReplaced, let rollback else { return }
+            try? fileSystem.moveIntoPlace(rollback.original, at: rollbackPackageURL)
+            pending.removeAll { $0.url == rollback.original.url }
+            _ = try? fileSystem.synchronizeDirectory(at: directoryURL, .full)
+        }
+        do {
+            try removeExistingFiles([metadataURL, envelopeURL], strict: true)
+            if let rollback {
+                pending.removeAll { $0.url == rollback.rewrapped.url }
+                try fileSystem.moveIntoPlace(rollback.rewrapped, at: rollbackPackageURL)
+                rollbackReplaced = true
+                try fileSystem.synchronizeDirectory(at: directoryURL, .full)
+            }
+            // 3. Commit point. A package another writer replaced since it was read (a synced
+            // folder) is not overwritten; that is a conflict for the owner to resolve.
+            guard Self.isSameWrite(try currentPackageMetadataOnDisk(), packageOnDisk) else {
+                throw VaultCryptoError.vaultChangedElsewhere
+            }
+            pending.removeAll { $0.url == packageFile.url }
+            do {
+                try fileSystem.moveIntoPlace(packageFile, at: primaryPackageURL)
+            } catch VaultFileSystemError.replacedDuringRename(let name) {
+                // The rename happened; the destination is someone else's file. Not a failure to
+                // undo quietly: say so.
+                for file in pending { fileSystem.discard(file) }
+                throw VaultFileSystemError.replacedDuringRename(name)
+            }
+        } catch let error as VaultFileSystemError where error != .temporaryFileChanged {
+            throw error
+        } catch {
+            putRollbackCopyBack()
+            throw abandon(error)
+        }
+        cachedPrimaryPackage = PrimaryPackage(metadata: metadata, envelope: envelope)
+        // Nothing after the rename can fail the save. But the mirror may come back only once the
+        // commit is known to be on the medium: otherwise a power cut could keep the mirror under
+        // the new wrapper and lose the package that carries it. Without that certainty the change
+        // leaves no mirror, which only a 1.1.1 downgrade would miss.
+        let commitIsDurable = (try? fileSystem.synchronizeDirectory(at: directoryURL, .full)) == true
+
+        // 4. After the commit. The outgoing wrapper's last copy goes first, with one retry.
+        if let rollback {
+            pending.removeAll { $0.url == rollback.original.url }
+            fileSystem.close(rollback.original.handle)
+            if (try? fileSystem.removeItem(at: rollback.original.url)) == nil {
+                try? fileSystem.removeItem(at: rollback.original.url)
+            }
+        }
+        if commitIsDurable, let mirrorFiles {
+            pending.removeAll { $0.url == mirrorFiles.metadata.url || $0.url == mirrorFiles.envelope.url }
+            // `moveIntoPlace` closes its file either way; each file is handed over exactly once.
+            if (try? fileSystem.moveIntoPlace(mirrorFiles.metadata, at: metadataURL)) == nil {
+                fileSystem.discard(mirrorFiles.envelope)
+                try? removeExistingFiles([metadataURL, envelopeURL])
+            } else if (try? fileSystem.moveIntoPlace(mirrorFiles.envelope, at: envelopeURL)) == nil {
+                try? removeExistingFiles([metadataURL, envelopeURL])
+            }
+        }
+        for file in pending { fileSystem.discard(file) }
+        _ = try? fileSystem.synchronizeDirectory(at: directoryURL, .full)
+    }
+
+    private static func isSameWrite(_ first: VaultMetadata?, _ second: VaultMetadata?) -> Bool {
+        guard let first, let second else { return first == nil && second == nil }
+        return first.writeCounter == second.writeCounter
+            && first.lastWriterID == second.lastWriterID
+            && first.updatedAt == second.updatedAt
+            && first.wrappedVaultKey == second.wrappedVaultKey
+    }
+
+    /// The package's metadata as it is on disk now (not the cache), or nil if there is none.
+    private func currentPackageMetadataOnDisk() throws -> VaultMetadata? {
+        guard fileSystem.linkStatus(at: primaryPackageURL) != nil else { return nil }
+        return try JSONDecoder.vaultDecoder.decode(PrimaryPackage.self, from: readBoundedData(from: primaryPackageURL)).metadata
+    }
+
+    /// Prepares the rollback copy for `newKey`: the copy rewritten under it, and the copy as it
+    /// is now. A pre-release format is first brought to the current one under the wrapper it
+    /// already has. Nil when there is no copy or it already carries `newKey`.
+    ///
+    /// Any failure is reported as `rollbackCopyBlocksPasswordChange`, and nothing it wrote is a
+    /// change anyone can see: the upgrade keeps the copy's contents and its wrapper.
+    private func prepareRollbackCopy(for newKey: WrappedVaultKey) throws -> (rewrapped: PreparedFile, original: PreparedFile)? {
+        var rewrapped: PreparedFile?
+        do {
+            try upgradeLegacyRollbackCopy()
+            guard fileSystem.fileExists(at: rollbackPackageURL) else { return nil }
+            let original = try readBoundedData(from: rollbackPackageURL)
+            let package = try JSONDecoder.vaultDecoder.decode(RollbackPackage.self, from: original)
+            guard package.metadata.wrappedVaultKey != newKey else { return nil }
+            rewrapped = try fileSystem.prepareTemporaryFile(
+                try encodeRollbackPackage(package, wrappedKey: newKey),
+                for: rollbackPackageURL
+            )
+            let originalCopy = try fileSystem.prepareTemporaryFile(original, for: rollbackPackageURL)
+            return (rewrapped!, originalCopy)
+        } catch {
+            if let rewrapped { fileSystem.discard(rewrapped) }
+            throw VaultCryptoError.rollbackCopyBlocksPasswordChange
         }
     }
 
     /// True when `vault.meta` is gone, or provably wraps the vault key as `wrappedKey` does.
     private func compatibilityMirrorIsAbsentOrWraps(_ wrappedKey: WrappedVaultKey) -> Bool {
-        guard FileManager.default.fileExists(atPath: metadataURL.path) else { return true }
+        guard fileSystem.fileExists(at: metadataURL) else { return true }
         guard let data = try? readBoundedData(from: metadataURL),
               let mirrored = try? JSONDecoder.vaultDecoder.decode(VaultMetadata.self, from: data) else {
             return false
@@ -1296,10 +1555,11 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
         let settings: ExportedSettingsPayload?
         let takenAt: Date
 
+        /// `settingsEnvelope` is nil only for a copy brought over from a pre-release format.
         init(
             metadata: VaultMetadata,
             envelope: VaultEnvelope,
-            settingsEnvelope: VaultEnvelope,
+            settingsEnvelope: VaultEnvelope?,
             takenAt: Date
         ) {
             self.metadata = metadata
@@ -1335,115 +1595,164 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
     }
 
     func rollbackCopyDate() -> Date? {
-        let fm = FileManager.default
         if let data = try? readBoundedData(from: rollbackPackageURL),
            let package = try? JSONDecoder.vaultDecoder.decode(RollbackPackage.self, from: data) {
             return package.takenAt
         }
-        guard fm.fileExists(atPath: rollbackEnvelopeURL.path), fm.fileExists(atPath: rollbackMetadataURL.path) else {
+        guard fileSystem.fileExists(at: rollbackEnvelopeURL), fileSystem.fileExists(at: rollbackMetadataURL) else {
             return nil
         }
-        return (try? fm.attributesOfItem(atPath: rollbackEnvelopeURL.path)[.modificationDate]) as? Date
+        return fileSystem.modificationDate(at: rollbackEnvelopeURL)
     }
 
-    @discardableResult
-    func restoreRollbackCopy() throws -> RollbackSettingsPayload? {
-        let fm = FileManager.default
-        let metadata: VaultMetadata
-        let envelope: VaultEnvelope
-        let settings: RollbackSettingsPayload?
-        if fm.fileExists(atPath: rollbackPackageURL.path) {
-            let data = try readBoundedData(from: rollbackPackageURL)
-            let package = try JSONDecoder.vaultDecoder.decode(RollbackPackage.self, from: data)
-            metadata = package.metadata
-            envelope = package.envelope
-            if let settingsEnvelope = package.settingsEnvelope {
-                settings = .encrypted(settingsEnvelope)
+    /// The copy as it is on disk, read and decoded but not written anywhere. The session
+    /// decrypts it before restoring anything, so a damaged copy, or one from another vault,
+    /// leaves the vault exactly as it is.
+    func loadRollbackCopy() throws -> RollbackCopy {
+        if fileSystem.fileExists(at: rollbackPackageURL) {
+            let package = try loadRollbackPackage()
+            let settings: RollbackSettingsPayload? = if let settingsEnvelope = package.settingsEnvelope {
+                .encrypted(settingsEnvelope)
             } else if let legacySettings = package.settings {
-                settings = .legacyPlaintext(legacySettings)
+                .legacyPlaintext(legacySettings)
             } else {
-                settings = nil
+                nil
             }
-        } else {
-            // Read the 1.2 beta's two-file format once so existing rollback copies remain useful.
-            guard fm.fileExists(atPath: rollbackEnvelopeURL.path), fm.fileExists(atPath: rollbackMetadataURL.path) else {
-                throw VaultCryptoError.metadataMissing
-            }
-            metadata = try JSONDecoder.vaultDecoder.decode(
-                VaultMetadata.self,
-                from: readBoundedData(from: rollbackMetadataURL)
-            )
-            envelope = try JSONDecoder.vaultDecoder.decode(
-                VaultEnvelope.self,
-                from: readBoundedData(from: rollbackEnvelopeURL)
-            )
-            settings = nil
+            return RollbackCopy(metadata: package.metadata, envelope: package.envelope, settings: settings)
         }
-        try save(metadata: metadata, envelope: envelope)
-        // The session discards the copy only after settings and biometric state have also
-        // been restored. Until then it remains a valid recovery point.
-        return settings
+        // Read the 1.2 beta's two-file format once so existing rollback copies remain useful.
+        guard fileSystem.fileExists(at: rollbackEnvelopeURL), fileSystem.fileExists(at: rollbackMetadataURL) else {
+            throw VaultCryptoError.metadataMissing
+        }
+        return RollbackCopy(
+            metadata: try JSONDecoder.vaultDecoder.decode(VaultMetadata.self, from: readBoundedData(from: rollbackMetadataURL)),
+            envelope: try JSONDecoder.vaultDecoder.decode(VaultEnvelope.self, from: readBoundedData(from: rollbackEnvelopeURL)),
+            settings: nil
+        )
     }
 
     func discardRollbackCopy() throws {
         try removeExistingFiles([rollbackPackageURL, rollbackEnvelopeURL, rollbackMetadataURL])
     }
 
+    /// A master password change has normally done this already, inside `save`; then this finds
+    /// the copy under `wrappedVaultKey` and writes nothing.
     func rewrapRollbackCopy(with wrappedVaultKey: WrappedVaultKey) throws {
-        if FileManager.default.fileExists(atPath: rollbackPackageURL.path) {
-            let data = try readBoundedData(from: rollbackPackageURL)
-            let package = try JSONDecoder.vaultDecoder.decode(RollbackPackage.self, from: data)
-            if let settingsEnvelope = package.settingsEnvelope {
-                var metadata = package.metadata
-                metadata.wrappedVaultKey = wrappedVaultKey
-                let rewrapped = try JSONEncoder.vaultEncoder.encode(RollbackPackage(
-                    metadata: metadata,
-                    envelope: package.envelope,
-                    settingsEnvelope: settingsEnvelope,
-                    takenAt: package.takenAt
-                ))
-                guard rewrapped.count <= Self.maximumVaultFileSize else {
-                    throw VaultCryptoError.vaultContentsTooLarge
-                }
-                // Atomic: until the rename the previous copy stays whole, under the previous
-                // password, which is what the caller rolls back to if this throws.
-                try writeOwnerOnlyAtomically(rewrapped, to: rollbackPackageURL)
-                try removeExistingFiles([rollbackEnvelopeURL, rollbackMetadataURL])
-                return
-            }
+        try upgradeLegacyRollbackCopy()
+        guard fileSystem.fileExists(at: rollbackPackageURL) else { return }
+        try rewriteRollbackPackage(wrappedKey: wrappedVaultKey)
+    }
+
+    /// After a successful open: removes what interrupted writes left behind — temporary files
+    /// can hold a whole package, under either password of an interrupted change — and puts the
+    /// rollback copy back in line with the package, which an interrupted change can leave it
+    /// ahead of. Best effort: an unlock never fails over housekeeping.
+    func tidyAfterOpening() {
+        try? removeExistingFiles(leftoverTemporaryFiles(olderThan: Self.staleTemporaryFileAge))
+        guard fileSystem.fileExists(at: rollbackPackageURL),
+              let current = try? loadMetadata() else { return }
+        try? rewriteRollbackPackage(wrappedKey: current.wrappedVaultKey)
+    }
+
+    private func loadRollbackPackage() throws -> RollbackPackage {
+        try JSONDecoder.vaultDecoder.decode(RollbackPackage.self, from: readBoundedData(from: rollbackPackageURL))
+    }
+
+    /// Writes the rollback package again with `wrappedKey`, unless it already carries it and
+    /// nothing else needs changing.
+    private func rewriteRollbackPackage(wrappedKey: WrappedVaultKey) throws {
+        let package = try loadRollbackPackage()
+        guard package.metadata.wrappedVaultKey != wrappedKey || package.settings != nil else { return }
+        // Atomic: until the rename the previous copy stays whole, under the previous wrapper.
+        try writeOwnerOnlyAtomically(try encodeRollbackPackage(package, wrappedKey: wrappedKey), to: rollbackPackageURL)
+    }
+
+    /// The package with `wrappedKey`, and without the plaintext settings of a pre-release copy.
+    private func encodeRollbackPackage(_ package: RollbackPackage, wrappedKey: WrappedVaultKey) throws -> Data {
+        var metadata = package.metadata
+        metadata.wrappedVaultKey = wrappedKey
+        let data = try JSONEncoder.vaultEncoder.encode(RollbackPackage(
+            metadata: metadata,
+            envelope: package.envelope,
+            settingsEnvelope: package.settingsEnvelope,
+            takenAt: package.takenAt
+        ))
+        guard data.count <= Self.maximumVaultFileSize else {
+            throw VaultCryptoError.vaultContentsTooLarge
         }
-        // Pre-release 1.2 formats: rewriting the package would write its plaintext settings
-        // again, and the two-file pair predates the package entirely. Neither is worth keeping
-        // under the old password, so it is discarded. No copy at all makes this a no-op.
-        try discardRollbackCopy()
+        return data
+    }
+
+    /// Brings a pre-release 1.2 rollback copy to the current format under the wrapper it already
+    /// has, so a password change can carry it over instead of deleting it: the two-file pair
+    /// becomes one package, and a package holding plaintext settings (the owner's tag and
+    /// environment names) loses them — restoring it brings the vault back without them. A lone
+    /// half of the pair is not a usable copy and goes. A current copy is left alone.
+    private func upgradeLegacyRollbackCopy() throws {
+        if fileSystem.fileExists(at: rollbackPackageURL) {
+            let package = try loadRollbackPackage()
+            if package.settings != nil {
+                try writeOwnerOnlyAtomically(
+                    try encodeRollbackPackage(package, wrappedKey: package.metadata.wrappedVaultKey),
+                    to: rollbackPackageURL
+                )
+            }
+            try removeExistingFiles([rollbackEnvelopeURL, rollbackMetadataURL])
+            return
+        }
+        let hasMetadata = fileSystem.fileExists(at: rollbackMetadataURL)
+        let hasEnvelope = fileSystem.fileExists(at: rollbackEnvelopeURL)
+        guard hasMetadata || hasEnvelope else { return }
+        if hasMetadata, hasEnvelope {
+            let package = RollbackPackage(
+                metadata: try JSONDecoder.vaultDecoder.decode(VaultMetadata.self, from: readBoundedData(from: rollbackMetadataURL)),
+                envelope: try JSONDecoder.vaultDecoder.decode(VaultEnvelope.self, from: readBoundedData(from: rollbackEnvelopeURL)),
+                settingsEnvelope: nil,
+                takenAt: fileSystem.modificationDate(at: rollbackEnvelopeURL) ?? .now
+            )
+            let data = try JSONEncoder.vaultEncoder.encode(package)
+            guard data.count <= Self.maximumVaultFileSize else { throw VaultCryptoError.vaultContentsTooLarge }
+            try writeOwnerOnlyAtomically(data, to: rollbackPackageURL)
+        }
+        try removeExistingFiles([rollbackEnvelopeURL, rollbackMetadataURL])
     }
 
     func resetLegacyArtifacts() throws {
-        let fileManager = FileManager.default
-        guard fileManager.fileExists(atPath: directoryURL.path) else { return }
-        let candidates = try fileManager.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: nil)
-        let legacyURLs = candidates.filter { url in
-            url.lastPathComponent.hasSuffix(".store")
-            || url.lastPathComponent.hasSuffix(".store-shm")
-            || url.lastPathComponent.hasSuffix(".store-wal")
-            || url.lastPathComponent == "default.store"
-            || url.lastPathComponent == "default.store-shm"
-            || url.lastPathComponent == "default.store-wal"
-        }
+        guard fileSystem.fileExists(at: directoryURL) else { return }
+        let legacyURLs = try fileSystem.contentsOfDirectory(at: directoryURL)
+            .filter { name in
+                name.hasSuffix(".store")
+                || name.hasSuffix(".store-shm")
+                || name.hasSuffix(".store-wal")
+                || name == "default.store"
+                || name == "default.store-shm"
+                || name == "default.store-wal"
+            }
+            .map { directoryURL.appendingPathComponent($0, isDirectory: false) }
         try removeExistingFiles(legacyURLs)
     }
 
-    private func removeExistingFiles(_ urls: [URL]) throws {
-        let fileManager = FileManager.default
-        var firstFailure: Error?
-        for url in urls where fileManager.fileExists(atPath: url.path) {
-            do {
-                try fileManager.removeItem(at: url)
-            } catch {
-                if firstFailure == nil { firstFailure = error }
-            }
+    /// Removes every existing file in `urls` durably; see `VaultFileSystem.removeDurably`.
+    private func removeExistingFiles(_ urls: [URL], strict: Bool = false) throws {
+        try fileSystem.removeDurably(urls, strict: strict)
+    }
+
+    /// Creates a missing vault folder owner-only, and makes it durable.
+    private func createDirectoryIfMissing(_ url: URL) throws {
+        guard !fileSystem.isDirectory(at: url) else { return }
+        var created: [URL] = []
+        var cursor = url.standardizedFileURL
+        while cursor.path != "/", !fileSystem.fileExists(at: cursor) {
+            created.insert(cursor, at: 0)
+            cursor = cursor.deletingLastPathComponent().standardizedFileURL
         }
-        if let firstFailure { throw firstFailure }
+        try fileSystem.createDirectory(at: url, permissions: 0o700)
+        // A new folder survives a power cut only once the folder holding it has been flushed.
+        // Without this, flushing every file inside it protects nothing: the first save of a new
+        // vault, or the copy a move has just verified and deleted the original of, can vanish.
+        for folder in created {
+            _ = try? fileSystem.synchronizeDirectory(at: folder.deletingLastPathComponent(), .full)
+        }
     }
 
     /// The atomic package is authoritative whenever it exists. Compatibility mirrors are
@@ -1452,8 +1761,7 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
     /// and turn detected corruption into an unexplained rollback or failed authentication.
     private func loadPrimaryPackageIfPresent() throws -> PrimaryPackage? {
         if let cachedPrimaryPackage { return cachedPrimaryPackage }
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: primaryPackageURL.path) else { return nil }
+        guard fileSystem.fileExists(at: primaryPackageURL) else { return nil }
         let data = try readBoundedData(from: primaryPackageURL)
         let package = try JSONDecoder.vaultDecoder.decode(PrimaryPackage.self, from: data)
         cachedPrimaryPackage = package
@@ -1461,56 +1769,25 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
     }
 
     /// Writes a fully flushed 0600 temporary file and only then atomically renames it over the
-    /// destination. Applying permissions after `Data.write(.atomic)` leaves a bad edge case:
-    /// chmod can fail after the new vault is already live, making callers roll memory back while
-    /// disk contains the newer state.
-    private func writeOwnerOnlyAtomically(_ data: Data, to destination: URL) throws {
-        let fm = FileManager.default
-        let temporary = directoryURL.appendingPathComponent(
-            ".\(destination.lastPathComponent).\(UUID().uuidString).tmp",
-            isDirectory: false
+    /// destination, then flushes the folder; see `VaultFileSystem.writeDurably`. Applying
+    /// permissions after `Data.write(.atomic)` leaves a bad edge case: chmod can fail after the
+    /// new vault is already live, making callers roll memory back while disk contains the newer
+    /// state.
+    private func writeOwnerOnlyAtomically(
+        _ data: Data,
+        to destination: URL,
+        synchronizingDirectory: Bool = true
+    ) throws {
+        try fileSystem.writeDurably(
+            data,
+            to: destination,
+            permissions: 0o600,
+            synchronizingDirectory: synchronizingDirectory
         )
-        guard fm.createFile(
-            atPath: temporary.path,
-            contents: nil,
-            attributes: [.posixPermissions: 0o600]
-        ) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-
-        do {
-            let handle = try FileHandle(forWritingTo: temporary)
-            do {
-                try handle.write(contentsOf: data)
-                try handle.synchronize()
-                try handle.close()
-            } catch {
-                try? handle.close()
-                throw error
-            }
-            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
-
-            let result = temporary.path.withCString { source in
-                destination.path.withCString { target in
-                    Darwin.rename(source, target)
-                }
-            }
-            guard result == 0 else {
-                let code = errno
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
-            }
-        } catch {
-            if fm.fileExists(atPath: temporary.path) {
-                try? fm.removeItem(at: temporary)
-            }
-            throw error
-        }
     }
 
     private func readBoundedData(from url: URL) throws -> Data {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        let data = try handle.read(upToCount: Self.maximumVaultFileSize + 1) ?? Data()
+        let data = try fileSystem.readData(at: url, upToCount: Self.maximumVaultFileSize + 1)
         guard data.count <= Self.maximumVaultFileSize else {
             throw VaultCryptoError.vaultContentsTooLarge
         }
@@ -1557,12 +1834,9 @@ final class InMemoryEncryptedVaultStore: EncryptedVaultStore {
 
     func rollbackCopyDate() -> Date? { rollback?.takenAt }
 
-    @discardableResult
-    func restoreRollbackCopy() throws -> RollbackSettingsPayload? {
+    func loadRollbackCopy() throws -> RollbackCopy {
         guard let rollback else { throw VaultCryptoError.metadataMissing }
-        metadata = rollback.metadata
-        envelope = rollback.envelope
-        return .encrypted(rollback.settingsEnvelope)
+        return RollbackCopy(metadata: rollback.metadata, envelope: rollback.envelope, settings: .encrypted(rollback.settingsEnvelope))
     }
 
     func discardRollbackCopy() throws {
