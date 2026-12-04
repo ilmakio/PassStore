@@ -210,14 +210,17 @@ struct MasterPasswordRotationTests {
 
     // MARK: - The compatibility mirror
 
+    /// A mirror that cannot be written during a change is covered step by step, with injected
+    /// failures, by `VaultSessionCrashTests`. Here: the stale mirror, and anything removable in
+    /// its place, goes before the new password is committed, so the pair is written fresh.
     @Test func aMirrorThatCannotBeWrittenIsRemovedInsteadOfLeftStale() async throws {
         let directory = Self.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let container = Self.makeContainer(directory: directory)
         container.sessionManager.createVaultSynchronously(password: Self.oldPassword)
 
-        // A directory in the way makes the atomic rename onto `vault.enc` fail after `vault.meta`
-        // has already been replaced: a half-updated pair.
+        // A directory in the way of `vault.enc` used to make the rename onto it fail after
+        // `vault.meta` had already been replaced: a half-updated pair.
         let fm = FileManager.default
         let envelopeMirror = directory.appendingPathComponent("vault.enc")
         try fm.removeItem(at: envelopeMirror)
@@ -225,8 +228,10 @@ struct MasterPasswordRotationTests {
 
         try await container.sessionManager.changeMasterPassword(current: Self.oldPassword, to: Self.newPassword)
 
-        #expect(!fm.fileExists(atPath: directory.appendingPathComponent("vault.meta").path))
-        #expect(!fm.fileExists(atPath: envelopeMirror.path))
+        var isDirectory: ObjCBool = false
+        #expect(!(fm.fileExists(atPath: envelopeMirror.path, isDirectory: &isDirectory) && isDirectory.boolValue))
+        let mirrored = try Self.wrappedKeys(in: directory).filter { $0.file == "vault.meta" }
+        #expect(mirrored.allSatisfy { Self.opens($0.key, with: Self.newPassword) })
         #expect(try Self.wrappedKeys(in: directory).allSatisfy { !Self.opens($0.key, with: Self.oldPassword) })
         container.sessionManager.lock()
         #expect(container.sessionManager.unlockWithPasswordSynchronously(Self.newPassword))
@@ -324,7 +329,7 @@ struct MasterPasswordRotationTests {
         let directory = Self.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = FileEncryptedVaultStore(
-            fileManager: ChmodRefusingFileManager(),
+            fileSystem: ChmodRefusingFileSystem(),
             baseDirectory: directory,
             managedDirectory: Self.temporaryDirectory()
         )
@@ -340,7 +345,7 @@ struct MasterPasswordRotationTests {
         let directory = Self.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = FileEncryptedVaultStore(
-            fileManager: ChmodRefusingFileManager(),
+            fileSystem: ChmodRefusingFileSystem(),
             baseDirectory: directory,
             managedDirectory: directory
         )
@@ -476,15 +481,12 @@ struct MasterPasswordRotationTests {
 
 /// Refuses to change the mode of a directory, as a folder on a volume that does not support it
 /// would.
-private final class ChmodRefusingFileManager: FileManager {
-    override func setAttributes(_ attributes: [FileAttributeKey: Any], ofItemAtPath path: String) throws {
-        var isDirectory: ObjCBool = false
-        if attributes[.posixPermissions] != nil,
-           fileExists(atPath: path, isDirectory: &isDirectory),
-           isDirectory.boolValue {
+private final class ChmodRefusingFileSystem: PosixVaultFileSystem {
+    override func setPermissions(_ permissions: mode_t, at url: URL) throws {
+        if isDirectory(at: url) {
             throw RotationTestFailure.expected
         }
-        try super.setAttributes(attributes, ofItemAtPath: path)
+        try super.setPermissions(permissions, at: url)
     }
 }
 

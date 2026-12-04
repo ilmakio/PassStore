@@ -63,6 +63,9 @@ protocol RelocatableVaultStore: AnyObject {
     @discardableResult func copyArtifacts(to destination: URL) throws -> [URL]
     /// Deletes the vault files from wherever the store points now.
     func removeArtifactsFromCurrentDirectory() throws
+    /// Deletes the vault files from `directory`, through the same file operations the store uses
+    /// for everything else.
+    func removeArtifacts(in directory: URL) throws
     /// Points the store at another folder for all subsequent reads and writes.
     func relocate(to destination: URL)
 }
