@@ -191,7 +191,7 @@ nonisolated struct VaultFolderClassifier {
     }
 
     func inspect() -> VaultFolderInspection {
-        let names = (try? fileSystem.contentsOfDirectory(at: directory)) ?? []
+        let names = listedNames()
         let present = Set(names)
         let package = present.contains(VaultArtifacts.package) ? readStubIfAny() : nil
 
@@ -260,6 +260,17 @@ nonisolated struct VaultFolderClassifier {
 
     // MARK: Private
 
+    /// The folder's entries. A folder that can be searched but not listed (execute permission
+    /// without read) would otherwise look empty, and a format 1 `vault.package` beside a good
+    /// `vault.v2` would open read-write (§7.3 forbids that fall-back). Then only the fixed names
+    /// are looked up one by one; conflict copies and set-aside copies cannot be found that way.
+    private func listedNames() -> [String] {
+        if let names = try? fileSystem.contentsOfDirectory(at: directory) { return names }
+        return VaultArtifacts.fixedNames.filter { name in
+            fileSystem.linkStatus(at: directory.appendingPathComponent(name, isDirectory: false)) != nil
+        }
+    }
+
     private func readStubIfAny() -> VaultFormatV2.Stub? {
         let url = directory.appendingPathComponent(VaultArtifacts.package, isDirectory: false)
         guard let data = try? fileSystem.readData(at: url, upToCount: VaultFormatV2.Stub.maximumLength + 1),
@@ -282,15 +293,19 @@ nonisolated struct VaultFolderClassifier {
         let envelope: VaultEnvelope
     }
 
+    /// Only the first `maximumConflictCandidates` candidate names, in sorted order, are read. So
+    /// 32 files with names that sort earlier ("vault 0…") can hide a real conflict copy. That is
+    /// accepted: whoever can put files in the folder can just as well delete the copy.
     private func conflictCopies(among names: [String], vaultID: Data) -> [String] {
         let candidates = names
             .filter(Self.isConflictCandidate)
             .sorted()
             .prefix(Self.maximumConflictCandidates)
         return candidates.filter { name in
-            let url = directory.appendingPathComponent(name, isDirectory: false)
-            guard fileSystem.linkStatus(at: url)?.kind == .regularFile,
-                  let preamble = probeVaultHeader(at: url) else { return false }
+            // `readData` refuses anything but a regular file, links included.
+            guard let preamble = probeVaultHeader(at: directory.appendingPathComponent(name, isDirectory: false)) else {
+                return false
+            }
             return preamble.vaultID == vaultID
         }
     }

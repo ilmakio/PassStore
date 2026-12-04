@@ -1800,15 +1800,23 @@ final class VaultSessionManager {
                 failures.append("Keychain key: \(error.localizedDescription)")
             }
         }
-        // A format 2 vault's Touch ID item and this Mac's record of it go with the vault. Its ID
-        // comes from the open session, or else from the file about to be deleted.
+        // A format 2 vault's Touch ID item and this Mac's record of it go with the vault. With an
+        // open session its ID is authenticated, and both go. From the lock screen the only ID
+        // is the one the file about to be deleted claims, which anyone who can write to the
+        // folder can set to another vault's. Then only the Touch ID item and flag go (the worst
+        // a forged ID does is make that other vault ask for its password once), never the
+        // record of what this Mac has seen, which is what notices a rolled-back copy.
         if let vaultID = formatV2VaultID ?? formatV2Source?.formatV2Preamble()?.vaultID {
             do { try formatV2Keys?.deleteFormatV2Key(vaultID: vaultID) } catch {
                 if requiringCompleteKeychainCleanup {
                     failures.append("Keychain key: \(error.localizedDescription)")
                 }
             }
-            formatV2LocalState.forget(vaultID: vaultID)
+            if formatV2VaultID != nil {
+                formatV2LocalState.forget(vaultID: vaultID)
+            } else {
+                formatV2LocalState.removeTouchIDFlag(for: vaultID)
+            }
         }
         // Never a hard failure: this clears secrets belonging to a former app identity that a
         // sandboxed build may not be able to address at all. Erasing the current vault is what
@@ -2053,7 +2061,8 @@ extension VaultSessionManager {
             var material = try opened.key.withUnsafeKeyMaterial { Data($0) }
             defer { Self.overwrite(&material) }
             try keys.saveFormatV2Key(material, vaultID: vaultID)
-            formatV2LocalState.setTouchIDFlag(vaultID: vaultID, keyID: opened.key.keyID, slotProof: vault.slotProof)
+            let dropped = formatV2LocalState.setTouchIDFlag(vaultID: vaultID, keyID: opened.key.keyID, slotProof: vault.slotProof)
+            for droppedID in dropped { try? keys.deleteFormatV2Key(vaultID: droppedID) }
             return nil
         } catch {
             formatV2LocalState.removeTouchIDFlag(for: vaultID)

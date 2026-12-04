@@ -348,12 +348,14 @@ nonisolated extension VaultFormatV2 {
         let header: Header
     }
 
-    nonisolated struct OpenedVault: Sendable {
+    /// Not `Sendable`: the plaintext buffer has a single owner, on one thread.
+    nonisolated struct OpenedVault {
         let key: VaultKey
         /// Authenticated.
         let header: Header
-        /// The decrypted payload. Overwrite it (`VaultCryptoService.overwrite`) when done.
-        let plaintext: Data
+        /// The decrypted payload, the only copy. Wipe it as soon as it is decoded (it is also
+        /// wiped when released).
+        let plaintext: SensitiveBytes
         /// The file's slot list. Authenticated by the payload, which only proves that whoever
         /// wrote it held the vault key.
         let fileSlots: SlotList
@@ -365,9 +367,10 @@ nonisolated extension VaultFormatV2 {
         }
     }
 
-    nonisolated struct OpenedRollback: Sendable {
+    nonisolated struct OpenedRollback {
         let header: Header
-        let plaintext: Data
+        /// Wipe it as soon as it is decoded.
+        let plaintext: SensitiveBytes
     }
 
     static func milliseconds(since1970 date: Date) -> Int64 {
@@ -917,7 +920,7 @@ nonisolated extension VaultFormatV2 {
         return SealedFile(bytes: file, header: header)
     }
 
-    private static func decryptPayload(_ container: Container, key: VaultKey) throws -> (header: Header, plaintext: Data) {
+    private static func decryptPayload(_ container: Container, key: VaultKey) throws -> (header: Header, plaintext: SensitiveBytes) {
         let subkey = try fileKey(for: key, kind: container.kind, payloadSalt: container.preamble.payloadSalt)
         return try container.openPayload(with: subkey)
     }

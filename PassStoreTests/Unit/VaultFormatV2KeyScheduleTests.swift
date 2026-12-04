@@ -77,7 +77,7 @@ struct VaultFormatV2KeyScheduleTests {
         #expect(first == second)
         let vault = try V2Fixtures.makeVault(password: decomposed)
         let file = try V2Fixtures.sealedFile(vault)
-        #expect(try V2Fixtures.openWithPassword(file, password: precomposed).plaintext == V2Fixtures.plaintext)
+        #expect(try V2Fixtures.openWithPassword(file, password: precomposed).plaintext.bytes == V2Fixtures.plaintext)
         try V2.verifyPassword(precomposed, for: vault, policy: V2Fixtures.policy)
     }
 
@@ -159,7 +159,7 @@ struct VaultFormatV2KeyScheduleTests {
         let policy = counter.policy(minimum: .init(opsLimit: 1, memoryKiB: 8), maximumOpsLimit: 2, maximumMemoryKiB: 16)
         // The floor is what the fixture vault was written with, so that file opens.
         let atFloor = try file(withKDF: .init(opsLimit: 1, memoryKiB: 8))
-        #expect(try V2.open(V2.Container.parse(atFloor), password: V2Fixtures.password, policy: policy).plaintext == V2Fixtures.plaintext)
+        #expect(try V2.open(V2.Container.parse(atFloor), password: V2Fixtures.password, policy: policy).plaintext.bytes == V2Fixtures.plaintext)
         // Edited to the caps: Argon2id runs, then the slot fails as a wrong password (the
         // parameters are in its context).
         #expect(throws: VaultFormatV2Error.incorrectPassword) {
@@ -401,7 +401,7 @@ struct VaultFormatV2KeyScheduleTests {
 
         // A reload with the session key reads the data but does not take the slots.
         let reloaded = try V2.open(plantedFile, with: session)
-        #expect(reloaded.plaintext == V2Fixtures.plaintext)
+        #expect(reloaded.plaintext.bytes == V2Fixtures.plaintext)
         guard case .unproven = reloaded.slotState else {
             Issue.record("a planted slot list was adopted")
             return
@@ -536,7 +536,7 @@ struct VaultFormatV2KeyScheduleTests {
         let file = try V2.Container.parse(V2Fixtures.sealedFile(vault))
         let material = try vault.key.withUnsafeKeyMaterial { SensitiveBytes(copying: $0) }
         let withProof = try V2.open(file, restoringKey: material, slotProof: vault.slotProof)
-        #expect(withProof.plaintext == V2Fixtures.plaintext)
+        #expect(withProof.plaintext.bytes == V2Fixtures.plaintext)
         #expect(withProof.vault?.slots == vault.slots)
         #expect(withProof.vault?.provenSlotIndex == 0)
         #expect(try V2.open(file, restoringKey: material, slotProof: nil).vault == nil)

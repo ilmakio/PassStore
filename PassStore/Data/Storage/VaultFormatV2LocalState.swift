@@ -5,16 +5,17 @@ import Foundation
 ///
 /// - `vault.v2.seen`: the last version accepted per vault, at most `maximumSeenRecords`, the
 ///   least recently accepted dropped first. Losing it means the next open is trust on first use.
-/// - `vault.v2.touchID`: per vault, the keyID of the key the Keychain item holds and the slot
-///   proof from the password unlock that stored it. The lock screen offers Touch ID only when that
-///   keyID equals the file's, so a key changed on another Mac hides the button instead of
-///   failing a prompt.
+/// - `vault.v2.touchID`: per vault, at most `maximumTouchIDFlags`, the keyID of the key the
+///   Keychain item holds and the slot proof from the password unlock that stored it. The lock
+///   screen offers Touch ID only when that keyID equals the file's, so a key changed on another
+///   Mac hides the button instead of failing a prompt.
 ///
 /// Nothing here is secret. Anything malformed that is read back is ignored, as if absent.
 final class VaultFormatV2LocalState {
     static let seenKey = "vault.v2.seen"
     static let touchIDKey = "vault.v2.touchID"
     static let maximumSeenRecords = 16
+    static let maximumTouchIDFlags = 16
     /// Far above 16 records of at most 32 identities; a larger value is not ours.
     private static let maximumStoredBytes = 256 * 1_024
 
@@ -96,11 +97,32 @@ final class VaultFormatV2LocalState {
         return VaultFormatV2.constantTimeEquals(flag.keyID, keyID)
     }
 
-    func setTouchIDFlag(vaultID: Data, keyID: Data, slotProof: VaultFormatV2.SlotProof?) {
-        guard vaultID.count == VaultFormatV2.identifierLength, keyID.count == VaultFormatV2.identifierLength else { return }
+    /// - Returns: the vaults whose flags were dropped to stay within `maximumTouchIDFlags`; the
+    ///   caller deletes their Keychain items, which no lock screen would offer any more.
+    @discardableResult
+    func setTouchIDFlag(vaultID: Data, keyID: Data, slotProof: VaultFormatV2.SlotProof?) -> [Data] {
+        guard vaultID.count == VaultFormatV2.identifierLength, keyID.count == VaultFormatV2.identifierLength else { return [] }
         var flags = loadFlags()
-        flags[vaultID.v2LowercaseHex] = keyID + (slotProof?.bytes ?? Data())
+        var dropped: [Data] = []
+        let key = vaultID.v2LowercaseHex
+        flags[key] = keyID + (slotProof?.bytes ?? Data())
+        // Bounded like the seen record. The flags carry no date, so the vault this Mac accepted
+        // least recently goes first (one with no record before any other). That vault then asks
+        // for its password, which stores its key and flag again.
+        if flags.count > Self.maximumTouchIDFlags {
+            let seen = loadSeen()
+            let others = flags.keys.filter { $0 != key }.sorted { left, right in
+                let leftDate = seen[left]?.acceptedAt ?? .distantPast
+                let rightDate = seen[right]?.acceptedAt ?? .distantPast
+                return leftDate == rightDate ? left < right : leftDate < rightDate
+            }
+            for stale in others.prefix(flags.count - Self.maximumTouchIDFlags) {
+                flags.removeValue(forKey: stale)
+                if let staleID = Data(v2LowercaseHex: stale) { dropped.append(staleID) }
+            }
+        }
         defaults.set(flags, forKey: Self.touchIDKey)
+        return dropped
     }
 
     func removeTouchIDFlag(for vaultID: Data) {

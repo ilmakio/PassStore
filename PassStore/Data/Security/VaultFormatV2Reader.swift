@@ -56,14 +56,14 @@ nonisolated struct VaultFormatV2Reader: Sendable {
         return try finish(opened)
     }
 
-    private func finish(_ opened: VaultFormatV2.OpenedVault) throws -> Opened {
-        var plaintext = opened.plaintext
-        defer { VaultCryptoService.overwrite(&plaintext) }
+    /// Decodes an opened file and wipes its plaintext, whatever happens. Internal for tests.
+    func finish(_ opened: VaultFormatV2.OpenedVault) throws -> Opened {
+        defer { opened.plaintext.wipe() }
         do {
             // A level-2 feature this build does not know refuses the vault before its contents
             // are even decoded.
             let access = try VaultFormatV2.sessionAccess(for: opened.header.features)
-            let snapshot = try Self.decodeSnapshot(plaintext)
+            let snapshot = try Self.decodeSnapshot(opened.plaintext)
             return Opened(
                 snapshot: snapshot,
                 header: opened.header,
@@ -77,10 +77,17 @@ nonisolated struct VaultFormatV2Reader: Sendable {
         }
     }
 
-    static func decodeSnapshot(_ plaintext: Data) throws -> VaultSnapshot {
+    static func decodeSnapshot(_ plaintext: SensitiveBytes) throws -> VaultSnapshot {
         let snapshot: VaultSnapshot
         do {
-            snapshot = try JSONDecoder.vaultDecoder.decode(VaultSnapshot.self, from: plaintext)
+            // A view of the buffer, not a copy, so the only copy stays the one that is wiped.
+            snapshot = try plaintext.withUnsafeBytes { buffer in
+                guard let base = buffer.baseAddress, !buffer.isEmpty else {
+                    return try JSONDecoder.vaultDecoder.decode(VaultSnapshot.self, from: Data())
+                }
+                let view = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: buffer.count, deallocator: .none)
+                return try JSONDecoder.vaultDecoder.decode(VaultSnapshot.self, from: view)
+            }
         } catch {
             // Authenticated, so written by a holder of the key: a newer or broken writer.
             throw VaultCryptoError.vaultFileDamaged

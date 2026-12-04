@@ -305,9 +305,125 @@ struct VaultFormatV2ReaderTests {
         try Self.write(try Self.vaultFile(vault, snapshot: .empty), ".vault 5.v2", in: directory)
         try Self.write(try Self.vaultFile(vault, snapshot: .empty), "copy of vault.v2", in: directory)
         try FileManager.default.createDirectory(at: directory.appendingPathComponent("vault 6.v2"), withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(
+            at: directory.appendingPathComponent("vault 7.v2"),
+            withDestinationURL: directory.appendingPathComponent("vault 2.v2")
+        )
 
         guard case let .formatV2(state) = Self.classify(directory) else { Issue.record("not v2"); return }
         #expect(state.conflictCopies == ["vault (conflicted copy 2026-12-04).v2", "vault 2.v2"])
+    }
+
+    private final class Outcome<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: Value?
+        var value: Value? { lock.withLock { stored } }
+        func set(_ value: Value) { lock.withLock { stored = value } }
+    }
+
+    /// Runs `body` on another thread and gives up after `seconds`, so a read that blocks fails
+    /// the test instead of hanging it (nil). `unblock` is called if it times out.
+    private static func promptly<Value>(
+        _ seconds: Double = 5,
+        unblock: @escaping @Sendable () -> Void = {},
+        _ body: @escaping @Sendable () -> Value
+    ) -> Value? {
+        let outcome = Outcome<Value>()
+        let done = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            outcome.set(body())
+            done.signal()
+        }
+        if done.wait(timeout: .now() + seconds) == .success { return outcome.value }
+        unblock()
+        _ = done.wait(timeout: .now() + seconds)
+        return nil
+    }
+
+    /// What a reader makes of `vault.v2`: whether `readData` refused it, the header probe, and
+    /// the classification.
+    nonisolated private static func readAttempt(_ directory: URL, path: String) -> (refused: Bool, probed: Bool, classification: VaultFolderClassification) {
+        let fileSystem = PosixVaultFileSystem()
+        let classifier = VaultFolderClassifier(fileSystem: fileSystem, directory: directory)
+        let refused = (try? fileSystem.readData(at: URL(fileURLWithPath: path), upToCount: VaultFormatV2.maximumFileLength + 1)) == nil
+        return (refused, classifier.probeFormatV2Preamble() != nil, classifier.classify())
+    }
+
+    /// `vault.v2` is read at every launch (the Touch ID button) and every unlock. A FIFO there
+    /// must not block the main actor waiting for a writer, and a link must not be followed: to
+    /// `/dev/zero` it would read 256 MiB of zeros, elsewhere it reads a file outside the folder.
+    @Test func vaultFilesAreReadOnlyIfTheyAreRegularFiles() throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let vault = try V2Fixtures.makeVault()
+        defer { vault.key.wipe() }
+        let file = try Self.vaultFile(vault, snapshot: .empty)
+        try Self.write(file, "elsewhere.v2", in: directory)
+        try Self.write(try Self.stub(for: vault.key.vaultID), "vault.package", in: directory)
+        let vaultURL = directory.appendingPathComponent("vault.v2", isDirectory: false)
+        let vaultPath = vaultURL.path
+        let unreadable = VaultFolderClassification.formatV2Unreadable(.malformed(.truncated))
+
+        // A FIFO.
+        #expect(mkfifo(vaultPath, 0o600) == 0)
+        let fifo = Self.promptly(unblock: {
+            // Opening the write end releases a reader blocked in open(2).
+            let writer = open(vaultPath, O_WRONLY | O_NONBLOCK)
+            if writer >= 0 { close(writer) }
+        }) { Self.readAttempt(directory, path: vaultPath) }
+        #expect(fifo != nil, "reading a FIFO blocked")
+        #expect(fifo?.refused == true && fifo?.probed == false && fifo?.classification == unreadable)
+        try FileManager.default.removeItem(at: vaultURL)
+
+        // A link to a valid vault file elsewhere in the folder.
+        try FileManager.default.createSymbolicLink(at: vaultURL, withDestinationURL: directory.appendingPathComponent("elsewhere.v2"))
+        let link = Self.readAttempt(directory, path: vaultPath)
+        #expect(link.refused && !link.probed && link.classification == unreadable)
+        try FileManager.default.removeItem(at: vaultURL)
+
+        // A link to a device, and a device itself.
+        try FileManager.default.createSymbolicLink(at: vaultURL, withDestinationURL: URL(fileURLWithPath: "/dev/zero"))
+        let device = Self.promptly(2) { Self.readAttempt(directory, path: vaultPath) }
+        #expect(device != nil, "a link to /dev/zero was read")
+        #expect(device?.refused == true && device?.probed == false && device?.classification == unreadable)
+        let zero = Self.promptly(2) { Self.readAttempt(directory, path: "/dev/zero") }
+        #expect(zero?.refused == true)
+
+        // A regular file still reads, bounded.
+        let fileSystem = PosixVaultFileSystem()
+        #expect(try fileSystem.readData(at: directory.appendingPathComponent("elsewhere.v2"), upToCount: 8) == file.prefix(8))
+        #expect(try fileSystem.readData(at: directory.appendingPathComponent("elsewhere.v2"), upToCount: file.count + 1) == file)
+    }
+
+    /// A folder that can be searched but not listed: the names are looked up one by one, so a
+    /// format 1 package beside a valid `vault.v2` is never opened instead of it (§7.3).
+    @Test func aFolderThatCannotBeListedIsNotEmpty() throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let packageBytes = try Self.formatV1Package(in: directory)
+        let vault = try V2Fixtures.makeVault()
+        defer { vault.key.wipe() }
+        try Self.write(try Self.vaultFile(vault, snapshot: try Self.snapshotWithItem("Kept")), "vault.v2", in: directory)
+        #expect(chmod(directory.path, 0o100) == 0)
+        defer { _ = chmod(directory.path, 0o700) }
+        #expect(throws: (any Error).self) { _ = try FileManager.default.contentsOfDirectory(atPath: directory.path) }
+
+        guard case let .formatV2(state) = Self.classify(directory) else { Issue.record("not v2"); return }
+        #expect(state.package == .formatV1(sha256: Data(SHA256.hash(data: packageBytes))))
+
+        // The format 1 password does not open the format 1 package; the format 2 one opens
+        // format 2, read-only.
+        let refusedDefaults = Self.defaults()
+        let refused = Self.makeSession(directory: directory, defaults: refusedDefaults)
+        #expect(!refused.manager.unlockWithPasswordSynchronously("format-one"))
+        #expect(refused.manager.lockState == .locked)
+        // A wrong password for format 2, not a damaged file.
+        #expect(refusedDefaults.integer(forKey: "security.failedPasswordAttempts") == 1)
+        // A new session, so the wrong password's lockout delay does not apply.
+        let session = Self.makeSession(directory: directory)
+        #expect(session.manager.unlockWithPasswordSynchronously(V2Fixtures.password))
+        #expect(session.memoryStore.items.map(\.title) == ["Kept"])
+        #expect(session.manager.access == .readOnly(featureName: "vault format 2", minimumAppVersion: "2.0"))
     }
 
     @Test func theConflictScanReadsABoundedNumberOfFiles() throws {
@@ -462,6 +578,33 @@ struct VaultFormatV2ReaderTests {
         }
     }
 
+    /// The decrypted payload has one owner, and the reader wipes it whether decoding succeeds
+    /// or not. (A `Data` copy of it would be duplicated, not zeroed, by an overwrite.)
+    @Test func theReaderWipesTheDecryptedPayload() throws {
+        let vault = try V2Fixtures.makeVault()
+        defer { vault.key.wipe() }
+        let reader = VaultFormatV2Reader(policy: V2Fixtures.policy)
+        let snapshot = try Self.snapshotWithItem("Wiped")
+
+        let opened = try V2.open(try V2.Container.parse(try Self.vaultFile(vault, snapshot: snapshot)), password: V2Fixtures.password, policy: V2Fixtures.policy)
+        let plaintext = opened.plaintext
+        #expect(plaintext.count > 0 && !plaintext.isWiped)
+        let decoded = try reader.finish(opened)
+        #expect(decoded.snapshot.items.map(\.title) == ["Wiped"])
+        #expect(plaintext.isWiped && plaintext.count == 0)
+
+        // Refused by a feature before decoding, and authentic but not a snapshot.
+        let refusing = V2.Feature(level: 2, name: "payload.compressed", minimumAppVersion: "2.3")
+        for file in [
+            try Self.vaultFile(vault, snapshot: snapshot, features: [refusing]),
+            try V2Fixtures.sealedFile(vault, plaintext: Data(#"{"hello":1}"#.utf8))
+        ] {
+            let failing = try V2.open(try V2.Container.parse(file), password: V2Fixtures.password, policy: V2Fixtures.policy)
+            #expect(throws: VaultCryptoError.self) { _ = try reader.finish(failing) }
+            #expect(failing.plaintext.isWiped)
+        }
+    }
+
     // MARK: - This Mac's record (§5.1, §5.2)
 
     private static func header(epoch: UInt32 = 1, keyID: Data = Data(repeating: 1, count: 16), generation: UInt64, salt: UInt8) -> V2.Header {
@@ -534,6 +677,34 @@ struct VaultFormatV2ReaderTests {
         #expect(state.touchIDFlag(for: vaultID) == nil)
     }
 
+    @Test func theTouchIDFlagsAreBoundedAndTheLeastRecentlyAcceptedVaultGoesFirst() {
+        let defaults = Self.defaults()
+        let state = VaultFormatV2LocalState(defaults: defaults)
+        let keyID = Data(repeating: 1, count: 16)
+        let vaultID = { (index: Int) in Data(repeating: UInt8(index), count: 16) }
+        // Vaults 0–15 have a record, accepted in order, except vault 0, accepted last of all.
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        for index in 0..<16 {
+            var header = Self.header(generation: 1, salt: 1)
+            header.vaultID = vaultID(index)
+            state.recordAccepted(header, at: start.addingTimeInterval(index == 0 ? 1_000 : Double(index)))
+        }
+        for index in 0..<16 { state.setTouchIDFlag(vaultID: vaultID(index), keyID: keyID, slotProof: nil) }
+        #expect((0..<16).allSatisfy { state.touchIDFlag(for: vaultID($0)) != nil })
+
+        // A 17th: the least recently accepted vault (1) loses its flag, not the new one. The
+        // caller is told, to delete that vault's Keychain item.
+        #expect(state.setTouchIDFlag(vaultID: vaultID(16), keyID: keyID, slotProof: nil) == [vaultID(1)])
+        // An 18th: a vault with no record goes before any vault with one.
+        #expect(state.setTouchIDFlag(vaultID: vaultID(17), keyID: keyID, slotProof: nil) == [vaultID(16)])
+        // Setting a flag that is already there drops nothing.
+        #expect(state.setTouchIDFlag(vaultID: vaultID(17), keyID: keyID, slotProof: nil).isEmpty)
+
+        #expect(defaults.dictionary(forKey: VaultFormatV2LocalState.touchIDKey)?.count == VaultFormatV2LocalState.maximumTouchIDFlags)
+        let kept = (0..<18).filter { state.touchIDFlag(for: vaultID($0)) != nil }
+        #expect(kept == [0] + Array(2..<16) + [17])
+    }
+
     @Test func theKeychainItemIsPerVaultInTheDataProtectionKeychain() {
         let store = KeychainVaultKeyStore()
         let vaultID = Data((0..<16).map(UInt8.init))
@@ -547,16 +718,33 @@ struct VaultFormatV2ReaderTests {
 
     // MARK: - Session
 
-    @Test func aFormatTwoVaultOpensReadOnlyAndNothingIsWritten() throws {
+    @Test func aFormatTwoVaultOpensReadOnlyAndNothingIsWritten() async throws {
         let directory = try Self.temporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let target = try Self.temporaryDirectory()
+        defer {
+            try? FileManager.default.removeItem(at: directory)
+            try? FileManager.default.removeItem(at: target)
+        }
         let vault = try V2Fixtures.makeVault()
         defer { vault.key.wipe() }
         try Self.write(try Self.vaultFile(vault, snapshot: try Self.snapshotWithItem("API token")), "vault.v2", in: directory)
         try Self.write(try Self.stub(for: vault.key.vaultID), "vault.package", in: directory)
         let before = try Self.folderBytes(directory)
+        let readOnly = VaultCryptoError.vaultIsReadOnly(featureName: "vault format 2", minimumAppVersion: "2.0")
 
         let session = Self.makeSession(directory: directory)
+        let relocation = VaultRelocationService(
+            locationStore: VaultLocationStore(
+                defaults: Self.defaults(),
+                defaultDirectory: directory,
+                makeBookmark: { Data($0.path.utf8) },
+                resolveBookmark: { (URL(fileURLWithPath: String(decoding: $0, as: UTF8.self)), false) },
+                beginAccess: { _ in true },
+                endAccess: { _ in }
+            ),
+            sessionManager: session.manager,
+            vaultStore: FileEncryptedVaultStore(baseDirectory: directory, managedDirectory: directory)
+        )
         #expect(session.manager.lockState == .locked)
         #expect(session.manager.unlockWithPasswordSynchronously(V2Fixtures.password))
         #expect(session.manager.lockState == .unlocked)
@@ -565,12 +753,33 @@ struct VaultFormatV2ReaderTests {
 
         var draft = SecretItemDraft.empty
         draft.title = "Not saved"
-        #expect(throws: VaultCryptoError.self) { _ = try session.items.saveItem(draft) }
-        #expect(throws: VaultCryptoError.vaultIsReadOnly(featureName: "vault format 2", minimumAppVersion: "2.0")) {
-            try session.manager.writeRollbackCopy()
+        #expect(throws: readOnly) { _ = try session.items.saveItem(draft) }
+        #expect(throws: readOnly) { try session.manager.writeRollbackCopy() }
+        await #expect(throws: readOnly) {
+            try await session.manager.changeMasterPassword(current: V2Fixtures.password, to: "a-new-master-password")
         }
-        session.manager.lock()
+        #expect(throws: readOnly) { try relocation.moveVault(to: target) }
+        // These three need the format 1 vault key, which a format 2 session never holds, so
+        // they stop there, before anything is read or written.
+        #expect(throws: VaultCryptoError.vaultLocked) { try session.manager.saveCurrentVault() }
+        #expect(throws: VaultCryptoError.vaultLocked) { try session.manager.overwriteForeignChange() }
+        #expect(throws: VaultCryptoError.vaultLocked) { try session.manager.reloadFromDisk() }
+        #expect(session.manager.lockState == .unlocked)
         #expect(try Self.folderBytes(directory) == before)
+
+        // And the same once locked.
+        session.manager.lock()
+        #expect(throws: VaultCryptoError.self) { try session.manager.saveCurrentVault() }
+        #expect(throws: VaultCryptoError.self) { try session.manager.overwriteForeignChange() }
+        #expect(throws: VaultCryptoError.self) { try session.manager.reloadFromDisk() }
+        #expect(throws: VaultCryptoError.self) { try session.manager.writeRollbackCopy() }
+        await #expect(throws: VaultCryptoError.self) {
+            try await session.manager.changeMasterPassword(current: V2Fixtures.password, to: "a-new-master-password")
+        }
+        #expect(throws: VaultCryptoError.vaultLocked) { try relocation.moveVault(to: target) }
+
+        #expect(try Self.folderBytes(directory) == before)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: target.path).isEmpty)
         #expect(session.localState.seenRecord(for: vault.key.vaultID)?.generation == 1)
     }
 
@@ -758,6 +967,34 @@ struct VaultFormatV2ReaderTests {
         #expect(session.keys.formatV2KeyCount == 0)
         #expect(session.localState.seenRecord(for: vault.key.vaultID) == nil)
         #expect(session.localState.touchIDFlag(for: vault.key.vaultID) == nil)
+    }
+
+    /// From the lock screen the vaultID is the one the file claims. A file in this folder that
+    /// names another vault (B) must not make erasing this one reset what this Mac remembers of B,
+    /// which is what notices a rolled-back copy of B. B's Touch ID item may go: B then asks for
+    /// its password once.
+    @Test func eraseFromTheLockScreenNeverForgetsAnotherVaultsRecord() throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let victim = try V2Fixtures.makeVault()
+        defer { victim.key.wipe() }
+        // Vault B, as this Mac knows it from another folder: a record and a Touch ID item.
+        let victimFile = try Self.vaultFile(victim, snapshot: .empty, generation: 7)
+        let victimHeader = try V2Fixtures.openWithPassword(victimFile).header
+        // This folder's vault.v2 claims to be B (here: a copy of B's file). Never unlocked.
+        try Self.write(victimFile, "vault.v2", in: directory)
+        let session = Self.makeSession(directory: directory, biometrics: true)
+        session.localState.recordAccepted(victimHeader)
+        session.localState.setTouchIDFlag(vaultID: victim.key.vaultID, keyID: victim.key.keyID, slotProof: victim.slotProof)
+        try session.keys.saveFormatV2Key(try victim.key.withUnsafeKeyMaterial { Data($0) }, vaultID: victim.key.vaultID)
+        #expect(session.manager.lockState == .locked)
+
+        try session.manager.resetVaultDestroyingAllData()
+        #expect(session.manager.lockState == .setupRequired)
+        #expect(!Self.exists("vault.v2", in: directory))
+        #expect(session.localState.seenRecord(for: victim.key.vaultID)?.generation == 7)
+        #expect(session.keys.formatV2KeyCount == 0)
+        #expect(session.localState.touchIDFlag(for: victim.key.vaultID) == nil)
     }
 
     // MARK: - Relocation
