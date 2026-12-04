@@ -17,7 +17,7 @@ import Foundation
 /// |---|---|---|---|---|
 /// | `….agent.app` | app → agent | `register` | `protocol`, `build` | the app's listener, required |
 /// | | agent → app | `registered` | — | — |
-/// | | agent → app | `refused` | `reason` (`unsupportedProtocol`, `otherBuild`, `missingEndpoint`) | — |
+/// | | agent → app | `refused` | `reason` (`unsupportedProtocol`, `otherBuild`, `missingEndpoint`, `alreadyRegistered`) | — |
 /// | `….agent.cli` | tool → agent | `endpoint` | `protocol` | — |
 /// | | agent → tool | `appStarting` | — | — |
 /// | | agent → tool | `endpoint` | — | the app's listener |
@@ -49,10 +49,16 @@ public enum AgentAppRequest: Hashable, Sendable {
 
 public enum AgentRegistrationRefusal: String, Hashable, Sendable, CaseIterable {
     case unsupportedProtocol
-    /// The agent runs another build than the app. It exits after this answer, so launchd
-    /// starts the agent of the bundle that is now installed when the app connects again.
+    /// The agent runs another build than the app. If the agent's own bundle now holds another
+    /// build than the one it started from (it is the outdated one, after an update), it exits
+    /// after this answer, so launchd starts the agent of the bundle that is now installed when
+    /// the app connects again. Otherwise the app is the other build (an old copy) and the agent
+    /// stays.
     case otherBuild
     case missingEndpoint
+    /// Another app instance is registered and its connection is alive; it keeps the
+    /// registration. The app may ask again later (when that instance quits).
+    case alreadyRegistered
 }
 
 /// Agent → app.

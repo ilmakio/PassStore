@@ -134,20 +134,25 @@ service itself.
 
 - **`app.makio.PassStore.agent.app`**: peers must be the app (our team). One `register {build}`
   with the app's anonymous listener endpoint attached, answered `registered` or `refused`
-  (`unsupportedProtocol`, `otherBuild`, `missingEndpoint`). The connection then stays open
-  without traffic; when it ends, the registration ends.
+  (`unsupportedProtocol`, `otherBuild`, `missingEndpoint`, `alreadyRegistered`). The connection
+  then stays open without traffic; when it ends, the registration ends. While it lasts, another
+  app instance is refused `alreadyRegistered` and retries later; the registered one is never
+  displaced.
 - **`app.makio.PassStore.agent.cli`**: peers must be the tool (our team). One `endpoint`
   request, answered with the app's endpoint, or `appStarting` and later the endpoint or
   `appUnavailable` (`timedOut`, `launchFailed`, `busy`). The tool then talks to the app
   directly and holds it to the app's requirement: the agent sees no request and no value.
 - **App not running.** The agent opens the app it lives in (found from its own path at start,
   never from a message) in the background with `--background-request`, once for all the tools
-  waiting together, and gives up after 10 s.
+  waiting together, and gives up after 10 s. A launch older than 10 s no longer counts: the
+  next request opens the app again.
 - **Signed builds only.** Both requirements come from the agent's own team signature; an
   unsigned agent serves nothing and exits.
-- **Lifetime.** It exits when idle for a minute and launchd starts it again on the next lookup;
-  an agent of another build than the app answers `otherBuild` and exits, so launchd starts the
-  installed one.
+- **Lifetime.** Launched on demand only (no `KeepAlive`, no `RunAtLoad`). It exits when idle
+  for a minute and launchd starts it again on the next lookup. An app of another build is
+  answered `otherBuild`; the agent then exits only if its own bundle on disk holds another build
+  than the one it started from (an update), so launchd starts the installed one. An old copy of
+  the app cannot make the current agent exit.
 - **Tests** run the agent's services on anonymous listeners in the test process
   (`AgentServiceTests`); nothing registers with launchd.
 

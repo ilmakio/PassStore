@@ -13,7 +13,6 @@ struct AgentRendezvousTests {
         case unavailable(Int, AgentAppUnavailable)
         case open(UInt64)
         case wake(Date)
-        case end(UInt64)
     }
 
     static func steps(_ actions: [Rendezvous.Action]) -> [Step] {
@@ -24,9 +23,14 @@ struct AgentRendezvousTests {
             case let .tellUnavailable(tool, reason): .unavailable(tool, reason)
             case let .openApp(attempt): .open(attempt)
             case let .wake(date): .wake(date)
-            case let .endRegistration(id): .end(id)
             }
         }
+    }
+
+    /// The actions of an accepted registration; `nil` if it was refused.
+    static func steps(_ outcome: Rendezvous.RegistrationOutcome) -> [Step]? {
+        if case let .accepted(actions) = outcome { return steps(actions) }
+        return nil
     }
 
     let t0 = Date(timeIntervalSinceReferenceDate: 1_000)
@@ -34,7 +38,7 @@ struct AgentRendezvousTests {
     @Test func aRegisteredAppAnswersAtOnce() {
         var rendezvous = Rendezvous()
         #expect(rendezvous.isIdle)
-        #expect(Self.steps(rendezvous.appRegistered(id: 1, endpoint: "e1")).isEmpty)
+        #expect(Self.steps(rendezvous.appRegistered(id: 1, endpoint: "e1")) == [])
         #expect(!rendezvous.isIdle)
         #expect(Self.steps(rendezvous.toolRequested(7, now: t0)) == [.give(7, "e1")])
         #expect(rendezvous.waitingToolCount == 0)
@@ -73,7 +77,7 @@ struct AgentRendezvousTests {
         _ = rendezvous.toolRequested(1, now: t0)
         rendezvous.toolGone(1)
         #expect(rendezvous.waitingToolCount == 0)
-        #expect(Self.steps(rendezvous.appRegistered(id: 1, endpoint: "e")).isEmpty)
+        #expect(Self.steps(rendezvous.appRegistered(id: 1, endpoint: "e")) == [])
     }
 
     @Test func waitersAreBounded() {
@@ -84,16 +88,38 @@ struct AgentRendezvousTests {
         #expect(rendezvous.waitingToolCount == 2)
     }
 
-    @Test func aNewRegistrationReplacesTheOldOne() {
+    /// N1: a second app instance never displaces the registered one, so two instances cannot
+    /// take the registration from each other in a loop.
+    @Test func aSecondRegistrationIsRefusedWhileTheFirstLasts() {
         var rendezvous = Rendezvous()
-        _ = rendezvous.appRegistered(id: 1, endpoint: "old")
-        #expect(Self.steps(rendezvous.appRegistered(id: 2, endpoint: "new")) == [.end(1)])
-        // The old connection's end is stale and keeps the new registration.
-        rendezvous.appConnectionEnded(id: 1)
-        #expect(rendezvous.registrationID == 2)
-        #expect(Self.steps(rendezvous.toolRequested(5, now: t0)) == [.give(5, "new")])
+        #expect(Self.steps(rendezvous.appRegistered(id: 1, endpoint: "first")) == [])
+        #expect(Self.steps(rendezvous.appRegistered(id: 2, endpoint: "second")) == nil)
+        #expect(rendezvous.registrationID == 1)
+        #expect(Self.steps(rendezvous.toolRequested(5, now: t0)) == [.give(5, "first")])
+        // The refused one's end changes nothing.
         rendezvous.appConnectionEnded(id: 2)
+        #expect(rendezvous.registrationID == 1)
+        // Once the first one's connection ends, the other instance's next try gets it.
+        rendezvous.appConnectionEnded(id: 1)
         #expect(!rendezvous.isAppRegistered)
-        #expect(Self.steps(rendezvous.toolRequested(6, now: t0)).first == .starting(6))
+        #expect(Self.steps(rendezvous.appRegistered(id: 3, endpoint: "second")) == [])
+        #expect(Self.steps(rendezvous.toolRequested(6, now: t0)) == [.give(6, "second")])
+    }
+
+    /// F2: the app died before registering and requests keep arriving less than
+    /// `launchTimeout` apart, so some tool always waits. A launch that has had its whole
+    /// timeout no longer counts as running: the next request opens the app again.
+    @Test func aLaunchThatOutlivedItsTimeoutIsRetriedEvenWhileToolsStillWait() {
+        var rendezvous = Rendezvous(configuration: .init(launchTimeout: 10))
+        #expect(Self.steps(rendezvous.toolRequested(1, now: t0)) == [.starting(1), .open(1), .wake(t0 + 10)])
+        #expect(Self.steps(rendezvous.launchFinished(attempt: 1, succeeded: true)).isEmpty)
+        #expect(Self.steps(rendezvous.toolRequested(2, now: t0 + 8)) == [.starting(2), .wake(t0 + 18)])
+        #expect(Self.steps(rendezvous.deadlinePassed(now: t0 + 10)) == [.unavailable(1, .timedOut)])
+        // Tool 2 still waits, yet the launch of t0 is over: tool 3 opens the app again.
+        #expect(Self.steps(rendezvous.toolRequested(3, now: t0 + 16)) == [.starting(3), .open(2), .wake(t0 + 26)])
+        // Within the new launch's timeout, no further launch.
+        #expect(Self.steps(rendezvous.toolRequested(4, now: t0 + 20)) == [.starting(4), .wake(t0 + 30)])
+        // The app registers: everyone still waiting gets the endpoint.
+        #expect(Self.steps(rendezvous.appRegistered(id: 1, endpoint: "e")) == [.give(2, "e"), .give(3, "e"), .give(4, "e")])
     }
 }

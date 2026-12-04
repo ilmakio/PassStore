@@ -17,9 +17,14 @@ import PassStoreIPC
 ///   answers the name, verified or not (spike case 3). It carries the build number and the
 ///   endpoint. The endpoint is a capability, not a secret: every message on it is held by XPC
 ///   to the `passstore` tool's requirement, so a squatter holding it can open nothing.
-/// - **Another build.** An agent of another build answers `refused(.otherBuild)` and exits, so
-///   launchd starts the agent of the bundle installed now; after `maximumOtherBuildAttempts`
-///   in a row the link stops trying.
+/// - **Another build.** An agent of another build answers `refused(.otherBuild)`. If the agent
+///   is the outdated one it exits, so launchd starts the agent of the bundle installed now;
+///   otherwise this app is an old copy. After `maximumOtherBuildAttempts` in a row the link
+///   stops trying.
+/// - **Another instance.** While another instance of the app is registered, the agent answers
+///   `refused(.alreadyRegistered)` and leaves that one alone. This link keeps asking, with the
+///   same growing delays, and is registered once the other instance quits. Nothing is ever
+///   taken from the registered instance, so two instances cannot displace each other.
 @MainActor
 final class AgentLink {
     enum Status: Equatable, Sendable {
@@ -32,6 +37,8 @@ final class AgentLink {
         case impostor
         case otherBuild
         case unsupportedProtocol
+        /// Another instance of the app holds the registration; this one waits for its turn.
+        case anotherInstanceRegistered
     }
 
     nonisolated struct RetryPolicy: Sendable {
@@ -131,6 +138,8 @@ final class AgentLink {
             status = .otherBuild
         case .refused(.unsupportedProtocol)?:
             status = .unsupportedProtocol
+        case .refused(.alreadyRegistered)?:
+            status = .anotherInstanceRegistered
         case .refused(.missingEndpoint)?, nil:
             status = .agentUnavailable
         }

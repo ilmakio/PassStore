@@ -99,37 +99,75 @@ struct AgentServiceTests {
         #expect(agent.launcher.openCount == 1)
     }
 
-    @Test func aNewerRegistrationReplacesTheOlderOne() async throws {
+    /// N1: a second instance is refused while the first one's connection lives; the first one
+    /// keeps its registration and its connection.
+    @Test func aSecondAppIsRefusedWhileTheFirstIsRegistered() async throws {
         let agent = try Agent()
-        let old = try FakeApp()
-        let oldRegistration = try old.register(with: agent)
-        #expect(await oldRegistration.reply() == .registered)
-        let new = try FakeApp()
-        let newRegistration = try new.register(with: agent)
-        #expect(await newRegistration.reply() == .registered)
-        // The old connection is ended by the agent.
-        #expect(await oldRegistration.waitForClose() == .peerGone)
+        let first = try FakeApp()
+        let firstRegistration = try first.register(with: agent)
+        #expect(await firstRegistration.reply() == .registered)
+        let registered = agent.service.registrationID
+        let second = try FakeApp()
+        let secondRegistration = try second.register(with: agent)
+        #expect(await secondRegistration.reply() == .refused(.alreadyRegistered))
+        #expect(await secondRegistration.waitForClose() != nil)
+        #expect(agent.service.registrationID == registered)
+        #expect(firstRegistration.replies.closure == nil)
+        #expect(agent.service.refusals == [.alreadyRegistered: 1])
 
         let tool = try ToolClient(agent)
         try tool.ask()
         #expect(await tool.finalReply() == .endpoint)
         let direct = try XPCMessageClient(target: .endpoint(try #require(tool.endpoint)), serverRequirement: Self.ownPin())
         try direct.send([1])
-        #expect(await new.waitForMessages(1))
-        #expect(old.messages.isEmpty)
+        #expect(await first.waitForMessages(1))
+        #expect(second.messages.isEmpty)
         direct.cancel()
+
+        // When the first one goes, the second one's next try is accepted.
+        firstRegistration.client.cancel()
+        #expect(await eventually { !agent.service.isAppRegistered })
+        let retry = try second.register(with: agent)
+        #expect(await retry.reply() == .registered)
     }
 
     // MARK: The app link
 
-    @Test func anAppOfAnotherBuildIsRefusedAndTheAgentStepsAside() async throws {
-        let agent = try Agent(build: "17")
+    /// After an update the agent's own bundle holds the new build: it is the outdated one and
+    /// steps aside so launchd starts the installed agent.
+    @Test func anOutdatedAgentRefusesTheAppAndStepsAside() async throws {
+        let agent = try Agent(build: "17", installedBuild: "18")
         let app = try FakeApp()
         let registration = try app.register(with: agent, build: "18")
         #expect(await registration.reply() == .refused(.otherBuild))
         #expect(await eventually { agent.otherBuildReports == 1 })
         #expect(!agent.service.isAppRegistered)
         #expect(agent.service.refusals == [.otherBuild: 1])
+    }
+
+    /// N2: an app of another build while the agent's bundle is unchanged is an old or other
+    /// copy. The agent refuses it and stays, so that copy cannot displace the installed agent.
+    @Test func anAppOfAnotherBuildIsRefusedAndTheCurrentAgentStays() async throws {
+        let agent = try Agent(build: "17", installedBuild: "17")
+        let app = try FakeApp()
+        let registration = try app.register(with: agent, build: "15")
+        #expect(await registration.reply() == .refused(.otherBuild))
+        #expect(await registration.waitForClose() != nil)
+        // Past the moment the agent would have exited, it has not asked to.
+        let current = try FakeApp()
+        let currentRegistration = try current.register(with: agent, build: "17")
+        #expect(await currentRegistration.reply() == .registered)
+        try await Task.sleep(for: .seconds(1))
+        #expect(agent.otherBuildReports == 0)
+        #expect(agent.service.isAppRegistered)
+    }
+
+    /// A bundle that is gone or unreadable counts as changed: the agent is outdated.
+    @Test func anAgentWhoseBundleIsGoneStepsAside() async throws {
+        let agent = try Agent(build: "17", installedBuild: .some(nil))
+        let app = try FakeApp()
+        #expect(await (try app.register(with: agent, build: "18")).reply() == .refused(.otherBuild))
+        #expect(await eventually { agent.otherBuildReports == 1 })
     }
 
     @Test func aRegistrationWithoutAnEndpointIsRefused() async throws {
@@ -174,7 +212,7 @@ struct AgentServiceTests {
         let agent = try Agent(appRequirement: Self.otherProgram())
         let app = try FakeApp()
         let registration = try app.register(with: agent)
-        #expect(await registration.waitForClose() == .peerGone)
+        #expect(await registration.waitForClose() != nil)
         #expect(registration.replies.messages.isEmpty)
         #expect(await eventually { agent.service.appRefusals == [.requirementNotSatisfied: 1] })
         #expect(!agent.service.isAppRegistered)
@@ -268,7 +306,7 @@ struct AgentServiceTests {
         let registration = try app.register(with: agent)
         #expect(await registration.reply() == .registered)
         agent.service.stop()
-        #expect(await registration.waitForClose() == .peerGone)
+        #expect(await registration.waitForClose() != nil)
         #expect(await eventually { !agent.service.isAppRegistered })
     }
 }
@@ -318,8 +356,10 @@ final class Agent: Sendable {
         toolRequirement: XPCPeerCodeRequirement? = nil,
         launchTimeout: TimeInterval = 120,
         launchSucceeds: Bool = true,
-        idleExitAfter: TimeInterval? = nil
+        idleExitAfter: TimeInterval? = nil,
+        installedBuild: String?? = .none
     ) throws {
+        let installed: String? = installedBuild ?? build
         let launcher = RecordingLauncher(succeeds: launchSucceeds)
         self.launcher = launcher
         let pin = try AgentServiceTests.ownPin()
@@ -336,6 +376,7 @@ final class Agent: Sendable {
                 idleExitAfter: idleExitAfter
             ),
             launcher: launcher,
+            installedBuild: { installed },
             onIdle: { counters.idle.add(1, ordering: .relaxed) },
             onOtherBuild: { counters.otherBuild.add(1, ordering: .relaxed) }
         )

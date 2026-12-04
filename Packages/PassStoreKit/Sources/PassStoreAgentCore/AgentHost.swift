@@ -38,6 +38,17 @@ public struct AgentHostApp: Hashable, Sendable {
         }
         return .success(AgentHostApp(bundleURL: bundle, build: build))
     }
+
+    /// The `CFBundleVersion` the bundle holds on disk now, read again: after an update it is no
+    /// longer `build`. `nil` when the bundle is gone, unreadable, or no longer PassStore.
+    public func installedBuild() -> String? {
+        guard let data = try? Data(contentsOf: bundleURL.appendingPathComponent("Contents/Info.plist")),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              plist["CFBundleIdentifier"] as? String == PassStoreSigningIdentifier.app,
+              let build = plist["CFBundleVersion"] as? String, AgentProtocol.isValidBuild(build)
+        else { return nil }
+        return build
+    }
 }
 
 /// The requirements the agent holds its peers to, derived from its own signature (X7): the app

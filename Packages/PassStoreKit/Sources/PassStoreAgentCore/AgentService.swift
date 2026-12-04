@@ -17,6 +17,8 @@ public protocol AgentAppLaunching: Sendable {
 ///   app, our team) by XPC on every message. One message per connection: `register` with the
 ///   app's listener endpoint attached, answered `registered` or `refused`. The connection then
 ///   stays open without traffic; its end ends the registration. A second message ends it too.
+///   While a registration is alive, another app instance is answered
+///   `refused(.alreadyRegistered)`; the registered one is never displaced (N1).
 /// - `….agent.cli` (`toolService`): every peer is held to `Configuration.toolRequirement` (the
 ///   `passstore` tool, our team). One message per connection: `endpoint`, answered with the
 ///   endpoint, or `appStarting` and later the endpoint or `appUnavailable`. The agent ends the
@@ -28,8 +30,11 @@ public protocol AgentAppLaunching: Sendable {
 ///
 /// **Lifetime.** While no app is registered, no tool waits and no launch runs for
 /// `idleExitAfter`, `onIdle` is called (the executable exits; launchd starts it again on the next
-/// lookup). After answering `refused(.otherBuild)`, `onOtherBuild` is called so the executable
-/// can exit and launchd start the agent of the build now installed.
+/// lookup). After answering `refused(.otherBuild)`, the agent asks `installedBuild` what its own
+/// bundle holds on disk now. Only if that differs from the build it started from (it is the
+/// outdated one) is `onOtherBuild` called, so the executable can exit and launchd start the
+/// agent of the build now installed. Otherwise the app is the other build (an old copy opened
+/// from elsewhere) and the agent stays: exiting would only let that copy displace it.
 ///
 /// All state lives on one serial queue.
 public final class AgentService: @unchecked Sendable {
@@ -81,12 +86,15 @@ public final class AgentService: @unchecked Sendable {
         case missingEndpoint
         /// A message after the one the link carries.
         case unexpectedMessage
+        /// Another app instance holds the registration.
+        case alreadyRegistered
     }
 
     public let configuration: Configuration
     private let launcher: any AgentAppLaunching
     private let now: @Sendable () -> Date
     private let onIdle: @Sendable () -> Void
+    private let installedBuild: @Sendable () -> String?
     private let onOtherBuild: @Sendable () -> Void
     private let onListenerFailed: @Sendable (XPCMessageListener.Service) -> Void
     private let queue = DispatchQueue(label: "app.makio.PassStore.agent.service")
@@ -109,6 +117,7 @@ public final class AgentService: @unchecked Sendable {
         configuration: Configuration,
         launcher: any AgentAppLaunching,
         now: @escaping @Sendable () -> Date = Date.init,
+        installedBuild: @escaping @Sendable () -> String?,
         onIdle: @escaping @Sendable () -> Void = {},
         onOtherBuild: @escaping @Sendable () -> Void = {},
         onListenerFailed: @escaping @Sendable (XPCMessageListener.Service) -> Void = { _ in }
@@ -117,6 +126,7 @@ public final class AgentService: @unchecked Sendable {
         self.launcher = launcher
         self.now = now
         self.onIdle = onIdle
+        self.installedBuild = installedBuild
         self.onOtherBuild = onOtherBuild
         self.onListenerFailed = onListenerFailed
         self.rendezvous = AgentRendezvous(configuration: configuration.rendezvous)
@@ -189,6 +199,8 @@ public final class AgentService: @unchecked Sendable {
     }
 
     public var isAppRegistered: Bool { queue.sync { rendezvous.isAppRegistered } }
+    /// The id of the current registration (each accepted `register` gets a new one).
+    public var registrationID: UInt64? { queue.sync { rendezvous.registrationID } }
     public var waitingToolCount: Int { queue.sync { rendezvous.waitingToolCount } }
     public var refusals: [Refusal: Int] { queue.sync { refusalCounts } }
     public var appRefusals: [XPCRefusalReason: Int] { queue.sync { appListener?.refusals ?? [:] } }
@@ -216,6 +228,10 @@ public final class AgentService: @unchecked Sendable {
                 answer(peer, .refused(.unsupportedProtocol), refusal: .unsupportedProtocol)
             case let .register(build) where build != configuration.build:
                 answer(peer, .refused(.otherBuild), refusal: .otherBuild)
+                // Step aside only for the build now installed in this agent's own bundle. An app
+                // of another build while the bundle is unchanged is an old (or other) copy:
+                // exiting would let launchd start that copy's agent, if it re-registered one.
+                guard installedBuild() != configuration.build else { return }
                 // Give XPC a moment to deliver the answer before the process goes.
                 queue.asyncAfter(deadline: .now() + 0.5) { [onOtherBuild] in onOtherBuild() }
             case .register:
@@ -224,10 +240,15 @@ public final class AgentService: @unchecked Sendable {
                     return
                 }
                 let id = nextRegistrationID
-                nextRegistrationID += 1
-                registrations[key] = (peer, id)
-                try? peer.send(AgentCodec.encode(AgentAppReply.registered))
-                perform(rendezvous.appRegistered(id: id, endpoint: endpoint))
+                switch rendezvous.appRegistered(id: id, endpoint: endpoint) {
+                case .alreadyRegistered:
+                    answer(peer, .refused(.alreadyRegistered), refusal: .alreadyRegistered)
+                case let .accepted(actions):
+                    nextRegistrationID += 1
+                    registrations[key] = (peer, id)
+                    try? peer.send(AgentCodec.encode(AgentAppReply.registered))
+                    perform(actions)
+                }
             }
         case let .closed(peer, _):
             let key = ObjectIdentifier(peer)
@@ -319,10 +340,6 @@ public final class AgentService: @unchecked Sendable {
                     perform(rendezvous.deadlinePassed(now: now()))
                     scheduleIdleCheck()
                 }
-            case let .endRegistration(id):
-                guard let entry = registrations.first(where: { $0.value.id == id }) else { continue }
-                registrations[entry.key] = nil
-                entry.value.peer.cancel()
             }
         }
     }

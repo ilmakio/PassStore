@@ -126,12 +126,16 @@ nonisolated struct TerminalAgentRequirements: Sendable {
 /// What the XPC path of terminal access needs from outside, so tests never reach launchd.
 struct TerminalAgentEnvironment {
     var resolveRequirements: () -> Result<TerminalAgentRequirements, TerminalAccessUnavailable>
-    var makeServiceManager: () -> any AgentServiceManaging
+    /// Called off the main thread, by `AgentRegistration`.
+    var makeServiceManager: @Sendable () -> any AgentServiceManaging
     /// A client of the agent's `….agent.app` service, holding the agent to `requirement`.
     var makeClient: (_ requirement: XPCPeerCodeRequirement) throws -> XPCMessageClient
-    /// Where the build that registered the agent is remembered.
+    /// Where the copy that registered the agent (build, path, signing) is remembered.
     var defaults: UserDefaults
     var retry = AgentLink.RetryPolicy()
+    /// This copy of the app, as `AgentRegistration` remembers who registered the agent.
+    var currentCopy: @Sendable () -> AgentRegistrationRecord = { AgentRegistrationRecord.current(identity: CodeSigning.ownIdentity()) }
+    var copyIsGone: @Sendable (AgentRegistrationRecord) -> Bool = AgentRegistrationRecord.copyIsGone
 
     /// PassStore Agent through launchd. `nil` in the App Store variant, which ships no agent.
     static func live(defaults: UserDefaults) -> TerminalAgentEnvironment? {
@@ -190,6 +194,11 @@ final class TerminalAccessController {
     @ObservationIgnored private(set) var agentLink: AgentLink?
     @ObservationIgnored private let agentEnvironment: TerminalAgentEnvironment?
     @ObservationIgnored private var registrationStore: AgentRegistration?
+    /// The registration's last answer, mirrored on the main actor.
+    @ObservationIgnored private var registrationState: AgentRegistration.State = .off
+    /// The latest registration change. Each one waits for the one before, so turning the flag
+    /// on and off quickly never runs `register` and `unregister` at the same time.
+    @ObservationIgnored private var registrationTask: Task<Void, Never>?
 
     @ObservationIgnored private let settings: AppSettingsStore
     @ObservationIgnored private let sessionManager: VaultSessionManager
@@ -345,15 +354,17 @@ final class TerminalAccessController {
         }
         self.xpcServer = xpcServer
 
-        let registration = agentRegistration(environment)
-        registration.turnOn()
+        // The link first: registering with launchd happens off the main thread and may take
+        // seconds; an agent that is already registered gets the endpoint meanwhile (F4).
         let link = AgentLink(build: build.build, retry: environment.retry) {
             try environment.makeClient(requirements.agent)
         }
         link.onStatusChange = { [weak self] _ in self?.updateAgentStatus() }
         agentLink = link
+        registrationState = .checking
         link.start(endpoint: endpoint)
         updateAgentStatus()
+        changeRegistration(environment, on: true)
     }
 
     private func agentRegistration(_ environment: TerminalAgentEnvironment) -> AgentRegistration {
@@ -361,15 +372,41 @@ final class TerminalAccessController {
         let registration = AgentRegistration(
             service: environment.makeServiceManager,
             defaults: environment.defaults,
-            build: Self.buildIdentity().build
+            current: environment.currentCopy,
+            copyIsGone: environment.copyIsGone
         )
         registrationStore = registration
         return registration
     }
 
+    /// Turns PassStore Agent's registration on or off, after any change still under way.
+    private func changeRegistration(_ environment: TerminalAgentEnvironment, on: Bool) {
+        let registration = agentRegistration(environment)
+        let previous = registrationTask
+        registrationTask = Task { [weak self] in
+            await previous?.value
+            let state = on ? await registration.turnOn() : await registration.turnOff()
+            self?.registrationChanged(to: state, on: on)
+        }
+    }
+
+    private func registrationChanged(to state: AgentRegistration.State, on: Bool) {
+        registrationState = state
+        if on {
+            updateAgentStatus()
+        } else if case let .failed(reason) = state, agentLink == nil {
+            agentStatus = .unavailable(reason)
+        }
+    }
+
+    /// Returns once every registration change asked for so far is done. For tests.
+    func registrationSettled() async {
+        await registrationTask?.value
+    }
+
     private func updateAgentStatus() {
-        guard let agentLink, let registrationStore else { return }
-        agentStatus = .active(registration: registrationStore.state, link: agentLink.status)
+        guard let agentLink else { return }
+        agentStatus = .active(registration: registrationState, link: agentLink.status)
     }
 
     private func stop(unregisteringAgent: Bool) {
@@ -386,9 +423,7 @@ final class TerminalAccessController {
         status = .off
         agentStatus = .off
         if unregisteringAgent, let agentEnvironment {
-            if case let .failed(reason) = agentRegistration(agentEnvironment).turnOff() {
-                agentStatus = .unavailable(reason)
-            }
+            changeRegistration(agentEnvironment, on: false)
         }
     }
 

@@ -4,12 +4,16 @@ import Foundation
 /// opened, and when a waiting tool is told the app is unavailable. `AgentService` feeds it
 /// events and carries out the actions it returns, in order.
 ///
-/// - **Registered app.** At most one registration at a time; a new one replaces the old one
-///   (the old connection is ended). The registration ends when the app's connection does.
+/// - **Registered app.** At most one registration at a time. While it lasts, another app
+///   instance asking to register is refused (`alreadyRegistered`) and the registered one is
+///   left alone: a second copy (`open -n`) can neither take the endpoint over nor make the two
+///   instances replace each other in a loop. The registration ends when the app's connection
+///   does; the other instance's next retry then gets it.
 /// - **Tool request.** With a registration, the tool gets the endpoint at once. Without one, it
 ///   is told `appStarting`, waits up to `launchTimeout`, and the app is opened once for all
-///   the tools waiting together (X4). The agent opens only its own bundle; nothing in a
-///   message names what to open.
+///   the tools waiting together (X4). A launch older than `launchTimeout` no longer counts as
+///   running: a request after it opens the app again, even while earlier tools still wait.
+///   The agent opens only its own bundle; nothing in a message names what to open.
 /// - **Bounds.** At most `maximumWaiters` tools wait at once; one more is told `busy`.
 ///
 /// Generic over the endpoint and the tool's key so tests can use plain values.
@@ -36,8 +40,13 @@ public struct AgentRendezvous<Endpoint, Tool: Hashable> {
         case openApp(attempt: UInt64)
         /// Call `deadlinePassed` at this time (or later).
         case wake(at: Date)
-        /// End the connection of a registration that a newer one replaced.
-        case endRegistration(UInt64)
+    }
+
+    public enum RegistrationOutcome {
+        /// The app is registered; carry out these actions.
+        case accepted([Action])
+        /// Another registration is alive: answer `refused(.alreadyRegistered)` and keep it.
+        case alreadyRegistered
     }
 
     private struct Registration {
@@ -54,6 +63,8 @@ public struct AgentRendezvous<Endpoint, Tool: Hashable> {
     private var registration: Registration?
     private var waiters: [Waiter] = []
     private var isOpeningApp = false
+    /// When the current launch attempt started.
+    private var launchStarted: Date?
     private var launchAttempt: UInt64 = 0
 
     public init(configuration: Configuration = Configuration()) {
@@ -71,14 +82,13 @@ public struct AgentRendezvous<Endpoint, Tool: Hashable> {
 
     // MARK: Events
 
-    public mutating func appRegistered(id: UInt64, endpoint: Endpoint) -> [Action] {
-        var actions: [Action] = []
-        if let previous = registration, previous.id != id { actions.append(.endRegistration(previous.id)) }
+    public mutating func appRegistered(id: UInt64, endpoint: Endpoint) -> RegistrationOutcome {
+        if let registration, registration.id != id { return .alreadyRegistered }
         registration = Registration(id: id, endpoint: endpoint)
         isOpeningApp = false
-        actions += waiters.map { .giveEndpoint($0.tool, endpoint) }
-        waiters.removeAll()
-        return actions
+        launchStarted = nil
+        defer { waiters.removeAll() }
+        return .accepted(waiters.map { .giveEndpoint($0.tool, endpoint) })
     }
 
     /// The connection of registration `id` ended. Stale ids (already replaced) change nothing.
@@ -93,8 +103,14 @@ public struct AgentRendezvous<Endpoint, Tool: Hashable> {
         let deadline = now.addingTimeInterval(configuration.launchTimeout)
         waiters.append(Waiter(tool: tool, deadline: deadline))
         var actions: [Action] = [.tellStarting(tool)]
-        if !isOpeningApp {
+        // A launch that has had its whole timeout without the app registering (the app died
+        // on the way, or never came up) is not waited on any longer, even if tools that came
+        // later still wait: otherwise requests arriving less than `launchTimeout` apart would
+        // keep it "running" forever and the app would never be opened again.
+        let launchIsStale = launchStarted.map { now.timeIntervalSince($0) >= configuration.launchTimeout } ?? true
+        if !isOpeningApp || launchIsStale {
             isOpeningApp = true
+            launchStarted = now
             launchAttempt += 1
             actions.append(.openApp(attempt: launchAttempt))
         }
@@ -113,6 +129,7 @@ public struct AgentRendezvous<Endpoint, Tool: Hashable> {
     public mutating func launchFinished(attempt: UInt64, succeeded: Bool) -> [Action] {
         guard !succeeded, isOpeningApp, attempt == launchAttempt else { return [] }
         isOpeningApp = false
+        launchStarted = nil
         defer { waiters.removeAll() }
         return waiters.map { .tellUnavailable($0.tool, .launchFailed) }
     }
@@ -121,7 +138,10 @@ public struct AgentRendezvous<Endpoint, Tool: Hashable> {
         let expired = waiters.filter { $0.deadline <= now }
         waiters.removeAll { $0.deadline <= now }
         // Once nobody waits, a later request opens the app again.
-        if waiters.isEmpty { isOpeningApp = false }
+        if waiters.isEmpty {
+            isOpeningApp = false
+            launchStarted = nil
+        }
         return expired.map { .tellUnavailable($0.tool, .timedOut) }
     }
 }

@@ -10,8 +10,9 @@ import PassStoreIPC
 
 private let log = Logger(subsystem: PassStoreAgentNames.label, category: "agent")
 
-// A configuration that cannot work exits with status 0, so launchd does not restart it in a
-// loop (`KeepAlive` restarts only unsuccessful exits); the next lookup starts it again.
+// A configuration that cannot work exits. The plist has no `KeepAlive` and no `RunAtLoad`:
+// launchd starts the agent only on demand, when the app or the tool looks up one of its
+// services, so an exit (idle, refusal, crash) is never followed by a restart loop.
 func exitQuietly(_ message: String) -> Never {
     log.error("\(message, privacy: .public)")
     exit(EXIT_SUCCESS)
@@ -34,8 +35,9 @@ case .failure: exitQuietly("needs a signed build; serving nothing")
 let service = AgentService(
     configuration: .init(appRequirement: requirements.app, toolRequirement: requirements.tool, build: host.build),
     launcher: WorkspaceAppLauncher(appURL: host.bundleURL),
+    installedBuild: { host.installedBuild() },
     onIdle: { exit(EXIT_SUCCESS) },
-    onOtherBuild: { exitQuietly("the app is another build; exiting so launchd starts the installed agent") },
+    onOtherBuild: { exitQuietly("this agent's bundle was updated; exiting so launchd starts the installed agent") },
     onListenerFailed: { service in exitQuietly("launchd did not hand over \(service)") }
 )
 service.start()

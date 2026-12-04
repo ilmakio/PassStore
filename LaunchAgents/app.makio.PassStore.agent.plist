@@ -21,10 +21,5 @@
 	<string>Aqua</string>
 	<key>ProcessType</key>
 	<string>Interactive</string>
-	<key>KeepAlive</key>
-	<dict>
-		<key>SuccessfulExit</key>
-		<false/>
-	</dict>
 </dict>
 </plist>

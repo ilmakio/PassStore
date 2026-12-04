@@ -33,6 +33,20 @@ struct AgentHostTests {
         #expect(host.build == "42")
     }
 
+    /// N2: the agent tells an update of its own bundle from an app of another build by reading
+    /// the bundle again.
+    @Test func theInstalledBuildIsReadAgainFromDisk() throws {
+        let bundle = try FakeBundle()
+        let host = try AgentHostApp.locate(executablePath: bundle.executable.path).get()
+        #expect(host.installedBuild() == "42")
+        try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "app.makio.PassStore", "CFBundleVersion": "43"], format: .xml, options: 0)
+            .write(to: bundle.app.appendingPathComponent("Contents/Info.plist"))
+        #expect(host.build == "42")
+        #expect(host.installedBuild() == "43")
+        try FileManager.default.removeItem(at: bundle.app)
+        #expect(host.installedBuild() == nil)
+    }
+
     @Test func aLinkIsResolvedToWhereItPoints() throws {
         let bundle = try FakeBundle()
         let link = bundle.root.appendingPathComponent("Other.app/Contents/Helpers/PassStoreAgent")

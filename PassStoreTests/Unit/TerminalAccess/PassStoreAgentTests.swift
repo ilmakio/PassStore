@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import PassStoreAgentCore
 @_spi(Testing) import PassStoreIPC
+import Synchronization
 import Testing
 import XPC
 @testable import PassStore
@@ -19,114 +20,266 @@ import XPC
 
 // MARK: - Registration with launchd (X5)
 
-@MainActor
-final class FakeAgentServiceManager: AgentServiceManaging {
-    var status: AgentServiceStatus
-    var statusAfterRegister: AgentServiceStatus = .enabled
-    var registerError: (any Error)?
-    var unregisterError: (any Error)?
-    private(set) var calls: [String] = []
+/// A stand-in for `SMAppService`. Like launchd, it finishes an unregistration later than the
+/// call that starts it: `register` while the old job is still being removed fails, so only an
+/// `unregister` that is awaited to the end lets the next `register` through.
+nonisolated final class FakeAgentServiceManager: AgentServiceManaging, @unchecked Sendable {
+    private struct State {
+        var status: AgentServiceStatus
+        var statusAfterRegister: AgentServiceStatus = .enabled
+        var registerError: (any Error)?
+        var unregisterError: (any Error)?
+        var calls: [String] = []
+        var callsOnMainThread = 0
+        var removing = false
+        var holdUnregister = false
+        var heldUnregisters: [CheckedContinuation<Void, Never>] = []
+    }
+
+    private let state: Mutex<State>
+    private let made = Atomic<Int>(0)
 
     init(status: AgentServiceStatus = .notRegistered) {
-        self.status = status
+        state = Mutex(State(status: status))
+    }
+
+    var status: AgentServiceStatus {
+        state.withLock {
+            if pthread_main_np() != 0 { $0.callsOnMainThread += 1 }
+            return $0.status
+        }
+    }
+
+    var statusAfterRegister: AgentServiceStatus {
+        get { state.withLock { $0.statusAfterRegister } }
+        set { state.withLock { $0.statusAfterRegister = newValue } }
+    }
+
+    var registerError: (any Error)? {
+        get { state.withLock { $0.registerError } }
+        set { state.withLock { $0.registerError = newValue } }
+    }
+
+    var unregisterError: (any Error)? {
+        get { state.withLock { $0.unregisterError } }
+        set { state.withLock { $0.unregisterError = newValue } }
+    }
+
+    /// `unregister` stays in progress until `finishUnregister()`.
+    var holdsUnregister: Bool {
+        get { state.withLock { $0.holdUnregister } }
+        set { state.withLock { $0.holdUnregister = newValue } }
+    }
+
+    var calls: [String] { state.withLock { $0.calls } }
+    /// Calls that reached ServiceManagement on the main thread.
+    var callsOnMainThread: Int { state.withLock { $0.callsOnMainThread } }
+    var isUnregisterHeld: Bool { state.withLock { !$0.heldUnregisters.isEmpty } }
+    /// How many times a registration asked for this service.
+    var managersMade: Int { made.load(ordering: .relaxed) }
+
+    /// What `TerminalAgentEnvironment.makeServiceManager` returns.
+    func make() -> any AgentServiceManaging {
+        made.add(1, ordering: .relaxed)
+        return self
     }
 
     func register() throws {
-        calls.append("register")
-        if let registerError { throw registerError }
-        status = statusAfterRegister
+        try state.withLock {
+            $0.calls.append("register")
+            if pthread_main_np() != 0 { $0.callsOnMainThread += 1 }
+            if let error = $0.registerError { throw error }
+            // launchd still removing the old job: the new registration collides with it.
+            if $0.removing { throw POSIXError(.EBUSY) }
+            $0.status = $0.statusAfterRegister
+        }
     }
 
-    func unregister() throws {
-        calls.append("unregister")
-        if let unregisterError { throw unregisterError }
-        status = .notRegistered
+    func unregister() async throws {
+        let hold = try state.withLock {
+            $0.calls.append("unregister")
+            if pthread_main_np() != 0 { $0.callsOnMainThread += 1 }
+            if let error = $0.unregisterError { throw error }
+            $0.status = .notRegistered
+            $0.removing = true
+            return $0.holdUnregister
+        }
+        if hold {
+            await withCheckedContinuation { continuation in
+                state.withLock { $0.heldUnregisters.append(continuation) }
+            }
+        }
+        state.withLock { $0.removing = false }
+    }
+
+    func finishUnregister() {
+        let held = state.withLock { state in
+            defer { state.heldUnregisters.removeAll() }
+            return state.heldUnregisters
+        }
+        for continuation in held { continuation.resume() }
     }
 }
 
-@MainActor
-@Suite(.serialized)
+@Suite(.serialized, .timeLimit(.minutes(3)))
 struct AgentRegistrationTests {
     let defaults = UserDefaults(suiteName: "PassStoreAgentRegistrationTests-\(UUID().uuidString)")!
 
-    func registration(_ fake: FakeAgentServiceManager, build: String = "16") -> AgentRegistration {
-        AgentRegistration(service: { fake }, defaults: defaults, build: build)
+    static let installed = AgentRegistrationRecord(build: "16", bundlePath: "/Applications/PassStore.app", signing: "developerTeam:ABCDE12345")
+    static let oldCopy = AgentRegistrationRecord(build: "15", bundlePath: "/Users/someone/Downloads/PassStore.app", signing: "developerTeam:ABCDE12345")
+
+    func registration(
+        _ fake: FakeAgentServiceManager,
+        current: AgentRegistrationRecord = Self.installed,
+        gone: Set<String> = []
+    ) -> AgentRegistration {
+        AgentRegistration(service: { fake.make() }, defaults: defaults, current: { current }, copyIsGone: { gone.contains($0.bundlePath) })
     }
 
-    var registeredBuild: String? { defaults.string(forKey: AgentRegistration.registeredBuildKey) }
+    var recorded: AgentRegistrationRecord? { AgentRegistrationRecord(defaults.dictionary(forKey: AgentRegistration.recordKey)) }
+    func record(_ record: AgentRegistrationRecord) { defaults.set(record.dictionary, forKey: AgentRegistration.recordKey) }
 
-    @Test func turningOnRegistersOnceAndRemembersTheBuild() {
+    @Test func turningOnRegistersOnceAndRemembersTheCopy() async {
         let fake = FakeAgentServiceManager()
         let registration = registration(fake)
-        #expect(registration.turnOn() == .enabled)
+        #expect(await registration.turnOn() == .enabled)
         #expect(fake.calls == ["register"])
-        #expect(registeredBuild == "16")
-        // Already registered by this build: macOS is not asked again (no second notification).
-        #expect(registration.turnOn() == .enabled)
+        #expect(recorded == Self.installed)
+        // Already registered by this copy: macOS is not asked again (no second notification).
+        #expect(await registration.turnOn() == .enabled)
         #expect(fake.calls == ["register"])
     }
 
-    /// After an update, `SMAppService` wants the old registration removed first.
-    @Test func anotherBuildIsReRegistered() {
-        defaults.set("15", forKey: AgentRegistration.registeredBuildKey)
+    /// After an update in place, `SMAppService` wants the old registration removed first, and
+    /// removed completely: `register` waits until launchd has finished the removal (F4).
+    @Test func anUpdateInPlaceIsReRegisteredAfterTheRemovalFinished() async {
+        record(AgentRegistrationRecord(build: "15", bundlePath: Self.installed.bundlePath, signing: Self.installed.signing))
         let fake = FakeAgentServiceManager(status: .enabled)
-        #expect(registration(fake).turnOn() == .enabled)
+        fake.holdsUnregister = true
+        let registration = registration(fake)
+        let turningOn = Task { await registration.turnOn() }
+        #expect(await eventuallyAcrossThreads({ fake.isUnregisterHeld }, timeout: 60))
+        // launchd is still removing the old job: nothing registers in the meantime.
+        #expect(fake.calls == ["unregister"])
+        fake.finishUnregister()
+        #expect(await turningOn.value == .enabled)
         #expect(fake.calls == ["unregister", "register"])
-        #expect(registeredBuild == "16")
+        #expect(recorded == Self.installed)
     }
 
-    @Test func waitingForTheOwnersApprovalIsReportedAndNotRetried() {
+    /// N2: an old copy opened from elsewhere never moves the agent to its own bundle while the
+    /// copy that registered it is still there.
+    @Test func anotherCopyThatIsStillThereKeepsTheRegistration() async {
+        record(Self.installed)
+        let fake = FakeAgentServiceManager(status: .enabled)
+        #expect(await registration(fake, current: Self.oldCopy).turnOn() == .registeredByAnotherCopy)
+        #expect(fake.calls.isEmpty)
+        #expect(recorded == Self.installed)
+        // Not even a newer build elsewhere takes it over (only turning the flag off and on does).
+        let newerElsewhere = AgentRegistrationRecord(build: "17", bundlePath: "/Users/someone/Desktop/PassStore.app", signing: Self.installed.signing)
+        #expect(await registration(fake, current: newerElsewhere).turnOn() == .registeredByAnotherCopy)
+        #expect(fake.calls.isEmpty)
+    }
+
+    /// The copy that registered the agent was deleted or replaced: this one takes over.
+    @Test func aCopyThatIsGoneLeavesTheRegistrationToThisOne() async {
+        record(Self.oldCopy)
+        let fake = FakeAgentServiceManager(status: .enabled)
+        #expect(await registration(fake, gone: [Self.oldCopy.bundlePath]).turnOn() == .enabled)
+        #expect(fake.calls == ["unregister", "register"])
+        #expect(recorded == Self.installed)
+    }
+
+    @Test func theDecisionTable() {
+        let installed = Self.installed
+        let decide = { (status: AgentServiceStatus, recorded: AgentRegistrationRecord?, current: AgentRegistrationRecord, gone: Bool) in
+            AgentRegistration.decide(status: status, recorded: recorded, current: current, copyIsGone: { _ in gone })
+        }
+        // Missing: register, whoever recorded what.
+        #expect(decide(.notRegistered, installed, Self.oldCopy, false) == .register)
+        #expect(decide(.notFound, nil, installed, false) == .register)
+        // Registered with no record (a copy that left none): take it.
+        #expect(decide(.enabled, nil, installed, false) == .reregister)
+        #expect(decide(.enabled, installed, installed, false) == .keep)
+        #expect(decide(.requiresApproval, installed, installed, false) == .keep)
+        // Same path, other build or signing: the registered copy was replaced by this one.
+        var rebuilt = installed
+        rebuilt.signing = "developerTeam:ZYXWV98765"
+        #expect(decide(.enabled, installed, rebuilt, false) == .reregister)
+        #expect(decide(.enabled, Self.oldCopy, AgentRegistrationRecord(build: "14", bundlePath: Self.oldCopy.bundlePath, signing: Self.oldCopy.signing), false) == .reregister)
+        // Another path: only when that copy is gone.
+        #expect(decide(.enabled, installed, Self.oldCopy, false) == .leaveToOtherCopy)
+        #expect(decide(.enabled, Self.oldCopy, installed, false) == .leaveToOtherCopy)
+        #expect(decide(.enabled, Self.oldCopy, installed, true) == .reregister)
+    }
+
+    /// A copy whose bundle cannot be read (as the sandbox answers for a path it does not
+    /// allow) is not gone; one that is deleted, or now holds another build, is.
+    @Test func aCopyIsGoneOnlyWhenItSurelyIs() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AgentRegistrationTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = root.appendingPathComponent("PassStore.app")
+        try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        let plist = app.appendingPathComponent("Contents/Info.plist")
+        try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "app.makio.PassStore", "CFBundleVersion": "16"], format: .xml, options: 0).write(to: plist)
+        let record = AgentRegistrationRecord(build: "16", bundlePath: app.path, signing: "x")
+        #expect(!AgentRegistrationRecord.copyIsGone(record))
+        #expect(AgentRegistrationRecord.copyIsGone(AgentRegistrationRecord(build: "15", bundlePath: app.path, signing: "x")))
+        // Unreadable (permission denied): not gone.
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: app.appendingPathComponent("Contents").path)
+        #expect(!AgentRegistrationRecord.copyIsGone(record))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: app.appendingPathComponent("Contents").path)
+        try FileManager.default.removeItem(at: app)
+        #expect(AgentRegistrationRecord.copyIsGone(record))
+    }
+
+    @Test func waitingForTheOwnersApprovalIsReportedAndNotRetried() async {
         let fake = FakeAgentServiceManager()
         fake.statusAfterRegister = .requiresApproval
         let registration = registration(fake)
-        #expect(registration.turnOn() == .requiresApproval)
-        #expect(registration.turnOn() == .requiresApproval)
+        #expect(await registration.turnOn() == .requiresApproval)
+        #expect(await registration.turnOn() == .requiresApproval)
         #expect(fake.calls == ["register"])
-        #expect(registeredBuild == "16")
+        #expect(recorded == Self.installed)
     }
 
-    @Test func aFailedRegistrationIsReportedAndNotRemembered() {
+    @Test func aFailedRegistrationIsReportedAndNotRemembered() async {
         let fake = FakeAgentServiceManager()
         fake.registerError = POSIXError(.EPERM)
-        #expect(registration(fake).turnOn() == .failed(POSIXError(.EPERM).localizedDescription))
-        #expect(registeredBuild == nil)
+        #expect(await registration(fake).turnOn() == .failed(POSIXError(.EPERM).localizedDescription))
+        #expect(recorded == nil)
     }
 
-    @Test func turningOffUnregistersWhatThisAppRegistered() {
+    @Test func turningOffUnregistersWhatThisAppRegistered() async {
         let fake = FakeAgentServiceManager()
         let registration = registration(fake)
-        registration.turnOn()
-        #expect(registration.turnOff() == .off)
+        await registration.turnOn()
+        #expect(await registration.turnOff() == .off)
         #expect(fake.calls == ["register", "unregister"])
-        #expect(registeredBuild == nil)
+        #expect(recorded == nil)
     }
 
     /// A user who never turned terminal access on never has ServiceManagement asked anything.
-    @Test func turningOffWhenNeverOnTouchesNothing() {
-        var made = 0
-        let registration = AgentRegistration(
-            service: { made += 1; return FakeAgentServiceManager(status: .enabled) },
-            defaults: defaults,
-            build: "16"
-        )
-        #expect(registration.turnOff() == .off)
-        #expect(made == 0)
+    @Test func turningOffWhenNeverOnTouchesNothing() async {
+        let fake = FakeAgentServiceManager(status: .enabled)
+        #expect(await registration(fake).turnOff() == .off)
+        #expect(fake.managersMade == 0)
     }
 
-    @Test func aRegistrationRemovedInSystemSettingsIsForgotten() {
-        defaults.set("16", forKey: AgentRegistration.registeredBuildKey)
+    @Test func aRegistrationRemovedInSystemSettingsIsForgotten() async {
+        record(Self.installed)
         let fake = FakeAgentServiceManager(status: .notRegistered)
-        #expect(registration(fake).turnOff() == .off)
+        #expect(await registration(fake).turnOff() == .off)
         #expect(fake.calls.isEmpty)
-        #expect(registeredBuild == nil)
+        #expect(recorded == nil)
     }
 
-    @Test func aFailedUnregistrationIsKeptForTheNextTry() {
-        defaults.set("16", forKey: AgentRegistration.registeredBuildKey)
+    @Test func aFailedUnregistrationIsKeptForTheNextTry() async {
+        record(Self.installed)
         let fake = FakeAgentServiceManager(status: .enabled)
         fake.unregisterError = POSIXError(.EBUSY)
-        #expect(registration(fake).turnOff() == .failed(POSIXError(.EBUSY).localizedDescription))
-        #expect(registeredBuild == "16")
+        #expect(await registration(fake).turnOff() == .failed(POSIXError(.EBUSY).localizedDescription))
+        #expect(recorded == Self.installed)
     }
 }
 
@@ -154,7 +307,8 @@ final class InProcessAgent {
                 appService: .anonymous, toolService: .anonymous, appRequirement: pin, toolRequirement: pin, build: build,
                 rendezvous: .init(launchTimeout: 600), idleExitAfter: nil
             ),
-            launcher: NeverLaunches()
+            launcher: NeverLaunches(),
+            installedBuild: { build }
         )
         service.start()
         return service
@@ -271,6 +425,48 @@ struct AgentLinkTests {
         #expect(link.status != .registered)
     }
 
+    /// N1: a second instance of the app (`open -n`) against the same agent. The first keeps its
+    /// registration and its one connection; the second is told to wait, asks again with growing
+    /// delays, and takes over only once the first is gone. No churn.
+    @Test func twoInstancesDoNotTakeTheRegistrationFromEachOther() async throws {
+        let agent = try InProcessAgent()
+        defer { agent.stop() }
+        let firstListener = try Self.appListener()
+        defer { firstListener.cancel() }
+        let secondListener = try Self.appListener()
+        defer { secondListener.cancel() }
+        var firstClients = 0
+        var secondClients = 0
+        let first = AgentLink(build: agent.build, retry: Self.fastRetry) {
+            firstClients += 1
+            return try agent.makeClient()
+        }
+        defer { first.stop() }
+        let second = AgentLink(build: agent.build, retry: Self.fastRetry) {
+            secondClients += 1
+            return try agent.makeClient()
+        }
+        defer { second.stop() }
+
+        first.start(endpoint: try firstListener.endpoint())
+        #expect(await eventuallyAcrossThreads({ first.status == .registered && agent.service.isAppRegistered }, timeout: 60))
+        let registration = agent.service.registrationID
+        second.start(endpoint: try secondListener.endpoint())
+        #expect(await eventuallyAcrossThreads({ second.status == .anotherInstanceRegistered }, timeout: 60))
+        // Several of the second one's retries later, nothing has moved.
+        #expect(await eventuallyAcrossThreads({ secondClients >= 3 }, timeout: 60))
+        #expect(first.status == .registered)
+        #expect(firstClients == 1)
+        #expect(agent.service.registrationID == registration)
+        #expect(second.status == .anotherInstanceRegistered)
+
+        // The first instance quits: the second one gets the registration on its next try.
+        first.stop()
+        #expect(await eventuallyAcrossThreads({ second.status == .registered }, timeout: 60))
+        #expect(agent.service.registrationID != registration)
+        #expect(agent.service.isAppRegistered)
+    }
+
     @Test func anAgentOfAnotherBuildIsRetriedAFewTimesThenLeftAlone() async throws {
         let agent = try InProcessAgent(build: "999")
         defer { agent.stop() }
@@ -324,7 +520,7 @@ struct TerminalAccessAgentTests {
         let agent: InProcessAgent
         let manager = FakeAgentServiceManager()
         let defaults: UserDefaults
-        private(set) var managersMade = 0
+        var managersMade: Int { manager.managersMade }
 
         init(ownIdentity: Observed<CodeIdentity>? = nil) throws {
             defaults = UserDefaults(suiteName: "PassStoreTerminalAccessAgentTests-\(UUID().uuidString)")!
@@ -339,17 +535,13 @@ struct TerminalAccessAgentTests {
                     if let ownIdentity { return TerminalAgentRequirements.resolve(ownIdentity: ownIdentity) }
                     return .success(TerminalAgentRequirements(tool: pin, agent: pin))
                 },
-                makeServiceManager: { manager },
+                makeServiceManager: { manager.make() },
                 makeClient: { requirement in try MainActor.assumeIsolated { try agent.makeClient(requirement) } },
                 defaults: defaults
             )
             environment.retry = AgentLinkTests.fastRetry
-            let counting = environment.makeServiceManager
-            weak var weakSelf: Fixture?
-            environment.makeServiceManager = {
-                weakSelf?.managersMade += 1
-                return counting()
-            }
+            environment.currentCopy = { AgentRegistrationTests.installed }
+            environment.copyIsGone = { _ in false }
             controller = TerminalAccessController(
                 settings: container.settings,
                 sessionManager: container.sessionManager,
@@ -363,7 +555,6 @@ struct TerminalAccessAgentTests {
                 readSessionState: { SystemSessionState() },
                 agentEnvironment: environment
             )
-            weakSelf = self
         }
 
         isolated deinit {
@@ -379,6 +570,7 @@ struct TerminalAccessAgentTests {
 
         #expect(fixture.controller.server == nil)
         #expect(fixture.controller.xpcServer != nil)
+        await fixture.controller.registrationSettled()
         #expect(fixture.manager.calls == ["register"])
         #expect(await eventuallyAcrossThreads({ fixture.agent.service.isAppRegistered }, timeout: 60))
         #expect(await eventuallyAcrossThreads({
@@ -415,8 +607,9 @@ struct TerminalAccessAgentTests {
         fixture.controller.refresh()
         #expect(fixture.controller.xpcServer == nil)
         #expect(fixture.controller.agentStatus == .off)
+        await fixture.controller.registrationSettled()
         #expect(fixture.manager.calls == ["register", "unregister"])
-        #expect(fixture.defaults.string(forKey: AgentRegistration.registeredBuildKey) == nil)
+        #expect(fixture.defaults.dictionary(forKey: AgentRegistration.recordKey) == nil)
         #expect(await eventuallyAcrossThreads({ !fixture.agent.service.isAppRegistered }, timeout: 60))
         let (reply, _) = try await fixture.agent.askForEndpoint()
         #expect(reply == .appUnavailable(.launchFailed))
@@ -430,9 +623,40 @@ struct TerminalAccessAgentTests {
         #expect(await eventuallyAcrossThreads({ fixture.agent.service.isAppRegistered }, timeout: 60))
 
         fixture.controller.shutdown()
+        await fixture.controller.registrationSettled()
         #expect(fixture.manager.calls == ["register"])
-        #expect(fixture.defaults.string(forKey: AgentRegistration.registeredBuildKey) != nil)
+        #expect(fixture.defaults.dictionary(forKey: AgentRegistration.recordKey) != nil)
         #expect(await eventuallyAcrossThreads({ !fixture.agent.service.isAppRegistered }, timeout: 60))
+    }
+
+    /// F4: launch does not wait for ServiceManagement. The link starts at once, and every
+    /// `SMAppService` call happens off the main thread.
+    @Test func registeringWithLaunchdNeverBlocksTheMainThread() async throws {
+        let fixture = try Fixture()
+        fixture.container.settings.terminalAccessEnabled = true
+        fixture.controller.refresh()
+        // Nothing has asked launchd yet, but the link is already on its way.
+        #expect(fixture.manager.calls.isEmpty)
+        #expect(fixture.controller.agentLink != nil)
+        guard case .active(registration: .checking, link: _) = fixture.controller.agentStatus else {
+            Issue.record("unexpected status \(fixture.controller.agentStatus)")
+            return
+        }
+        await fixture.controller.registrationSettled()
+        #expect(fixture.manager.calls == ["register"])
+        #expect(fixture.manager.callsOnMainThread == 0)
+        #expect(await eventuallyAcrossThreads({
+            fixture.controller.agentStatus == .active(registration: .enabled, link: .registered)
+        }, timeout: 60))
+
+        // Off and on again quickly: the changes run one after the other, never overlapping.
+        fixture.container.settings.terminalAccessEnabled = false
+        fixture.controller.refresh()
+        fixture.container.settings.terminalAccessEnabled = true
+        fixture.controller.refresh()
+        await fixture.controller.registrationSettled()
+        #expect(fixture.manager.calls == ["register", "unregister", "register"])
+        #expect(fixture.manager.callsOnMainThread == 0)
     }
 
     @Test func lockingClosesTheToolsConnections() async throws {
@@ -452,7 +676,7 @@ struct TerminalAccessAgentTests {
     }
 
     /// X7: an unsigned build serves nothing over XPC and registers nothing.
-    @Test func anUnsignedBuildRegistersNothing() throws {
+    @Test func anUnsignedBuildRegistersNothing() async throws {
         let adHoc = CodeIdentity(
             signingIdentifier: "app.makio.PassStore", teamIdentifier: nil, validityError: nil,
             anchor: .adHoc, isPlatformBinary: false, isHardenedRuntime: false, cdhash: nil
@@ -463,14 +687,16 @@ struct TerminalAccessAgentTests {
         #expect(fixture.controller.agentStatus == .unavailable(TerminalAccessUnavailable.needsSignedBuild.description))
         #expect(fixture.controller.xpcServer == nil)
         #expect(fixture.controller.service == nil)
+        await fixture.controller.registrationSettled()
         #expect(fixture.managersMade == 0)
         #expect(fixture.manager.calls.isEmpty)
     }
 
     /// With the flag off, launch never asks ServiceManagement anything.
-    @Test func theFlagOffAtLaunchTouchesNothing() throws {
+    @Test func theFlagOffAtLaunchTouchesNothing() async throws {
         let fixture = try Fixture()
         fixture.controller.activate()
+        await fixture.controller.registrationSettled()
         #expect(fixture.controller.agentStatus == .off)
         #expect(fixture.managersMade == 0)
     }
@@ -513,10 +739,11 @@ struct PassStoreAgentBundleTests {
         #expect(plist["MachServices"] as? [String: Bool] == [PassStoreAgentNames.appService: true, PassStoreAgentNames.toolService: true])
         #expect(plist["LimitLoadToSessionType"] as? String == "Aqua")
         #expect(plist["ProcessType"] as? String == "Interactive")
-        #expect(plist["KeepAlive"] as? [String: Bool] == ["SuccessfulExit": false])
-        // Nothing else: no program arguments, environment or sockets the design did not ask for.
+        // Nothing else: no program arguments, environment or sockets the design did not ask for,
+        // and no `KeepAlive` or `RunAtLoad` (either one would start the agent without a lookup,
+        // against X5's launch on demand).
         #expect(Set(plist.keys) == [
-            "Label", "BundleProgram", "AssociatedBundleIdentifiers", "MachServices", "LimitLoadToSessionType", "ProcessType", "KeepAlive",
+            "Label", "BundleProgram", "AssociatedBundleIdentifiers", "MachServices", "LimitLoadToSessionType", "ProcessType",
         ])
         // The agent is found where its own code looks for itself.
         #expect(AgentHostApp.locate(executablePath: agent.path).map(\.build) == .success(TerminalAccessController.buildIdentity().build))
