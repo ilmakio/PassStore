@@ -4,6 +4,50 @@ All notable changes to PassStore are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- **Share secrets with another PassStore user.** Share with… encrypts the selected items for one
+  contact, as a `.pshare` file or as text to paste into a chat or a mail. The encryption is
+  post-quantum hybrid (HPKE with X-Wing, which combines ML-KEM-768 and X25519), so a share somebody
+  captures today stays unreadable even if X25519 is broken later. A share is signed with your
+  ML-DSA-65 key unless you choose to send it anonymously. Open Shared Secrets… shows who a share is
+  from and what it would add before anything is written, and takes the same pre-import copy and undo
+  step as restoring a backup. An item you already have is updated in place only when the share is
+  signed by a contact you verified and that contact is where the item came from. If the item has no
+  recorded origin, a verified contact's share can update it only after you confirm, item by item. Everything else arrives as a
+  separate "(shared)" copy and never changes an existing item. Your sharing key and your contacts
+  live inside the encrypted vault (Settings › Data › Sharing).
+- **Key Pair items.** A new item type for a key pair: algorithm, public key, private key, fingerprint
+  and, for Ed25519, a comment. Generate Key Pair — from the new-item sheet, Vault › Generate Key
+  Pair… or the command palette — makes Ed25519 keys for SSH by default, and ML-DSA-65/87,
+  ML-KEM-768/1024 and X-Wing keys for post-quantum work, each with a plain note on where it can and
+  cannot be used today: GitHub and GitLab accept none of the post-quantum ones as SSH keys, and
+  X-Wing has no standard key file format yet. Regenerating asks first. Paste Private Key reads an
+  unencrypted OpenSSH Ed25519 key and fills in its public key and fingerprint; any other key is
+  stored as pasted. Copy Public Key is the item's quick copy; Copy Private Key is concealed, stays
+  on this Mac and clears on its own. A key saved to a file is written readable only by you, with a
+  warning that the file is no longer protected by the vault. Vault Health does not grade a private
+  key for strength — it is generated key material, not a password somebody chose — but still
+  reports one reused across items.
+- **Keyboard shortcuts for what you do to a secret,** all listed in the Vault menu: Edit Item (⌘E,
+  or Return in the list), Duplicate (⌘D), Add to Favorites (⇧⌘F), Archive (⌃⌘A) and Move to
+  Recently Deleted (⌘⌫). They act on every highlighted item at once, and ⌘⌫ in a text field still
+  deletes to the start of the line. The command palette can now also edit, duplicate, favourite,
+  archive and delete the selected item, open its history, update it from its linked file, scan a
+  folder for secrets and import from developer tools.
+- **An update notice instead of an interruption.** When the daily check finds a new version, a
+  notice appears at the top of the item list, in the menu bar panel and in Settings › General ›
+  Software Updates, and Sparkle's window opens only when you click it. Critical updates still open
+  it straight away. Notify Me About Updates… in the same place adds one system notification per
+  version; PassStore never asks for that permission on its own.
+- **Update checks are visible and can be turned off.** Settings › General › Software Updates has a
+  Check for updates automatically switch that shows and changes Sparkle's own setting, and Check
+  Now works with it off. Setup's last step says PassStore checks once a day and that nothing from
+  the vault is sent.
+- **Setup can open a vault that already exists.** Open an existing vault… on the first screen opens
+  a vault in a folder — one another Mac syncs, say — with its own password, without creating a new
+  vault first.
+
 ### Changed
 
 - **Moving to Recently Deleted, archiving, moving between environments and bulk edits can be
@@ -13,6 +57,27 @@ All notable changes to PassStore are documented here.
 - **Deleting no longer asks first.** An item in Recently Deleted waits thirty days and the status
   bar offers Undo, so the dialog only guarded a step that is easy to take back. Deleting forever
   and emptying Recently Deleted still ask.
+- **Search says what the current view is hiding.** Searching inside a workspace, environment, tag
+  or type shows how many more matches are in All Items, and one click widens the search there while
+  keeping what you typed. Archived and Recently Deleted are still searched only from their own
+  sections.
+- **Locking keeps your place.** After unlocking, PassStore returns to the same section and the same
+  selected item, and after a relaunch it opens where you left off. Search, multi-selection and
+  anything revealed are still cleared on lock, and only identifiers are remembered, never names.
+- **Closing an editor with changes in it asks first.** The secret, workspace and bulk-edit sheets
+  ask before throwing edits away; one you haven't touched still closes at once, and locking still
+  closes everything immediately. The New and Edit Secret sheets can be resized, so a long `.env`
+  group no longer has to fit a fixed window.
+- **Setup says plainly that there is no recovery.** The master password step states that a
+  forgotten password cannot be reset or recovered, and that a `.pstore` backup is the only way back
+  in.
+- **Every action has one name wherever it appears** — "Copy as .env", "Copy as JSON", "Copy
+  Connection String", "Item History…", "Move to Recently Deleted", "Restore Backup…" — and "Copy
+  Password" is named after what it copies, such as "Copy API Key". A failure alert says what
+  failed, "Couldn't Restore Backup" or "Couldn't Save Changes", instead of just "PassStore".
+- **Accessibility.** Icon-only buttons — the favourite star, new workspace, environment options,
+  removing a tag or filter, clearing the selection — have VoiceOver labels, and the faint text on
+  the lock screen and in setup is brighter and meets WCAG AA contrast.
 
 ### Fixed
 
@@ -56,9 +121,19 @@ All notable changes to PassStore are documented here.
   counted, so a common word now counts against it only when the whole phrase is made of them. The
   meter also asked a long secret for more distinct characters the longer it got, without limit:
   every hex secret of 48 bytes or more was "weak", and so, now and then, was a long passphrase.
+- **Auto-lock and the clipboard clear keep time while a menu is open.** Leaving the menu bar menu or
+  a file panel open no longer holds the vault unlocked, or a secret on the clipboard, past its time.
 
 ### Security
 
+- **Copied secrets stay on this Mac.** A copied value is no longer offered to Universal Clipboard,
+  where PassStore's auto-clear could never reach it on an iPhone or another Mac, and clipboard
+  history apps are told it is transient as well as concealed. Quitting clears it too, unless
+  something else has been copied since.
+- **The menu bar menu holds no values.** It looks a value up when you click it, and does nothing if
+  the vault locked while the menu was open.
+- **Secret values can't be selected and copied with ⌘C,** which bypassed every clipboard rule above.
+  The Copy button applies them.
 - **The temporary copy of a linked `.env` stays covered by `.gitignore`.** An atomic write goes
   through a full plaintext copy next to the file, and that copy was called `..env.passstore-….tmp`,
   which none of the usual `.env`, `.env.*` or `.env*` patterns match. If PassStore died before the
@@ -82,6 +157,13 @@ All notable changes to PassStore are documented here.
   (`vault.meta` and `vault.enc`) or a lone rollback copy is refused, as one holding `vault.package`
   already was. Leftover temporary files go with the old copy, and an old copy that cannot be
   deleted is reported instead of silently staying where it was.
+
+### Compatibility
+
+- **PassStore 1.4 and earlier read a Key Pair item as a Generic Secret.** Saving the vault in one of
+  those versions keeps the key but permanently changes the item's type.
+- **PassStore 1.4 and earlier drop the sharing key.** They don't know about it, so their next save of
+  the vault removes your sharing key and contacts. A vault that never used sharing is unaffected.
 
 ## [1.4.0] - 2026-08-22
 
