@@ -4,6 +4,16 @@ All notable changes to PassStore are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- **Moving to Recently Deleted, archiving, moving between environments and bulk edits can be
+  undone.** Each records an undo step like the bulk actions already did, and undoing one also puts
+  back the selection and the sidebar destination, so a deleted secret comes back under the cursor
+  with its workspace and favourite star.
+- **Deleting no longer asks first.** An item in Recently Deleted waits thirty days and the status
+  bar offers Undo, so the dialog only guarded a step that is easy to take back. Deleting forever
+  and emptying Recently Deleted still ask.
+
 ### Fixed
 
 - **A write to a CRLF `.env` no longer rewrites every line.** Reading and writing disagreed on what
@@ -14,6 +24,38 @@ All notable changes to PassStore are documented here.
   breaks. A line whose value did not change is written back byte for byte, and a variable PassStore
   adds uses the line ending the file already does. The drift view could also list a variable the
   writer then failed to find and appended a second time; it can't any more.
+- **After first-time setup, nothing in the window could be clicked.** The sidebar, the list and the
+  detail pane ignored the mouse until PassStore was quit and reopened; only the toolbar and the
+  keyboard worked. On a first launch the window built the lock screen for one frame before swapping
+  it for setup, and the swapped-out lock screen was never fully taken down: its password field
+  stayed in the window, invisible, on top of the vault, and took every click once setup finished.
+  A vault that has not been set up yet now goes straight to setup and never builds the lock screen.
+- **A folder you chose no longer fails saves over its permissions.** Every save insisted on making
+  the vault folder owner-only and gave up if it could not, which a synced folder or an external
+  drive may not allow. The vault files themselves are still written owner-only; only the app's own
+  folder must be.
+- **The status bar's Undo undoes what its message reports.** It appeared whenever any undo step
+  existed, next to whatever message was showing, so "Moved X to Recently Deleted. Undo" could roll
+  the vault back past an earlier import or backup merge instead, taking every later edit with it.
+  The button now shows only beside the message of the action that recorded the step, and names it —
+  "Undo Backup Merge", the same words as the Edit menu. A message about anything else offers no
+  button, and leaves the older step where ⌘Z can still reach it.
+- **"Undo X" only ever undoes X.** An undo step is a copy of the whole vault from before the action,
+  and it stayed available until the vault locked: trash one item, rotate a secret elsewhere, press
+  ⌘Z, and the rotated secret went back along with the trash. A step now applies only while the vault
+  is exactly what its action left behind. Any later change to it — an edit, a new item, a recovery
+  from the trash — retires the step, and neither the menu nor the status bar offers it. Opening and
+  selecting items is not a change. Settings are restored only by the actions that changed them
+  (restoring a backup); changing a setting afterwards retires those, and is never reverted by any
+  other undo. A failed import or a failed emptying of Recently Deleted no longer throws away the
+  step that was there before it.
+- **A passphrase PassStore generated is no longer called weak.** Nine words on the passphrase list
+  — among them `secret`, `master` and `welcome` — are also on the strength meter's list of common
+  passwords, and the meter judged a phrase by its first word alone, so about one generated phrase in
+  three hundred showed up in the health report as weak. In a passphrase every word is already
+  counted, so a common word now counts against it only when the whole phrase is made of them. The
+  meter also asked a long secret for more distinct characters the longer it got, without limit:
+  every hex secret of 48 bytes or more was "weak", and so, now and then, was a long passphrase.
 
 ### Security
 
@@ -29,6 +71,17 @@ All notable changes to PassStore are documented here.
   between the scan and the import made PassStore read the link's target, and later write there.
   The file is now opened with no link allowed anywhere below the folder, and the bookmark must
   point at the very file that was read. The folder you chose may itself still be a link.
+- **Changing the master password retires the old one everywhere.** Only `vault.package` used to
+  get the new wrapper. The rollback copy kept from the last import still held the vault key under
+  the old password, so the old password plus a copy of the folder could unwrap the current key, and
+  restoring that copy put the old password back without a word. The rollback copy is now rewrapped
+  in the same operation (or, if it cannot be, removed), restoring a copy keeps the password in use,
+  and a downgrade mirror that cannot be updated is deleted instead of left behind. If the old
+  wrapper cannot be got rid of, the change is undone rather than leaving two passwords on disk.
+- **Moving the vault no longer lands on someone else's files.** A folder holding a 1.1.1 vault
+  (`vault.meta` and `vault.enc`) or a lone rollback copy is refused, as one holding `vault.package`
+  already was. Leftover temporary files go with the old copy, and an old copy that cannot be
+  deleted is reported instead of silently staying where it was.
 
 ## [1.4.0] - 2026-08-22
 

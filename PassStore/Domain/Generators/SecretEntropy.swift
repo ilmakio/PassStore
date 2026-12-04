@@ -49,6 +49,16 @@ nonisolated enum SecretEntropy {
     /// two-thousand-word vocabulary, which is generous for words a person chose themselves and
     /// about right for a generated passphrase.
     static func wordModelBits(_ secret: String) -> Double? {
+        guard let parts = passphraseParts(secret) else { return nil }
+        return Double(parts.words.count) * assumedBitsPerWord + Double(parts.numberCount) * log2(100)
+    }
+
+    /// The words of `secret` when the word model reads it as a passphrase, or nil when it does not.
+    static func passphraseWords(_ secret: String) -> [String]? {
+        passphraseParts(secret)?.words
+    }
+
+    private static func passphraseParts(_ secret: String) -> (words: [String], numberCount: Int)? {
         let parts = secret
             .split(whereSeparator: { $0 == " " || $0 == "-" || $0 == "_" || $0 == "." })
             .map(String.init)
@@ -59,8 +69,7 @@ nonisolated enum SecretEntropy {
         }
         let wordParts = parts.filter { $0.contains(where: \.isLetter) }
         guard wordParts.count >= 3 else { return nil }
-        let numberParts = parts.count - wordParts.count
-        return Double(wordParts.count) * assumedBitsPerWord + Double(numberParts) * log2(100)
+        return (wordParts, parts.count - wordParts.count)
     }
 
     static let assumedBitsPerWord: Double = 11

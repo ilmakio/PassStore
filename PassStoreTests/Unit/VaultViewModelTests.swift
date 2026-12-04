@@ -478,7 +478,9 @@ struct VaultViewModelTests {
         #expect(!viewModel.filteredItems.isEmpty)
     }
 
-    @Test func deletionRequiresConfirmationAndClearsSelection() throws {
+    /// Moving to Recently Deleted is recoverable and undoable from the status bar, so it happens
+    /// at once. Only destroying asks, and cancelling that leaves everything where it was.
+    @Test func trashingIsImmediateAndOnlyDestroyingRequiresConfirmation() throws {
         let container = AppContainer.preview()
         let viewModel = VaultViewModel(container: container)
         viewModel.selectDestination(.library(.allItems))
@@ -489,26 +491,32 @@ struct VaultViewModelTests {
         viewModel.select(targets[0])
 
         viewModel.requestDeletion(of: targets)
-        // Nothing is destroyed until the dialog is confirmed.
-        #expect(viewModel.items.count == countBefore)
-        #expect(viewModel.itemsPendingDeletion.count == 2)
-        #expect(viewModel.itemDeletionTitle == "Delete 2 items?")
-        #expect(viewModel.itemDeletionConfirmLabel == "Delete 2 Items")
-
-        viewModel.cancelItemDeletion()
-        #expect(viewModel.itemsPendingDeletion.isEmpty)
-        #expect(viewModel.items.count == countBefore)
-
-        viewModel.requestDeletion(of: targets)
-        viewModel.confirmItemDeletion()
 
         #expect(viewModel.items.count == countBefore - 2)
         #expect(viewModel.itemsPendingDeletion.isEmpty)
         #expect(viewModel.selectedItemID == nil)
+        #expect(viewModel.lastActionMessage == "Moved 2 items to Recently Deleted.")
+        #expect(viewModel.statusUndoLabel == "Move to Recently Deleted")
         for target in targets {
             let stillPresent = viewModel.items.contains { $0.id == target.id }
             #expect(!stillPresent)
         }
+
+        let trashed = viewModel.deletedItems.filter { item in targets.contains { $0.id == item.id } }
+        viewModel.requestDeletion(of: trashed)
+        // Nothing is destroyed until the dialog is confirmed.
+        #expect(viewModel.itemsPendingDeletion.count == 2)
+        #expect(viewModel.itemDeletionTitle == "Delete 2 items forever?")
+        #expect(viewModel.itemDeletionConfirmLabel == "Delete 2 Items Forever")
+
+        viewModel.cancelItemDeletion()
+        #expect(viewModel.itemsPendingDeletion.isEmpty)
+        #expect(viewModel.trashCount == 2)
+
+        viewModel.requestDeletion(of: trashed)
+        viewModel.confirmItemDeletion()
+        #expect(viewModel.itemsPendingDeletion.isEmpty)
+        #expect(viewModel.trashCount == 0)
     }
 
     @Test func singleItemDeletionDialogNamesTheItem() throws {
@@ -517,17 +525,13 @@ struct VaultViewModelTests {
         let item = try #require(viewModel.items.first(where: { $0.title == "Primary Postgres" }))
 
         viewModel.requestDeletion(of: item)
-        #expect(viewModel.itemDeletionTitle.contains("Primary Postgres"))
-        #expect(viewModel.itemDeletionConfirmLabel == "Delete")
-        // Deleting is reversible now, so the dialog says where it goes rather than warning about
-        // losing anything.
-        #expect(viewModel.itemDeletionMessage.contains("Recently Deleted"))
+        #expect(viewModel.lastActionMessage == "Moved “Primary Postgres” to Recently Deleted.")
 
         // The warning about what is being destroyed belongs to the deletion that destroys. The
         // Postgres seed has a sensitive password field, so emptying it from the trash should say so.
-        viewModel.confirmItemDeletion()
         let trashed = try #require(viewModel.deletedItems.first { $0.title == "Primary Postgres" })
         viewModel.requestDeletion(of: trashed)
+        #expect(viewModel.itemDeletionTitle.contains("Primary Postgres"))
         #expect(viewModel.itemDeletionConfirmLabel == "Delete Forever")
         #expect(viewModel.itemDeletionMessage.contains("stored secret"))
     }

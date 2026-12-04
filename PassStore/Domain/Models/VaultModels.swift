@@ -349,7 +349,7 @@ struct FieldDraft: Identifiable, Hashable {
     }
 }
 
-struct SecretItemDraft: Identifiable {
+struct SecretItemDraft: Identifiable, Equatable {
     var id: UUID?
     var title: String
     var type: SecretItemType
@@ -381,7 +381,7 @@ struct SecretItemDraft: Identifiable {
     )
 }
 
-struct WorkspaceDraft {
+struct WorkspaceDraft: Equatable {
     var id: UUID?
     var name: String
     var icon: String
@@ -885,7 +885,7 @@ nonisolated struct ExportedBackupPayload: Codable, Sendable {
     let settings: ExportedSettingsPayload
 }
 
-nonisolated struct WrappedVaultKey: Codable, Sendable {
+nonisolated struct WrappedVaultKey: Codable, Equatable, Sendable {
     /// KDF algorithm. Nil or "pbkdf2-sha256" = legacy PBKDF2; "argon2id" = Argon2id.
     let kdfAlgorithm: String?
     let salt: String

@@ -107,8 +107,18 @@ nonisolated enum PassphraseGenerator {
     /// Draws words independently and uniformly, which is the only draw whose strength can be
     /// stated: `wordCount × log2(listSize)`.
     ///
-    /// `randomElement()` is backed by `SystemRandomNumberGenerator`, a CSPRNG on Apple platforms.
+    /// Uses `SystemRandomNumberGenerator`, a CSPRNG on Apple platforms.
     static func generate(_ options: PassphraseOptions = PassphraseOptions()) -> String {
+        var generator = SystemRandomNumberGenerator()
+        return generate(options, using: &generator)
+    }
+
+    /// The same draw from a source the caller supplies, so tests can replay a fixed sample.
+    /// Anything that hands a phrase to a person uses the overload above.
+    static func generate<Generator: RandomNumberGenerator>(
+        _ options: PassphraseOptions,
+        using generator: inout Generator
+    ) -> String {
         let list = PassphraseWordList.words
         guard !list.isEmpty else { return "" }
         let count = max(1, options.wordCount)
@@ -116,13 +126,13 @@ nonisolated enum PassphraseGenerator {
         var words: [String] = []
         words.reserveCapacity(count)
         for _ in 0..<count {
-            guard let word = list.randomElement() else { continue }
+            guard let word = list.randomElement(using: &generator) else { continue }
             words.append(options.capitalizesWords ? word.capitalized : word)
         }
 
         var phrase = words.joined(separator: options.separator.character)
         if options.appendsNumber {
-            phrase += options.separator.character + String(Int.random(in: 10...99))
+            phrase += options.separator.character + String(Int.random(in: 10...99, using: &generator))
         }
         return phrase
     }

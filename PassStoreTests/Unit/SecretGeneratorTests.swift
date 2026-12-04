@@ -153,11 +153,136 @@ struct SecretEntropyTests {
         #expect(bits < 60)
     }
 
-    @Test func aGeneratedPassphraseStillClearsTheBar() {
-        var options = PassphraseOptions()
-        options.wordCount = 7
-        let phrase = PassphraseGenerator.generate(options)
+    // MARK: Generated passphrases against the meter
+
+    /// Nine words on the list — dragon, guest, hello, master, monkey, root, secret, test and
+    /// welcome — are also on the meter's list of common passwords. The meter used to check only the
+    /// first run of letters, so roughly one generated phrase in three hundred was called weak, and
+    /// any long phrase that happened to start with one of them looked like `Password123!`.
+    @Test func aGeneratedPhraseIsNotWeakBecauseOfTheWordItStartsWith() {
+        let phrases = [
+            "secret-flag-repair-shove-child-camel-attic",
+            "hello chapter fort bow wise interest shock",
+            "guest_valve_stake_nest_pack_adapt_ultimate",
+            "Root-Zebra-Hunger-Want-Tackle-Army-They",
+            "test.early.silly.husband.post.gray.verb.15",
+            "Monkey-Quest-Unlock-Clover-Umbrella-Village-False-44",
+            "dragon-cost-apart-veteran-life-slight-scout-scholar-64",
+            "Master Girl Increase Distance Dish Stay Region Variety 27",
+            "welcome_flag_repair_shove_child_camel",
+        ]
+        for phrase in phrases {
+            #expect(!PasswordStrength.isObviouslyGuessable(phrase), "\(phrase)")
+            #expect(!PasswordStrength.evaluate(phrase).needsAttention, "\(phrase)")
+        }
+    }
+
+    /// Exhaustive over the list rather than a sample: any word can be drawn first.
+    @Test func everyWordOnTheListCanStartAPhrase() {
+        let rest = ["flag", "repair", "shove", "child", "camel", "attic"]
+        var flagged: [String] = []
+        for word in PassphraseWordList.words {
+            for separator in PassphraseSeparator.allCases {
+                for capitalised in [false, true] {
+                    let words = ([word] + rest).map { capitalised ? $0.capitalized : $0 }
+                    let phrase = words.joined(separator: separator.character)
+                    if PasswordStrength.evaluate(phrase).needsAttention { flagged.append(phrase) }
+                }
+            }
+        }
+        #expect(flagged.isEmpty, "\(flagged.prefix(10))")
+    }
+
+    /// The "handful of distinct characters" bar used to grow with length without limit, so a long
+    /// enough secret needed more distinct characters than its alphabet has. A generated sixteen-word
+    /// phrase failed it about once in seven thousand draws, and hex — sixteen characters in all —
+    /// failed it every time from 48 bytes up.
+    @Test func aLongSecretIsNotWeakForRunningOutOfAlphabet() {
+        let phrase = "elite-heel-brass-ear-auto-pilot-noble-pit-heal-able-sustain-noon-past-novel-tenant-veteran"
+        #expect(!PasswordStrength.isObviouslyGuessable(phrase))
         #expect(!PasswordStrength.evaluate(phrase).needsAttention)
+
+        var generator = SeededGenerator(seed: 0x5EED_0F_FA55_0003)
+        for byteCount in [48, 64, 128] {
+            let hex = (0..<byteCount)
+                .map { _ in String(format: "%02x", UInt8.random(in: .min ... .max, using: &generator)) }
+                .joined()
+            #expect(!PasswordStrength.evaluate(hex).needsAttention, "\(byteCount) bytes")
+        }
+
+        // A handful is still a handful, however long the string.
+        #expect(PasswordStrength.evaluate(String(repeating: "abacad", count: 20)).needsAttention)
+        #expect(PasswordStrength.evaluate(String(repeating: "x7", count: 60)).needsAttention)
+    }
+
+    /// The fix is about where a common word sits, not about forgiving common words.
+    @Test func commonWordsStillCountAgainstASecret() {
+        // A phrase made of nothing but common passwords is still that.
+        #expect(PasswordStrength.isObviouslyGuessable("password-welcome-dragon-monkey-master-hello"))
+        // Outside a passphrase a common base word with decorations is still caught.
+        #expect(PasswordStrength.evaluate("hello-world-2024").needsAttention)
+        #expect(PasswordStrength.evaluate("Welcome2PassStore!!").needsAttention)
+        #expect(PasswordStrength.evaluate("secret.2024").needsAttention)
+    }
+
+    /// A fixed-seed sample over every option the generator offers. The only way the meter may call
+    /// a generated phrase weak is the honest one: too few words for the bits. Never its structure.
+    @Test func aSeededSampleOfGeneratedPhrasesIsJudgedOnlyByItsBits() {
+        var generator = SeededGenerator(seed: 0x5EED_0F_FA55_0001)
+        var structural: [String] = []
+        var weakDespiteBits: [String] = []
+        var drawn = 0
+        for wordCount in PassphraseOptions.wordCountRange {
+            for separator in PassphraseSeparator.allCases {
+                for capitalised in [false, true] {
+                    for appendsNumber in [false, true] {
+                        var options = PassphraseOptions()
+                        options.wordCount = wordCount
+                        options.separator = separator
+                        options.capitalizesWords = capitalised
+                        options.appendsNumber = appendsNumber
+                        for _ in 0..<250 {
+                            let phrase = PassphraseGenerator.generate(options, using: &generator)
+                            drawn += 1
+                            if PasswordStrength.isObviouslyGuessable(phrase) { structural.append(phrase) }
+                            let weak = PasswordStrength.evaluate(phrase).needsAttention
+                            if weak != (SecretEntropy.bits(of: phrase) < PasswordStrength.fairBits) {
+                                weakDespiteBits.append(phrase)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #expect(drawn == 14 * 4 * 2 * 2 * 250)
+        #expect(structural.isEmpty, "\(structural.prefix(10))")
+        #expect(weakDespiteBits.isEmpty, "\(weakDespiteBits.prefix(10))")
+    }
+
+    /// The default phrase, and anything longer, clears the bar every time.
+    @Test func aSeededSampleOfDefaultLengthPhrasesNeverNeedsAttention() {
+        var generator = SeededGenerator(seed: 0x5EED_0F_FA55_0002)
+        var flagged: [String] = []
+        for wordCount in PassphraseOptions().wordCount...PassphraseOptions.wordCountRange.upperBound {
+            var options = PassphraseOptions()
+            options.wordCount = wordCount
+            for _ in 0..<1_000 {
+                let phrase = PassphraseGenerator.generate(options, using: &generator)
+                if PasswordStrength.evaluate(phrase).needsAttention { flagged.append(phrase) }
+            }
+        }
+        #expect(flagged.isEmpty, "\(flagged.prefix(10))")
+    }
+
+    @Test func aSeededDrawReplaysExactly() {
+        var first = SeededGenerator(seed: 42)
+        var second = SeededGenerator(seed: 42)
+        var options = PassphraseOptions()
+        options.appendsNumber = true
+        let a = (0..<20).map { _ in PassphraseGenerator.generate(options, using: &first) }
+        let b = (0..<20).map { _ in PassphraseGenerator.generate(options, using: &second) }
+        #expect(a == b)
+        #expect(Set(a).count == a.count)
     }
 
     @Test func repetitionIsNotLength() {
@@ -280,5 +405,23 @@ struct IssuedCredentialAuditTests {
         let reused = viewModel.vaultHealthReport().findings.filter { $0.kind == .reused }
         #expect(reused.contains { $0.itemTitle == "Service A" })
         #expect(reused.contains { $0.itemTitle == "Service B" })
+    }
+}
+
+/// SplitMix64: tiny, seedable and well mixed. For replaying a fixed sample in tests — never for a
+/// secret anybody will use.
+private struct SeededGenerator: RandomNumberGenerator {
+    private var state: UInt64
+
+    init(seed: UInt64) {
+        state = seed
+    }
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
     }
 }

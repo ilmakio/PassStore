@@ -145,7 +145,9 @@ struct PolishAndRecoveryTests {
         _ = viewModel.applyStagedImport(mode: .replace)
 
         #expect(!viewModel.items.contains { $0.title == "Original" })
-        #expect(viewModel.undoActionLabel != nil)
+        #expect(viewModel.undoActionLabel == "Vault Replacement")
+        // The import's own message offers its undo, by name.
+        #expect(viewModel.statusUndoLabel == "Vault Replacement")
 
         viewModel.undoLastDestructiveAction()
 

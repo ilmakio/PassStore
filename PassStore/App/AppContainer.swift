@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 @MainActor
@@ -22,7 +23,8 @@ final class AppContainer {
         defaults: UserDefaults = .standard,
         keyStore: VaultKeyStore? = nil,
         encryptedVaultStore: EncryptedVaultStore? = nil,
-        locationStore: VaultLocationStore? = nil
+        locationStore: VaultLocationStore? = nil,
+        pasteboard: SecretPasteboard = NSPasteboard.general
     ) {
         self.settings = AppSettingsStore(defaults: defaults)
         // Resolved before the store is built: where the vault lives has to be known before
@@ -39,7 +41,10 @@ final class AppContainer {
         let activeVaultStore = encryptedVaultStore
             ?? (inMemory
                 ? InMemoryEncryptedVaultStore()
-                : FileEncryptedVaultStore(baseDirectory: locationStore.activeDirectory))
+                : FileEncryptedVaultStore(
+                    baseDirectory: locationStore.activeDirectory,
+                    managedDirectory: locationStore.defaultDirectory
+                ))
         let sessionManager = VaultSessionManager(
             defaults: defaults,
             settings: settings,
@@ -55,7 +60,7 @@ final class AppContainer {
             sessionManager: sessionManager,
             vaultStore: activeVaultStore
         )
-        self.clipboard = ClipboardService(settings: settings)
+        self.clipboard = ClipboardService(settings: settings, pasteboard: pasteboard)
         self.envImport = EnvImportService()
         self.exportService = ExportService(cryptoService: cryptoService)
         self.linkedFiles = LinkedFileService()
@@ -67,6 +72,14 @@ final class AppContainer {
         sessionManager.onLock = { [clipboard] in
             clipboard.resetSessionState()
         }
+    }
+
+    /// Runs as the app quits: writes what is still pending, and takes back a secret PassStore
+    /// left on the clipboard — the timer that would have cleared it dies with the process.
+    /// Something copied from another app since is left alone.
+    func prepareForTermination() {
+        memoryStore.flushPendingPersist()
+        clipboard.resetSessionState()
     }
 
     static let live = AppContainer()

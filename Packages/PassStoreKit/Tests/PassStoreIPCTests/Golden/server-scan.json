@@ -1,0 +1,1 @@
+{"findings":[{"fieldKey":"secretKey","fieldLabel":"Secret key","itemID":"3F2504E0-4F89-11D3-9A0C-0305E82C3301","itemTitle":"Stripe","line":3,"path":"config/app.env"}],"type":"scan"}

@@ -19,6 +19,23 @@ struct MenuBarPanelView: View {
                 unlockedContent
             }
 
+#if !PASSSTORE_APP_STORE
+            if let update = PassStoreSparkleCoordinator.shared.availableUpdate {
+                Divider()
+
+                Button {
+                    PassStoreSparkleCoordinator.shared.presentUpdateCheck()
+                } label: {
+                    Label(
+                        update.isInformationOnly
+                            ? "Update details available: \(update.displayVersion)"
+                            : "Update available: \(update.displayVersion)",
+                        systemImage: "arrow.down.circle"
+                    )
+                }
+            }
+#endif
+
             Divider()
 
             Button {
@@ -48,14 +65,16 @@ struct MenuBarPanelView: View {
     @ViewBuilder
     private var unlockedContent: some View {
         if viewModel.quickItems.isEmpty {
-            Text("No favourites yet — star an item to reach it from here.")
+            Text("No favorites yet — star an item to reach it from here.")
         } else {
             ForEach(viewModel.quickItems, id: \.id) { item in
+                // Only the id is captured: the copy resolves the value when it happens.
+                let itemID = item.id
                 MenuBarItemRow(
-                    item: item,
-                    fields: viewModel.quickFields(for: item),
-                    onCopy: { field in
-                        viewModel.copy(field, from: item)
+                    title: MenuBarItemRow.title(for: item),
+                    fields: viewModel.quickFieldEntries(for: item),
+                    onCopy: { fieldID in
+                        viewModel.copy(fieldID: fieldID, fromItemID: itemID)
                     }
                 )
             }
@@ -72,15 +91,15 @@ struct MenuBarPanelView: View {
 }
 
 private struct MenuBarItemRow: View {
-    let item: SecretItemEntity
-    let fields: [FieldResolvedValue]
-    let onCopy: (FieldResolvedValue) -> Void
+    let title: String
+    let fields: [MenuBarQuickField]
+    let onCopy: (UUID) -> Void
 
     var body: some View {
-        Menu(itemMenuTitle) {
+        Menu(title) {
             ForEach(fields) { field in
                 Button {
-                    onCopy(field)
+                    onCopy(field.id)
                 } label: {
                     Label(field.label, systemImage: Self.glyph(for: field))
                 }
@@ -90,12 +109,12 @@ private struct MenuBarItemRow: View {
 
     /// A one-time code copies six digits rather than what is stored, so it should not look like
     /// every other locked value in the list.
-    private static func glyph(for field: FieldResolvedValue) -> String {
+    private static func glyph(for field: MenuBarQuickField) -> String {
         if field.kind == .totp { return "clock.badge.checkmark" }
         return field.isSensitive ? "lock.doc" : "doc.on.doc"
     }
 
-    private var itemMenuTitle: String {
+    static func title(for item: SecretItemEntity) -> String {
         if let workspace = item.workspace?.name {
             return "\(item.title) (\(workspace))"
         }

@@ -37,6 +37,12 @@ protocol EncryptedVaultStore: AnyObject {
     /// Puts the rollback copy back in place. Throws if there is none.
     @discardableResult func restoreRollbackCopy() throws -> RollbackSettingsPayload?
     func discardRollbackCopy() throws
+    /// Replaces the wrapped vault key inside the rollback copy, after the master password changed,
+    /// so the copy no longer opens with the previous password. The vault key itself is unchanged,
+    /// so the copy's encrypted contents stay as they are. A copy in a format that cannot be
+    /// rewritten safely is discarded instead; no copy at all is a no-op. Throws if the copy could
+    /// be neither rewritten nor discarded — it is then still whole under the previous password.
+    func rewrapRollbackCopy(with wrappedVaultKey: WrappedVaultKey) throws
 }
 
 extension EncryptedVaultStore {
