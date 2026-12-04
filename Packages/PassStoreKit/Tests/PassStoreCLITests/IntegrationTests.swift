@@ -38,7 +38,7 @@ struct IntegrationTests {
         defer { server.stop() }
         let version = try run(["--version"], server)
         #expect(version.exitCode == .success)
-        #expect(version.out == "passstore 0.0.0-dev (0), protocol 1, development build\n")
+        #expect(version.out == "passstore 0.0.0-dev (0), protocol 2, development build\n")
         let help = try run(["help", "run"], server)
         #expect(help.exitCode == .success)
         #expect(help.out == HelpText.text(for: "run"))
@@ -91,6 +91,7 @@ struct IntegrationTests {
         let connection = accept(listener, nil, nil)
         defer { close(connection) }
         let fake = FakeConnection(descriptor: connection, server: server)
+        try fake.sendChallenge()
         try fake.handshake()
         _ = try fake.read()
         try fake.send(.status(StatusResult(isLocked: false)))
@@ -129,13 +130,13 @@ struct IntegrationTests {
         #expect(result.exitCode == .success)
         #expect(result.stderr.contains("signature is NOT verified"))
         #expect(result.out.contains("App signature: NOT verified"))
-        #expect(result.out.contains("PassStore 0.0.0-dev (0), protocol 1"))
+        #expect(result.out.contains("PassStore 0.0.0-dev (0), protocol 2"))
         #expect(result.out.contains("Vault: unlocked"))
         guard case let .hello(hello)? = server.messages.first else {
             Issue.record("no hello")
             return
         }
-        #expect(hello.cliVersion == "0.0.0-dev" && hello.cliBuild == "0" && hello.proto == 1)
+        #expect(hello.cliVersion == "0.0.0-dev" && hello.cliBuild == "0" && hello.proto == 2)
         #expect(hello.nonce?.count == 32)
         #expect(server.messages.dropFirst() == [.status(StatusRequest())])
     }
@@ -151,7 +152,7 @@ struct IntegrationTests {
     @Test func appSpeaksANewerProtocol() throws {
         let server = try FakeServer { connection in
             guard case let .hello(hello) = try connection.read() else { return }
-            guard case let .reject(reply, error) = Handshake.respond(to: hello, app: BuildIdentity(version: "3.0.0", build: "300"), supported: 2...3) else { return }
+            guard case let .reject(reply, error) = Handshake.respond(to: hello, app: BuildIdentity(version: "3.0.0", build: "300"), supported: 3...4) else { return }
             try connection.send(.hello(reply))
             try connection.send(.error(error))
         }
@@ -165,7 +166,7 @@ struct IntegrationTests {
     @Test func malformedHandshakeReply() throws {
         let server = try FakeServer { connection in
             _ = try connection.read()
-            try connection.send(.hello(ServerHello(proto: 1, appVersion: "x", appBuild: "y", minProto: 3, maxProto: 2)))
+            try connection.send(.hello(ServerHello(proto: 2, appVersion: "x", appBuild: "y", minProto: 3, maxProto: 2)))
         }
         defer { server.stop() }
         let result = try run(["list"], server)
@@ -174,7 +175,8 @@ struct IntegrationTests {
     }
 
     @Test func appRefusesTheTool() throws {
-        let server = try FakeServer { connection in
+        // Refused at connect, before any challenge, as the app does for a failed signature check.
+        let server = try FakeServer(speaksFirst: false) { connection in
             try connection.send(.error(ErrorResponse(code: .unavailable, message: "PassStore accepts requests only from the passstore tool inside its own app bundle.")))
         }
         defer { server.stop() }
@@ -608,7 +610,7 @@ struct IntegrationTests {
 
         // Through the link, the tool knows which bundle it is in and reports its version.
         let version = try ToolProcess(["--version"], environment: environment, executable: link).wait()
-        #expect(version.out.hasPrefix("passstore 2.0.0 (200), protocol 1"))
+        #expect(version.out.hasPrefix("passstore 2.0.0 (200), protocol 2"))
 
         let again = try ToolProcess(["install"], environment: environment, executable: link).wait()
         #expect(again.exitCode == .success)

@@ -126,10 +126,16 @@ final class FakeServer: @unchecked Sendable {
     private let listener: Int32
     private let lock = NSLock()
     private var received: [ClientMessage] = []
+    private var unechoed = 0
+    private var earlyBytes = 0
     private var stopped = false
     private let handler: (FakeConnection) throws -> Void
+    /// Like the real app (protocol 2): check for bytes already waiting, then send a challenge
+    /// before handing the connection over.
+    let speaksFirst: Bool
 
-    init(_ handler: @escaping (FakeConnection) throws -> Void) throws {
+    init(speaksFirst: Bool = true, _ handler: @escaping (FakeConnection) throws -> Void) throws {
+        self.speaksFirst = speaksFirst
         directory = try TemporaryDirectory(prefix: "/tmp/psf.")
         socketPath = directory.path + "/" + SocketLocation.cliSocketName
         let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -157,8 +163,20 @@ final class FakeServer: @unchecked Sendable {
 
     var messages: [ClientMessage] { lock.withLock { received } }
 
-    func record(_ message: ClientMessage) {
-        lock.withLock { received.append(message) }
+    /// Messages that did not echo the connection's challenge.
+    var messagesWithoutChallenge: Int { lock.withLock { unechoed } }
+    /// Connections on which the tool wrote before the challenge.
+    var connectionsWithEarlyBytes: Int { lock.withLock { earlyBytes } }
+
+    func record(_ message: ClientMessage, echoedChallenge: Bool) {
+        lock.withLock {
+            received.append(message)
+            if !echoedChallenge { unechoed += 1 }
+        }
+    }
+
+    func recordEarlyBytes() {
+        lock.withLock { earlyBytes += 1 }
     }
 
     private func acceptLoop() {
@@ -169,6 +187,12 @@ final class FakeServer: @unchecked Sendable {
             guard connection >= 0 else { continue }
             Thread.detachNewThread { [self] in
                 let fake = FakeConnection(descriptor: connection, server: self)
+                if speaksFirst {
+                    // Give a tool that writes first a moment to do so, as the app would find it.
+                    var poller = pollfd(fd: connection, events: Int16(POLLIN), revents: 0)
+                    if poll(&poller, 1, 50) > 0 { recordEarlyBytes() }
+                    try? fake.sendChallenge()
+                }
                 try? handler(fake)
                 close(connection)
             }
@@ -187,6 +211,8 @@ final class FakeConnection: @unchecked Sendable {
     unowned let server: FakeServer
     private var decoder = FrameDecoder()
     private var pending: [[UInt8]] = []
+    /// The challenge this connection sent, if any.
+    private(set) var challenge: ServerChallenge?
 
     init(descriptor: Int32, server: FakeServer) {
         self.descriptor = descriptor
@@ -209,9 +235,15 @@ final class FakeConnection: @unchecked Sendable {
             guard count > 0 else { throw Closed() }
             pending += try decoder.push(buffer[0..<count])
         }
-        let message = try MessageCodec.decodeClientMessage(pending.removeFirst())
-        server.record(message)
+        let (message, echoed) = try MessageCodec.decodeClientMessageWithChallenge(pending.removeFirst())
+        server.record(message, echoedChallenge: challenge.map { $0.matches(echoed) } ?? false)
         return message
+    }
+
+    func sendChallenge() throws {
+        let value = ServerChallenge.random()!
+        challenge = value
+        try send(.challenge(value))
     }
 
     func send(_ message: ServerMessage) throws {
@@ -227,8 +259,9 @@ final class FakeConnection: @unchecked Sendable {
         }
     }
 
-    /// Reads the tool's `hello` and accepts it.
-    func handshake(app: BuildIdentity = BuildIdentity(version: "0.0.0-dev", build: "0")) throws {
+    /// Reads the tool's `hello` and accepts it. The challenge has been sent already (by the
+    /// server, or by the handler with `challengeSent`).
+    func handshake(app: BuildIdentity = BuildIdentity(version: "0.0.0-dev", build: "0"), challengeSent: Bool = true) throws {
         guard case let .hello(hello) = try read() else { throw Closed() }
         guard case let .accept(reply) = Handshake.respond(to: hello, app: app) else { throw Closed() }
         try send(.hello(reply))

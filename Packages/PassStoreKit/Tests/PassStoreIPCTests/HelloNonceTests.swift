@@ -30,7 +30,7 @@ struct HelloNonceTests {
         let reply = ServerMessage.hello(ServerHello(proto: 1, appVersion: "2", appBuild: "1", minProto: 1, maxProto: 1, nonce: Self.nonce))
         #expect(try MessageCodec.decodeServerMessage(MessageCodec.encode(reply)) == reply)
         // An app that predates the field decodes a hello carrying it.
-        let json = #"{"cliBuild":"1","cliVersion":"2.0.0","nonce":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=","proto":1,"type":"hello"}"#
+        let json = #"{"cliBuild":"1","cliVersion":"2.0.0","nonce":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=","proto":2,"type":"hello"}"#
         #expect(try MessageCodec.decodeClientMessage(Array(json.utf8)) == with)
     }
 

@@ -421,3 +421,60 @@ struct RunDescriptorTests {
         #expect(server.messages.count == 2, "the request did reach the fake app")
     }
 }
+
+@Suite("Protocol 2: the app speaks first", .serialized, .timeLimit(.minutes(1)),
+       .enabled(if: BuiltTool.path != nil, "swift build did not produce passstore"))
+struct ChallengeTests {
+    @Test func theToolWritesNothingBeforeTheChallengeAndEchoesItEverywhere() throws {
+        let work = try TemporaryDirectory()
+        defer { work.remove() }
+        // Several chunks: every one must carry the challenge.
+        try work.makeFile("big.txt", contents: String(repeating: String(repeating: "y", count: 1023) + "\n", count: 1500))
+        try work.makeFile("small.txt", contents: "z\n")
+        let silentBeforeChallenge = Locked(false)
+        let server = try FakeServer(speaksFirst: false) { connection in
+            var poller = pollfd(fd: connection.descriptor, events: Int16(POLLIN), revents: 0)
+            silentBeforeChallenge.set(poll(&poller, 1, 300) == 0)
+            try connection.sendChallenge()
+            try connection.handshake(challengeSent: true)
+            _ = try connection.readScan()
+            try connection.send(.scan(ScanResult(findings: [])))
+        }
+        defer { server.stop() }
+        let result = try ToolProcess(["scan", "."], environment: server.environment(), workingDirectory: work.path).wait()
+        #expect(result.exitCode == .success, "\(result.stderr)")
+        #expect(silentBeforeChallenge.value, "the tool wrote before the app's challenge")
+        #expect(server.messages.count >= 5)
+        #expect(server.messagesWithoutChallenge == 0)
+        #expect(server.connectionsWithEarlyBytes == 0)
+    }
+
+    @Test func anAppThatDoesNotSpeakFirstIsTooOld() throws {
+        let server = try FakeServer(speaksFirst: false) { connection in
+            try connection.send(.hello(ServerHello(proto: 1, appVersion: "1", appBuild: "1", minProto: 1, maxProto: 1)))
+            while (try? connection.read(timeout: 5)) != nil {}
+        }
+        defer { server.stop() }
+        let result = try ToolProcess(["list"], environment: server.environment()).wait()
+        #expect(result.exitCode == .appUnavailable)
+        #expect(result.stderr.contains("older protocol"))
+        #expect(server.messages.isEmpty)
+    }
+
+    @Test func theAppsReasonForARefusedSetupIsShownVerbatim() throws {
+        let reason = "Requests from a detached tmux or screen session are not served; run the command in a terminal app."
+        let server = try FakeServer.answering { _ in [.error(ErrorResponse(code: .denied, message: reason, reason: .remote))] }
+        defer { server.stop() }
+        let result = try ToolProcess(["list"], environment: server.environment()).wait()
+        #expect(result.exitCode == .denied)
+        #expect(result.stderr.contains(reason))
+    }
+}
+
+final class Locked<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value
+    init(_ value: Value) { stored = value }
+    var value: Value { lock.withLock { stored } }
+    func set(_ value: Value) { lock.withLock { stored = value } }
+}

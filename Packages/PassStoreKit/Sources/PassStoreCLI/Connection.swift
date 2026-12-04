@@ -235,8 +235,10 @@ public final class SocketClient {
         try PeerAuditToken.ofPeer(socket: descriptor)
     }
 
-    public func send(_ message: ClientMessage) throws {
-        var frame = try MessageCodec.frame(message)
+    /// Sends `message`, echoing the connection's `challenge` (protocol 2: every message from the
+    /// tool carries it).
+    public func send(_ message: ClientMessage, challenge: Data) throws {
+        var frame = try MessageCodec.frame(message, challenge: challenge)
         defer { Self.wipe(&frame) }
         var offset = 0
         while offset < frame.count {

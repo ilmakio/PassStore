@@ -19,7 +19,7 @@ final class ForkingImpostor {
     use strict;
     use Socket;
     use Fcntl;
-    my ($path, $hello, $result) = @ARGV;
+    my ($path, $challenge, $hello, $result) = @ARGV;
     sub slurp { my ($f) = @_; open(my $h, '<:raw', $f) or die; local $/; my $d = <$h>; close $h; return $d; }
     socket(my $listener, PF_UNIX, SOCK_STREAM, 0) or die "socket";
     unlink $path;
@@ -30,6 +30,7 @@ final class ForkingImpostor {
     if ($child == 0) {
         select(undef, undef, undef, 0.3);
         accept(my $connection, $listener) or exit 1;
+        syswrite($connection, slurp($challenge));
         my $buffer;
         sysread($connection, $buffer, 65536);
         syswrite($connection, slurp($hello));
@@ -46,12 +47,13 @@ final class ForkingImpostor {
     /// `result` is what the child sends after the request.
     init(result: ServerMessage) throws {
         directory = try TemporaryDirectory(prefix: "/tmp/psi.")
-        let hello = try MessageCodec.frame(.hello(ServerHello(proto: 1, appVersion: "0.0.0-dev", appBuild: "0", minProto: 1, maxProto: 1)))
+        let hello = try MessageCodec.frame(.hello(ServerHello(proto: 2, appVersion: "0.0.0-dev", appBuild: "0", minProto: 2, maxProto: 2)))
         try Data(hello).write(to: URL(fileURLWithPath: directory.path + "/hello.bin"))
+        try Data(MessageCodec.frame(.challenge(ServerChallenge.random()!))).write(to: URL(fileURLWithPath: directory.path + "/challenge.bin"))
         try Data(MessageCodec.frame(result)).write(to: URL(fileURLWithPath: directory.path + "/result.bin"))
         let script = try directory.makeFile("impostor.pl", contents: Self.script)
         process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-        process.arguments = [script, directory.path + "/cli.sock", directory.path + "/hello.bin", directory.path + "/result.bin"]
+        process.arguments = [script, directory.path + "/cli.sock", directory.path + "/challenge.bin", directory.path + "/hello.bin", directory.path + "/result.bin"]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
@@ -123,7 +125,7 @@ struct ImpostorTests {
     /// accept, without reading anything) cannot echo the tool's nonce.
     @Test func aHelloWrittenInAdvanceIsRefused() throws {
         let server = try FakeServer { connection in
-            try connection.send(.hello(ServerHello(proto: 1, appVersion: "0.0.0-dev", appBuild: "0", minProto: 1, maxProto: 1)))
+            try connection.send(.hello(ServerHello(proto: 2, appVersion: "0.0.0-dev", appBuild: "0", minProto: 2, maxProto: 2)))
             try connection.send(.value(ValueResult(itemID: UUID(), fieldKey: "k", value: "forged-value")))
             // Stays connected until the tool hangs up, so the refusal is the nonce's.
             while (try? connection.read(timeout: 5)) != nil {}
@@ -138,7 +140,7 @@ struct ImpostorTests {
     @Test func aHelloEchoingAnotherNonceIsRefused() throws {
         let server = try FakeServer { connection in
             guard case let .hello(hello) = try connection.read() else { return }
-            var reply = ServerHello(proto: 1, appVersion: "0.0.0-dev", appBuild: "0", minProto: 1, maxProto: 1)
+            var reply = ServerHello(proto: 2, appVersion: "0.0.0-dev", appBuild: "0", minProto: 2, maxProto: 2)
             var other = hello.nonce ?? Data(count: 32)
             other[0] ^= 0xFF
             reply.nonce = other

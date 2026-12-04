@@ -44,16 +44,20 @@ public final class Session {
     public let serverHello: ServerHello
     public let settings: ConnectionSettings
     let binding: PeerBinding
+    /// The app's challenge, echoed in every message (protocol 2).
+    let challenge: Data
 
-    init(client: SocketClient, serverHello: ServerHello, settings: ConnectionSettings, binding: PeerBinding) {
+    init(client: SocketClient, serverHello: ServerHello, settings: ConnectionSettings, binding: PeerBinding, challenge: Data) {
         self.client = client
         self.serverHello = serverHello
         self.settings = settings
         self.binding = binding
+        self.challenge = challenge
     }
 
     /// Opens a connection: the checked way to the socket, connect, check that the listener is
-    /// PassStore, then the version handshake. A build mismatch inside the protocol range is
+    /// PassStore, wait for its challenge (protocol 2: the app speaks first and the tool writes
+    /// nothing before), then the version handshake. A build mismatch inside the protocol range is
     /// reported through `onWarning`.
     public static func open(
         _ settings: ConnectionSettings,
@@ -85,13 +89,40 @@ public final class Session {
             throw CLIFailure(.appUnavailable, "The process listening on PassStore's socket is not PassStore (\(describe(rejection))). Nothing was sent to it.")
         }
 
-        // A fresh nonce the reply must echo: a hello written before this one was sent (by a
-        // listener that then exec'd a signed program, which the token would credit with it)
-        // cannot carry it.
+        // The app speaks first. Nothing is written before its challenge has been read and the
+        // binding re-checked: whoever wrote it must be the process checked above.
+        let handshakeDeadline = ContinuousClock.now + .milliseconds(Int64(settings.handshakeTimeout * 1000))
+        let first: ServerMessage
+        do {
+            first = try client.receive(until: handshakeDeadline)
+        } catch {
+            throw failure(for: error, during: "the version handshake", lastEvent: nil)
+        }
+        let challenge: Data
+        switch first {
+        case let .challenge(value):
+            try binding.require(client, trust: trust, final: false)
+            challenge = value.nonce
+        case let .error(response):
+            // Refused at connect (for example, this tool's signature): a final frame.
+            try binding.require(client, trust: trust, final: true)
+            throw CLIFailure.from(response)
+        case .hello:
+            try binding.require(client, trust: trust, final: true)
+            throw CLIFailure(.appUnavailable, "This PassStore speaks an older protocol (it did not send a challenge). Update PassStore.")
+        default:
+            try binding.require(client, trust: trust, final: true)
+            throw CLIFailure(.appUnavailable, "PassStore did not start the connection with a challenge. Use the passstore inside the running PassStore.app.")
+        }
+
+        // A fresh nonce of the tool's own, which the app's hello must echo. The challenge proves
+        // to the app that the tool read it; the nonce proves to the tool that the app's answers
+        // were written after the tool's hello, not in advance by a listener that then exec'd a
+        // signed program (the kernel would credit it with those bytes).
         let nonce = Self.freshNonce()
         let hello = ClientHello(cliVersion: settings.identity.version, cliBuild: settings.identity.build, nonce: nonce)
         // If the send fails, the app may already have refused this tool and closed: read why.
-        let sent = (try? client.send(.hello(hello))) != nil
+        let sent = (try? client.send(.hello(hello), challenge: challenge)) != nil
         let deadline = ContinuousClock.now + .milliseconds(Int64((sent ? settings.handshakeTimeout : 2) * 1000))
         let reply: ServerMessage
         do {
@@ -121,7 +152,7 @@ public final class Session {
                 throw CLIFailure(mismatch.exitCode, mismatch.message)
             case let .compatible(_, _, warning):
                 if let warning { onWarning(TerminalText.clean(warning.message, limit: 300).replacingOccurrences(of: "warning: ", with: "")) }
-                return Session(client: client, serverHello: serverHello, settings: settings, binding: binding)
+                return Session(client: client, serverHello: serverHello, settings: settings, binding: binding, challenge: challenge)
             }
         case let .error(response):
             // The app refused this tool before the handshake: a final frame.
@@ -150,7 +181,7 @@ public final class Session {
         for (index, message) in messages.enumerated() {
             if index > 0, client.hasPendingInput { break }
             do {
-                try client.send(message)
+                try client.send(message, challenge: challenge)
             } catch {
                 sendFailed = true
                 break
@@ -179,7 +210,7 @@ public final class Session {
                 throw CLIFailure.from(response)
             case .unknown:
                 throw CLIFailure(.appUnavailable, "PassStore answered with a message this passstore does not know. Use the passstore inside the running PassStore.app.")
-            case .hello:
+            case .hello, .challenge:
                 throw CLIFailure(.internalError, "PassStore sent a second handshake.")
             default:
                 return message
