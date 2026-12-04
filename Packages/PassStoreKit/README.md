@@ -74,6 +74,33 @@ No signing and no host app are needed.
   session-restoration server counts as headless too. Remote, headless and undetermined are
   denied without a prompt.
 
+## XPC transport (`PassStoreIPC/XPC`, not used yet)
+
+The planned replacement for `cli.sock`. Nothing in the app or a tool uses it yet; terminal
+access stays on the socket, behind `labs.terminalAccess` (off).
+
+- **Peer checks by XPC, on every message.** `XPCMessageListener` sets the peer's code
+  requirement (`XPCPeerCodeRequirement`, our requirement-language text: team + identifier,
+  plus the Developer ID clause in release builds, or a cdhash pin in tests) on each incoming
+  connection before activating it. XPC checks each message against the audit token of the
+  process that sent it and drops failing ones before any handler runs; the listener then
+  closes the connection. A shared descriptor, a forked child or bytes written before an `exec`
+  have no equivalent: Mach rights are not inherited across `fork` and die on `exec`.
+- **On the first message** the sender must also run as our user and, for distribution
+  requirements, under the hardened runtime (which the requirement language cannot express).
+- **Envelope.** A message is a dictionary with exactly `v` (envelope version, 1) and `p` (1 byte
+  to 1 MiB of payload, the JSON `MessageCodec` writes). Anything else closes the connection.
+- **Send order (`XPCMessageClient`).** A client's requirement filters only what it receives;
+  its own messages reach whoever answers. So a client sends one opening message with nothing
+  sensitive in it, and nothing more until the server has answered
+  (`XPCTransportError.serverNotYetVerified`).
+- **Listeners** are anonymous (the endpoint is handed out through another link) or a Mach
+  service declared in the process's launchd plist. Connections are capped; every peer the
+  listener saw is reported `.closed` exactly once, with the reason.
+- **Tests** run both ends in the test process with a pin of its own cdhash. The checks go
+  through `com.apple.CodeSigningHelper`; in a command sandbox that blocks that lookup every
+  message is dropped (fail closed), so run them unrestricted, as CI does.
+
 ## Policy
 
 | Request | Approval | Window (D4) | Window scope |
