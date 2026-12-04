@@ -107,7 +107,10 @@ public enum Verbs {
         discussion: [
             "The .env items of the selected workspace and environment (or only those named with --item) become variables, one per key. Items of any other kind are used only through --var NAME=REF, so names never collide silently. A name two .env items define is an error (exit 4).",
             "COMMAND is looked up in your PATH before PassStore is asked, and the approval shows that exact path. passstore then replaces itself with the command: same process, same terminal, and the command's exit status or signal is passstore's.",
+            "Every --var NAME must come back from PassStore, or nothing runs. Without .env items selected, PassStore may send only the --var names.",
+            "Reserved names are never set from a .env item. You can set one yourself with --var NAME=REF --allow-reserved. They are PATH, IFS, SHELL, HOME, TMPDIR, ZDOTDIR, BASH_ENV, ENV, PS4, SHELLOPTS, BASHOPTS, PROMPT_COMMAND, NODE_OPTIONS, NODE_PATH, PYTHONPATH, PYTHONSTARTUP, PYTHONHOME, PERL5OPT, PERL5LIB, PERLLIB, RUBYOPT, RUBYLIB, JAVA_TOOL_OPTIONS, _JAVA_OPTIONS, JDK_JAVA_OPTIONS, GIT_SSH, GIT_SSH_COMMAND, GIT_EXEC_PATH, GIT_ASKPASS, SSH_ASKPASS, GIT_EDITOR, GIT_PAGER, GIT_EXTERNAL_DIFF, GIT_PROXY_COMMAND, GIT_CONFIG, and every name starting with DYLD_, LD_, GIT_CONFIG_ or PASSSTORE_: each can make a program run code it names.",
             "Values are passed in the environment only: never in arguments, never on disk. Other processes running as you can read a process's environment, so run is not a vault-grade boundary.",
+            "DYLD_* variables set in your shell do not reach COMMAND: macOS removes them before passstore starts, because passstore runs with the hardened runtime.",
             "Exit codes 1–10 come from passstore only if the command never started.",
         ],
         examples: [
@@ -131,7 +134,9 @@ public enum Verbs {
         positional: .paths,
         discussion: [
             "PassStore compares the content with the vault and answers with file, line and item, never with a value. Exit 10 when something is found.",
-            "--staged reads the staged content from git's index, not the working tree. It is meant for a pre-commit hook. When the check cannot run because PassStore is locked, not running or got no answer, it warns and exits 0 so the commit goes ahead; --strict makes that an error instead.",
+            "--staged reads the staged content from git's index, not the working tree. It is meant for a pre-commit hook, so it never holds a commit up: it does not open PassStore, does not wait for an unlock, and gives up after 25 seconds. When the check cannot run (PassStore locked, not running, no answer, the request cancelled or refused, or an error) it warns and exits 0, and the commit goes ahead. Only a denial you give in PassStore, or a value found, stops the commit.",
+            "--strict makes every one of those an error, opens PassStore if needed, and waits as long as any request.",
+            "git runs with core.fsmonitor off, hooks off, no optional locks, a reduced environment and a time limit, so a repository cannot make the check run its own commands.",
             "Files over 4 MiB and binary files are skipped; one scan sends at most 32 MiB.",
         ],
         examples: [
@@ -143,13 +148,16 @@ public enum Verbs {
     public static let install = VerbSpec(
         name: "install",
         summary: "Put a passstore link on your PATH that points into PassStore.app.",
-        usage: ["passstore install [--dir DIRECTORY]"],
-        options: [OptionSpec("dir", .value, placeholder: "DIRECTORY", "Create the link in this directory.", completion: .directory)],
+        usage: ["passstore install [--dir DIRECTORY] [--force]"],
+        options: [
+            OptionSpec("dir", .value, placeholder: "DIRECTORY", "Create the link in this directory.", completion: .directory),
+            OptionSpec("force", .flag, "Install even when PassStore.app is on a mounted volume (a disk image), where the link breaks once it is ejected."),
+        ],
         positional: .none,
         discussion: [
             "Run it as the passstore inside PassStore.app. It creates DIRECTORY/passstore as a symbolic link to that tool, so updates of PassStore update the command too.",
-            "Without --dir: ~/.local/bin if it is on your PATH, otherwise /usr/local/bin if you can write to it. When the directory is not writable, nothing is changed and the sudo command to run yourself is printed (exit 5).",
-            "An existing file that is not a link into a PassStore.app is never replaced (exit 5).",
+            "Without --dir: ~/.local/bin if it is on your PATH, otherwise /usr/local/bin. When the directory is not writable, nothing is changed and the sudo commands to run yourself are printed (exit 5). They never overwrite a file: an old link into another PassStore.app gets its own rm line.",
+            "An existing file that is not a link into a PassStore.app is never replaced (exit 5). PassStore.app on a mounted disk image is refused unless --force; one that is not in an Applications folder only gets a warning.",
         ],
         examples: [
             "/Applications/PassStore.app/Contents/Helpers/passstore install",

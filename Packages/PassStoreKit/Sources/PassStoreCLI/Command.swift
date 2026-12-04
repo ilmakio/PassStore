@@ -40,6 +40,12 @@ public struct RunInvocation: Hashable, Sendable {
 
     /// The names `--var` asked for.
     public var explicitNames: Set<String> { Set(variables.map(\.name)) }
+
+    /// Whether `.env` items are selected (`--workspace`, `--env`, `--item`). Without them, the
+    /// app may send exactly the `--var` names and nothing else.
+    public var selectsEnvItems: Bool {
+        workspace != nil || noWorkspace == true || environment != nil || !items.isEmpty
+    }
 }
 
 /// A fully parsed and checked invocation.
@@ -55,7 +61,7 @@ public enum Command: Hashable, Sendable {
     case run(RunInvocation)
     case scanStaged(strict: Bool)
     case scanPaths([String])
-    case install(directory: String?)
+    case install(directory: String?, force: Bool)
     case uninstall(directory: String?)
     case completions(Shell)
 }
@@ -105,7 +111,7 @@ public enum CommandParser {
         case "scan":
             return try scan(parsed, verb: verb)
         case "install":
-            return .install(directory: try directory(parsed, verb: verb))
+            return .install(directory: try directory(parsed, verb: verb), force: parsed.has("force"))
         case "uninstall":
             return .uninstall(directory: try directory(parsed, verb: verb))
         case "completions":
@@ -236,9 +242,7 @@ public enum CommandParser {
             invocation.variables.append(VariableRequest(name: name, reference: WireReference(reference)))
         }
 
-        let selectsEnvItems = invocation.workspace != nil || invocation.noWorkspace == true
-            || invocation.environment != nil || !invocation.items.isEmpty
-        guard selectsEnvItems || !invocation.variables.isEmpty else {
+        guard invocation.selectsEnvItems || !invocation.variables.isEmpty else {
             throw .usage("Say which variables to set: --workspace, --env or --item for .env items, or --var NAME=REF.", verb: verb.name)
         }
         return invocation
@@ -275,11 +279,24 @@ public enum VariableName {
         return isLetter(first) && name.utf8.allSatisfy { isLetter($0) || (0x30...0x39).contains($0) }
     }
 
-    /// §4.3: names `run` refuses unless `--allow-reserved`. The app enforces the same list (its
-    /// `ReservedVariableNames`); the tool checks too, so that a bad `--var` fails before a
-    /// prompt and so that a reserved name the app sends is never applied.
-    public static let reservedExact: Set<String> = ["PATH", "BASH_ENV", "ENV", "IFS", "PS4", "SHELLOPTS", "PROMPT_COMMAND"]
-    public static let reservedPrefixes: [String] = ["DYLD_", "LD_", "PASSSTORE_"]
+    /// Names `run` will not set from the vault unless the person names them with
+    /// `--var NAME=REF --allow-reserved`. Each one changes how a program, a shell or a loader
+    /// starts, or where it looks for code: setting it from an item would let whoever controls
+    /// the item run code in the command.
+    ///
+    /// The app's own list (`ReservedVariableNames` in PassStorePolicy) is a subset; the tool,
+    /// which sets the environment, enforces this one.
+    public static let reservedExact: Set<String> = [
+        // Search paths and the shell.
+        "PATH", "IFS", "SHELL", "HOME", "TMPDIR", "ZDOTDIR", "BASH_ENV", "ENV", "PS4", "SHELLOPTS", "BASHOPTS", "PROMPT_COMMAND",
+        // Language runtimes that load code named in a variable.
+        "NODE_OPTIONS", "NODE_PATH", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "PERL5OPT", "PERL5LIB", "PERLLIB",
+        "RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS",
+        // git and ssh, which start other programs.
+        "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_EDITOR", "GIT_PAGER", "GIT_EXTERNAL_DIFF",
+        "GIT_PROXY_COMMAND", "GIT_CONFIG",
+    ]
+    public static let reservedPrefixes: [String] = ["DYLD_", "LD_", "GIT_CONFIG_", "PASSSTORE_"]
 
     public static func isReserved(_ name: String) -> Bool {
         reservedExact.contains(name) || reservedPrefixes.contains { name.hasPrefix($0) }

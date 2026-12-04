@@ -86,7 +86,8 @@ _passstore() {
         install)
           _arguments -s \
             '(- *)'{-h,--help}'[show help]' \
-            '--dir=[Create the link in this directory]:directory:_directories'
+            '--dir=[Create the link in this directory]:directory:_directories' \
+            '--force[Install even when PassStore.app is on a mounted volume (a disk image), where the link breaks once it is ejected]'
           ;;
         uninstall)
           _arguments -s \

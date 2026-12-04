@@ -50,8 +50,9 @@ struct ArgumentParsingTests {
         (["scan", "--staged", "--strict"], .scanStaged(strict: true)),
         (["scan", ".env", "config/"], .scanPaths([".env", "config/"])),
         (["scan", "--", "--weird-name"], .scanPaths(["--weird-name"])),
-        (["install"], .install(directory: nil)),
-        (["install", "--dir", "/tmp/x"], .install(directory: "/tmp/x")),
+        (["install"], .install(directory: nil, force: false)),
+        (["install", "--force"], .install(directory: nil, force: true)),
+        (["install", "--dir", "/tmp/x"], .install(directory: "/tmp/x", force: false)),
         (["uninstall", "--dir=/tmp/x"], .uninstall(directory: "/tmp/x")),
         (["completions", "zsh"], .completions(.zsh)),
         (["completions", "bash"], .completions(.bash)),
@@ -265,7 +266,8 @@ struct RequestMappingTests {
 
     @Test func toolReservedNamesMatchTheApps() {
         // The app's list lives in PassStorePolicy, which the tool does not link.
-        #expect(VariableName.reservedExact == PolicyReservedNames.exact)
-        #expect(VariableName.reservedPrefixes == PolicyReservedNames.prefixes)
+        // The tool's list is a superset: everything the app refuses, the tool refuses too.
+        #expect(VariableName.reservedExact.isSuperset(of: PolicyReservedNames.exact))
+        for prefix in PolicyReservedNames.prefixes { #expect(VariableName.reservedPrefixes.contains(prefix)) }
     }
 }

@@ -75,7 +75,7 @@ _passstore() {
       fi
       ;;
     install)
-      opts="--dir --help"
+      opts="--dir --force --help"
       if [[ $cur == -* ]]; then
         COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
       fi

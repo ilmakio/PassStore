@@ -22,6 +22,8 @@ public struct ScanSkips: Hashable, Sendable {
     public var unnamable: Int = 0
     /// Files left out because the scan reached its total limit.
     public var overTotal: [String] = []
+    /// Files left out because the scan reached `ScanLimits.maximumBlobCount`.
+    public var tooMany: Int = 0
 
     public init() {}
 
@@ -29,6 +31,7 @@ public struct ScanSkips: Hashable, Sendable {
         var lines: [String] = []
         if !tooLarge.isEmpty { lines.append("not checked, over 4 MiB: \(Self.list(tooLarge))") }
         if !overTotal.isEmpty { lines.append("not checked, over the 32 MiB limit for one scan: \(Self.list(overTotal))") }
+        if tooMany > 0 { lines.append("not checked: \(tooMany) file(s) over the limit of \(ScanLimits.maximumBlobCount) files for one scan") }
         if unnamable > 0 { lines.append("not checked: \(unnamable) file(s) whose names contain control characters or are not UTF-8") }
         return lines
     }
@@ -73,7 +76,14 @@ public enum ScanUpload {
         return messages
     }
 
-    /// Applies the per-file and total limits to candidate files, in order.
+    /// What a file costs toward `ScanLimits.maximumTotalLength`, as the app counts it: its data,
+    /// plus its path and `ScanLimits.chunkOverhead` for every chunk it is sent in.
+    public static func accountedLength(path: String, size: Int) -> Int {
+        let chunks = max(1, (size + ScanLimits.maximumChunkLength - 1) / ScanLimits.maximumChunkLength)
+        return size + chunks * (path.utf8.count + ScanLimits.chunkOverhead)
+    }
+
+    /// Applies the per-file, file-count and total limits to candidate files, in order.
     static func select(_ candidates: [(path: String, size: Int)], skips: inout ScanSkips) -> [String] {
         var selected: [String] = []
         var total = 0
@@ -86,11 +96,16 @@ public enum ScanUpload {
                 skips.tooLarge.append(candidate.path)
                 continue
             }
-            if total + candidate.size > ScanLimits.maximumTotalLength {
+            if selected.count == ScanLimits.maximumBlobCount {
+                skips.tooMany += 1
+                continue
+            }
+            let cost = accountedLength(path: candidate.path, size: candidate.size)
+            if total + cost > ScanLimits.maximumTotalLength {
                 skips.overTotal.append(candidate.path)
                 continue
             }
-            total += candidate.size
+            total += cost
             selected.append(candidate.path)
         }
         return selected
@@ -101,10 +116,16 @@ public enum ScanUpload {
 
 /// Reads what `git commit` would record: the index blobs of added, copied, modified and renamed
 /// files (§4.9). The working tree is never read.
+///
+/// git runs with options that keep a repository from running commands of its own choosing
+/// (`core.fsmonitor`, hooks), without optional locks, with an environment reduced to what
+/// locates the repository and its index, and with a time limit.
 public struct StagedFiles {
     public var git: String
     public var workingDirectory: String
     public var environment: [String: String]
+    /// The longest any one git command may run; it is killed after that.
+    public var timeout: TimeInterval = 120
 
     public init(git: String, workingDirectory: String, environment: [String: String]) {
         self.git = git
@@ -112,9 +133,34 @@ public struct StagedFiles {
         self.environment = environment
     }
 
+    /// Put before every git command.
+    public static let globalOptions = [
+        "--no-pager", "--no-optional-locks",
+        "-c", "core.fsmonitor=false",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.untrackedCache=false",
+    ]
+
+    /// Variables passed through to git: those that say which repository, index and objects to
+    /// use (a pre-commit hook's `GIT_INDEX_FILE` matters), and the basics. Everything else,
+    /// `GIT_CONFIG_*` and `GIT_EXTERNAL_DIFF` included, is dropped.
+    public static let passedVariables: Set<String> = [
+        "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME",
+        "GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    ]
+
+    public static func gitEnvironment(from environment: [String: String]) -> [String: String] {
+        var result = environment.filter { passedVariables.contains($0.key) }
+        result["GIT_OPTIONAL_LOCKS"] = "0"
+        result["GIT_TERMINAL_PROMPT"] = "0"
+        return result
+    }
+
     /// The repository's top-level directory.
     public func topLevel() throws(CLIFailure) -> String {
-        let result = run(["rev-parse", "--show-toplevel"])
+        let result = try run(["rev-parse", "--show-toplevel"])
         guard result.status == 0, let top = String(data: result.output, encoding: .utf8)?.trimmingCharacters(in: .newlines), top.hasPrefix("/") else {
             throw .usage("Not inside a git repository.", verb: "scan")
         }
@@ -128,7 +174,7 @@ public struct StagedFiles {
 
     /// Staged regular files (not symlinks or submodules), with their index blob ids.
     public func entries(in top: String) throws(CLIFailure) -> [Entry] {
-        let result = run(["-C", top, "diff", "--cached", "--raw", "-z", "--no-abbrev", "--no-renames", "--diff-filter=ACMR"])
+        let result = try run(["-C", top, "diff", "--cached", "--raw", "-z", "--no-abbrev", "--no-renames", "--diff-filter=ACMR"])
         guard result.status == 0 else { throw CLIFailure(.internalError, "git diff --cached failed.") }
         // Records: ":<old mode> <new mode> <old id> <new id> <status>" NUL "<path>" NUL.
         let fields = result.output.split(separator: 0, omittingEmptySubsequences: false)
@@ -155,7 +201,7 @@ public struct StagedFiles {
     public func inputs(for entries: [Entry], top: String, skips: inout ScanSkips) throws(CLIFailure) -> [ScanInput] {
         guard !entries.isEmpty else { return [] }
         // Sizes first, so oversized blobs are never read.
-        let check = run(["-C", top, "cat-file", "--batch-check"], input: Data(entries.map { $0.blob + "\n" }.joined().utf8))
+        let check = try run(["-C", top, "cat-file", "--batch-check"], input: Data(entries.map { $0.blob + "\n" }.joined().utf8))
         guard check.status == 0 else { throw CLIFailure(.internalError, "git cat-file --batch-check failed.") }
         let sizeLines = String(decoding: check.output, as: UTF8.self).split(separator: "\n")
         guard sizeLines.count == entries.count else { throw CLIFailure(.internalError, "git cat-file returned an unexpected answer.") }
@@ -170,7 +216,7 @@ public struct StagedFiles {
         let selected = ScanUpload.select(candidates, skips: &skips)
         guard !selected.isEmpty else { return [] }
 
-        let batch = run(["-C", top, "cat-file", "--batch"], input: Data(selected.compactMap { blobByPath[$0] }.map { $0 + "\n" }.joined().utf8))
+        let batch = try run(["-C", top, "cat-file", "--batch"], input: Data(selected.compactMap { blobByPath[$0] }.map { $0 + "\n" }.joined().utf8))
         guard batch.status == 0 else { throw CLIFailure(.internalError, "git cat-file --batch failed.") }
         // Each object: "<id> blob <size>\n" <size bytes> "\n".
         var inputs: [ScanInput] = []
@@ -199,34 +245,54 @@ public struct StagedFiles {
         var output: Data
     }
 
-    /// Runs git with the inherited environment (a pre-commit hook's `GIT_INDEX_FILE` matters),
-    /// feeding `input` from another thread so a large answer cannot deadlock the pipes.
-    func run(_ arguments: [String], input: Data? = nil) -> Result {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: git)
-        process.arguments = ["--no-pager"] + arguments
-        process.currentDirectoryURL = URL(fileURLWithPath: workingDirectory)
-        process.environment = environment
-        let stdout = Pipe()
-        let stdin = Pipe()
-        process.standardOutput = stdout
-        process.standardError = FileHandle.nullDevice
-        process.standardInput = input == nil ? FileHandle.nullDevice : stdin
+    /// Runs git (see the type's notes) through `ChildProcess`, so it inherits only its standard
+    /// streams. `input` is written from another thread so a large answer cannot deadlock the
+    /// pipes. A git that runs longer than `timeout` is killed.
+    func run(_ arguments: [String], input: Data? = nil) throws(CLIFailure) -> Result {
+        let child: ChildProcess
         do {
-            try process.run()
+            child = try ChildProcess.spawn(
+                git,
+                arguments: Self.globalOptions + arguments,
+                environment: Self.gitEnvironment(from: environment),
+                workingDirectory: workingDirectory,
+                input: input != nil,
+                captureOutput: true
+            )
         } catch {
-            return Result(status: -1, output: Data())
+            throw CLIFailure(.internalError, "git could not be started (\(String(cString: strerror(error.errno)))).")
         }
-        if let input {
-            let writer = stdin.fileHandleForWriting
+        if let input, let writer = child.input {
             Thread.detachNewThread {
-                try? writer.write(contentsOf: input)
-                try? writer.close()
+                ChildProcess.writeAll(input, to: writer)
+                close(writer)
             }
         }
-        let output = stdout.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return Result(status: process.terminationStatus, output: output)
+        let collected = OutputCollector()
+        let finishedReading = DispatchSemaphore(value: 0)
+        if let reader = child.output {
+            Thread.detachNewThread {
+                collected.set(ChildProcess.readAll(reader))
+                close(reader)
+                finishedReading.signal()
+            }
+        } else {
+            finishedReading.signal()
+        }
+        guard let status = child.wait(timeout: timeout) else {
+            child.kill()
+            throw CLIFailure(.internalError, "git did not finish within \(Int(timeout)) seconds; it was stopped.")
+        }
+        // A grandchild that inherited the pipe could keep it open; do not wait for it forever.
+        _ = finishedReading.wait(timeout: .now() + 5)
+        return Result(status: ChildProcess.exitCode(status) ?? -1, output: collected.data)
+    }
+
+    final class OutputCollector: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = Data()
+        func set(_ data: Data) { lock.withLock { value = data } }
+        var data: Data { lock.withLock { value } }
     }
 
     /// `git` from the PATH, else `/usr/bin/git`.

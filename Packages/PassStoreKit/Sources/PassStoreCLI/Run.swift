@@ -85,34 +85,18 @@ public enum ExecutableResolver {
 
 /// §4.3 and §4.6: the child's environment.
 public enum RunEnvironment {
-    /// The inherited environment with the vault's variables merged in.
+    /// The inherited environment with the vault's variables merged in, after
+    /// `RunVariablePolicy.check`.
     ///
-    /// - Each name the app sends must be a valid variable name, sent once, and not reserved
-    ///   unless `--allow-reserved` was given. The app enforces the same rules; a violation here
-    ///   means the app and the tool disagree, and nothing runs.
-    /// - Vault values replace inherited ones, unless `noOverride`: then an inherited value
-    ///   stays. Inherited entries keep their order; new names follow in the app's order.
+    /// Vault values replace inherited ones, unless `noOverride`: then an inherited value stays.
+    /// Inherited entries keep their order; new names follow in the app's order.
     public static func merge(
         inherited: [String],
         vault: [VariableValue],
-        noOverride: Bool,
-        allowReserved: Bool
+        invocation: RunInvocation
     ) throws(CLIFailure) -> [String] {
-        var seen: Set<String> = []
-        for variable in vault {
-            guard VariableName.isValid(variable.name) else {
-                throw CLIFailure(.internalError, "PassStore sent an invalid variable name; nothing was run.")
-            }
-            guard seen.insert(variable.name).inserted else {
-                throw CLIFailure(.internalError, "PassStore sent \(variable.name) twice; nothing was run.")
-            }
-            if !allowReserved, VariableName.isReserved(variable.name) {
-                throw CLIFailure(.internalError, "PassStore sent the reserved name \(variable.name) without --allow-reserved; nothing was run.")
-            }
-            guard !variable.value.utf8.contains(0) else {
-                throw CLIFailure(.internalError, "The value of \(variable.name) contains a NUL byte, which an environment cannot hold; nothing was run.")
-            }
-        }
+        try RunVariablePolicy.check(vault, for: invocation)
+        let noOverride = invocation.noOverride
         let values = Dictionary(vault.map { ($0.name, $0.value) }, uniquingKeysWith: { first, _ in first })
         var result: [String] = []
         var present: Set<String> = []
@@ -145,6 +129,57 @@ public enum RunEnvironment {
             pointer += 1
         }
         return entries
+    }
+}
+
+/// Which variables `run` accepts from the app (§4.3, D12). The app enforces its own rules; the
+/// tool, which builds the command's environment, checks the answer again and runs nothing if
+/// it does not fit what was asked.
+///
+/// - Every name is a valid variable name, sent once, with a value an environment can hold.
+/// - Every `--var NAME` comes back. Without `.env` items selected, nothing else does.
+/// - A reserved name (`VariableName.isReserved`) is accepted only when the person named it
+///   with `--var NAME=REF` and added `--allow-reserved`. A name that would come from a `.env`
+///   item is never accepted when it is reserved, whatever the flags: what an item defines is
+///   not the person's choice of name.
+public enum RunVariablePolicy {
+    public static func check(_ vault: [VariableValue], for invocation: RunInvocation) throws(CLIFailure) {
+        let requested = invocation.explicitNames
+        var seen: Set<String> = []
+        for variable in vault {
+            guard VariableName.isValid(variable.name) else {
+                throw CLIFailure(.internalError, "PassStore sent an invalid variable name; nothing was run.")
+            }
+            guard seen.insert(variable.name).inserted else {
+                throw CLIFailure(.internalError, "PassStore sent \(variable.name) twice; nothing was run.")
+            }
+            guard !variable.value.utf8.contains(0) else {
+                throw CLIFailure(.internalError, "The value of \(variable.name) contains a NUL byte, which an environment cannot hold; nothing was run.")
+            }
+            if VariableName.isReserved(variable.name) {
+                guard requested.contains(variable.name) else {
+                    throw CLIFailure(
+                        .denied,
+                        "\(variable.name) would be set from a .env item, and it is a reserved name; nothing was run.",
+                        details: ["To set it anyway, name it yourself: --var \(variable.name)=REF --allow-reserved."],
+                        reason: .policy
+                    )
+                }
+                guard invocation.allowReserved else {
+                    throw CLIFailure(.denied, "\(variable.name) is a reserved name; add --allow-reserved to set it. Nothing was run.", reason: .policy)
+                }
+            }
+        }
+        let missing = requested.subtracting(seen)
+        guard missing.isEmpty else {
+            throw CLIFailure(.internalError, "PassStore did not send \(missing.sorted().joined(separator: ", ")), which --var asked for; nothing was run.")
+        }
+        if !invocation.selectsEnvItems {
+            let extra = seen.subtracting(requested)
+            guard extra.isEmpty else {
+                throw CLIFailure(.internalError, "PassStore sent \(extra.sorted().joined(separator: ", ")), which nothing asked for; nothing was run.")
+            }
+        }
     }
 }
 

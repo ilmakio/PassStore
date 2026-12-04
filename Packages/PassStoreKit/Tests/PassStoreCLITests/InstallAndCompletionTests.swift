@@ -111,13 +111,55 @@ struct InstallerTests {
         chmod(f.systemBin, 0o555)
         let report = f.installer(path: "/usr/bin").install(into: nil)
         #expect(report.exitCode == .denied)
-        #expect(report.lines.contains("  sudo mkdir -p '\(f.systemBin)' && sudo ln -sf '\(f.tool)' '\(f.systemBin)/passstore'"))
+        #expect(report.lines.contains("  sudo ln -s '\(f.tool)' '\(f.systemBin)/passstore'"))
+        #expect(!report.lines.joined().contains("-sf"), "a printed command must never overwrite")
         #expect(f.target(of: f.link(in: f.systemBin)) == nil)
 
         // The same for an explicit directory that is not writable.
         let explicit = f.installer().install(into: f.systemBin)
         #expect(explicit.exitCode == .denied)
-        #expect(explicit.lines.contains("  sudo ln -sf '\(f.tool)' '\(f.systemBin)/passstore'"))
+        #expect(explicit.lines.contains("  sudo ln -s '\(f.tool)' '\(f.systemBin)/passstore'"))
+
+        // A missing system directory gets its own mkdir line.
+        let missing = f.installer(path: "/usr/bin", systemBin: f.root.path + "/no-such-dir").install(into: nil)
+        #expect(missing.exitCode == .denied)
+        #expect(missing.lines.contains("  sudo mkdir -p '\(f.root.path)/no-such-dir'"))
+        #expect(missing.lines.contains("  sudo ln -s '\(f.tool)' '\(f.root.path)/no-such-dir/passstore'"))
+    }
+
+    @Test func aForeignFileIsCheckedBeforeAnySudoCommandIsPrinted() throws {
+        let f = try Fixture()
+        defer { f.root.remove() }
+        try f.root.makeFile("usr-local-bin/passstore", contents: "someone else's")
+        chmod(f.systemBin, 0o555)
+        let report = f.installer(path: "/usr/bin").install(into: nil)
+        #expect(report.exitCode == .denied)
+        #expect(report.lines.isEmpty, "no command may be printed for a foreign file: \(report.lines)")
+        #expect(report.warnings.last?.contains("is not a link to PassStore") == true)
+    }
+
+    @Test func aStaleLinkOfOursInANonWritableDirectoryGetsAnExplicitRemoval() throws {
+        let f = try Fixture()
+        defer { f.root.remove() }
+        symlink("/Volumes/Old/PassStore.app/Contents/Helpers/passstore", f.systemBin + "/passstore")
+        chmod(f.systemBin, 0o555)
+        let report = f.installer(path: "/usr/bin").install(into: nil)
+        #expect(report.exitCode == .denied)
+        #expect(report.lines.contains("  sudo rm '\(f.systemBin)/passstore'    # the old link to /Volumes/Old/PassStore.app/Contents/Helpers/passstore"))
+        #expect(report.lines.contains("  sudo ln -s '\(f.tool)' '\(f.systemBin)/passstore'"))
+    }
+
+    @Test func aDiskImageIsRefusedUnlessForced() throws {
+        let f = try Fixture()
+        defer { f.root.remove() }
+        let dmg = Installer(toolPath: "/Volumes/PassStore/PassStore.app/Contents/Helpers/passstore", searchPath: f.userBin, homeDirectory: f.home, systemDirectory: f.systemBin)
+        let refused = dmg.install(into: nil)
+        #expect(refused.exitCode == .usage)
+        #expect(refused.warnings.first?.contains("mounted volume") == true)
+        #expect(!FileManager.default.fileExists(atPath: f.userBin + "/passstore"))
+        let forced = dmg.install(into: nil, force: true)
+        #expect(forced.exitCode == .success)
+        #expect(forced.warnings.contains { $0.contains("not in an Applications folder") })
     }
 
     @Test func neverReplacesAForeignFile() throws {

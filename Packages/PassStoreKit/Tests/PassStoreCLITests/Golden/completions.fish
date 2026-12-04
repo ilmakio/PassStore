@@ -42,6 +42,7 @@ complete -c passstore -n '__fish_seen_subcommand_from scan' -l staged -d 'Check 
 complete -c passstore -n '__fish_seen_subcommand_from scan' -l strict -d 'With --staged: fail when the check cannot run (PassStore locked, not running, or no answer).'
 complete -c passstore -n '__fish_seen_subcommand_from scan' -F
 complete -c passstore -n '__fish_seen_subcommand_from install' -l dir -r -a '(__fish_complete_directories)' -d 'Create the link in this directory.'
+complete -c passstore -n '__fish_seen_subcommand_from install' -l force -d 'Install even when PassStore.app is on a mounted volume (a disk image), where the link breaks once it is ejected.'
 complete -c passstore -n '__fish_seen_subcommand_from uninstall' -l dir -r -a '(__fish_complete_directories)' -d 'Look only in this directory.'
 complete -c passstore -n '__fish_seen_subcommand_from completions' -a 'zsh bash fish'
 complete -c passstore -n '__fish_seen_subcommand_from help' -a 'status list get copy run scan install uninstall completions help references exit-codes'

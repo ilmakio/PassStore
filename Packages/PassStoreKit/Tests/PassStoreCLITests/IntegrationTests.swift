@@ -131,7 +131,13 @@ struct IntegrationTests {
         #expect(result.out.contains("App signature: NOT verified"))
         #expect(result.out.contains("PassStore 0.0.0-dev (0), protocol 1"))
         #expect(result.out.contains("Vault: unlocked"))
-        #expect(server.messages == [.hello(ClientHello(cliVersion: "0.0.0-dev", cliBuild: "0")), .status(StatusRequest())])
+        guard case let .hello(hello)? = server.messages.first else {
+            Issue.record("no hello")
+            return
+        }
+        #expect(hello.cliVersion == "0.0.0-dev" && hello.cliBuild == "0" && hello.proto == 1)
+        #expect(hello.nonce?.count == 32)
+        #expect(server.messages.dropFirst() == [.status(StatusRequest())])
     }
 
     @Test func statusLocked() throws {
@@ -437,8 +443,8 @@ struct IntegrationTests {
         let server = try FakeServer.answering { _ in [.run(RunResult(variables: [VariableValue(name: "DYLD_INSERT_LIBRARIES", value: "/tmp/evil.dylib")]))] }
         defer { server.stop() }
         let result = try run(["run", "--env", "Dev", "--", "/usr/bin/touch", marker], server)
-        #expect(result.exitCode == .internalError)
-        #expect(result.stderr.contains("reserved name DYLD_INSERT_LIBRARIES"))
+        #expect(result.exitCode == .denied)
+        #expect(result.stderr.contains("DYLD_INSERT_LIBRARIES would be set from a .env item"))
         #expect(!result.stderr.contains("evil"))
         #expect(!FileManager.default.fileExists(atPath: marker))
     }
@@ -613,7 +619,7 @@ struct IntegrationTests {
         noLocal["PATH"] = "/usr/bin:/bin"
         let denied = try ToolProcess(["install"], environment: noLocal, executable: tool).wait()
         #expect(denied.exitCode == .denied)
-        #expect(denied.out.contains("sudo ln -sf '\(tool)' '\(readOnly)/passstore'"))
+        #expect(denied.out.contains("sudo ln -s '\(tool)' '\(readOnly)/passstore'"))
 
         let uninstall = try ToolProcess(["uninstall"], environment: environment, executable: tool).wait()
         #expect(uninstall.exitCode == .success)

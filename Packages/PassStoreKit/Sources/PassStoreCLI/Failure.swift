@@ -7,11 +7,15 @@ public struct CLIFailure: Error, Hashable, Sendable {
     public var message: String
     /// Further lines (candidates, hints), printed as they are.
     public var details: [String]
+    /// Why the request was refused, when the app said (`denied`), or `.timeout` when nobody
+    /// answered in time. Decisions use this, never the message text.
+    public var reason: DenialReason?
 
-    public init(_ exitCode: ExitCode, _ message: String, details: [String] = []) {
+    public init(_ exitCode: ExitCode, _ message: String, details: [String] = [], reason: DenialReason? = nil) {
         self.exitCode = exitCode
         self.message = message
         self.details = details
+        self.reason = reason
     }
 
     /// A usage error, with a pointer to the verb's help.
@@ -33,7 +37,7 @@ public struct CLIFailure: Error, Hashable, Sendable {
         case .denied:
             let prefix: String
             switch response.reason {
-            case DenialReason.user?: return CLIFailure(exitCode, text.isEmpty ? "Denied in PassStore." : text)
+            case DenialReason.user?: return CLIFailure(exitCode, text.isEmpty ? "Denied in PassStore." : text, reason: .user)
             case DenialReason.timeout?: prefix = "Timed out"
             case DenialReason.cancelled?: prefix = "Cancelled"
             case DenialReason.remote?: prefix = "Denied (remote or background session)"
@@ -41,7 +45,7 @@ public struct CLIFailure: Error, Hashable, Sendable {
             case DenialReason.rateLimited?: prefix = "Rate limited"
             default: prefix = "Denied"
             }
-            return CLIFailure(exitCode, "\(prefix): \(text)")
+            return CLIFailure(exitCode, "\(prefix): \(text)", reason: response.reason)
         case .lockedTimeout:
             return CLIFailure(exitCode, "Locked: \(text)", details: ["Unlock PassStore, then run the command again."])
         case .ambiguous:

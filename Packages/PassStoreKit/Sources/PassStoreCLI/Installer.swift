@@ -36,7 +36,14 @@ public struct Installer {
 
     // MARK: Install
 
-    public func install(into requested: String?) -> Report {
+    /// Creates `<directory>/passstore` → the tool.
+    ///
+    /// Order matters: what is already at the link decides first (ours and current: done; a
+    /// foreign file: refused and left alone; a stale link into another PassStore.app: replaced),
+    /// and only then whether the directory is writable. When it is not, the printed commands
+    /// never overwrite anything (`ln -s`, no `-f`); replacing a stale link of ours is a separate,
+    /// explicit `rm` of exactly that link.
+    public func install(into requested: String?, force: Bool = false) -> Report {
         guard let bundle = ToolLocation.appBundle(containingTool: toolPath) else {
             return Report(exitCode: .usage, lines: [], warnings: [
                 "passstore: install links the passstore inside PassStore.app (…/PassStore.app/Contents/Helpers/passstore); this one is \(TerminalText.clean(toolPath, limit: 300)).",
@@ -47,6 +54,11 @@ public struct Installer {
                 "passstore: PassStore is running from a temporary, read-only location. Move PassStore.app to the Applications folder, open it once, then run install again.",
             ])
         }
+        if bundle.hasPrefix("/Volumes/"), !force {
+            return Report(exitCode: .usage, lines: [], warnings: [
+                "passstore: PassStore.app is on a mounted volume (\(TerminalText.clean(bundle, limit: 300))); the link would break when it is ejected. Copy PassStore.app to the Applications folder and run install from there, or add --force.",
+            ])
+        }
         var warnings: [String] = []
         let applications = ["/Applications/", homeDirectory + "/Applications/"]
         if !applications.contains(where: { bundle.hasPrefix($0) }) {
@@ -54,6 +66,7 @@ public struct Installer {
         }
 
         let directory: String
+        var directoryExists = true
         if let requested {
             directory = ExecutableResolver.absolutePath(requested, relativeTo: FileManager.default.currentDirectoryPath)
             guard isDirectory(directory) else {
@@ -68,21 +81,13 @@ public struct Installer {
                     return Report(exitCode: .denied, lines: [], warnings: warnings + ["passstore: could not create \(directory)."])
                 }
             }
-        } else if isDirectory(systemDirectory), access(systemDirectory, W_OK) == 0 {
-            directory = systemDirectory
         } else {
-            let link = systemDirectory + "/" + Self.linkName
-            return Report(exitCode: .denied, lines: [
-                "\(systemDirectory) is not writable and \(userDirectory) is not on your PATH. Run:",
-                "  sudo mkdir -p \(Self.quote(systemDirectory)) && sudo ln -sf \(Self.quote(toolPath)) \(Self.quote(link))",
-                "or add \(userDirectory) to your PATH and run install again.",
-            ], warnings: warnings)
+            directory = systemDirectory
+            directoryExists = isDirectory(systemDirectory)
         }
 
         let link = (directory.hasSuffix("/") ? String(directory.dropLast()) : directory) + "/" + Self.linkName
-        if !isOnPath(directory) {
-            warnings.append("passstore: warning: \(directory) is not on your PATH.")
-        }
+        var staleTarget: String?
         switch existing(at: link) {
         case .none:
             break
@@ -95,29 +100,46 @@ public struct Installer {
                     "passstore: \(link) is a link to \(TerminalText.clean(target, limit: 300)), not to PassStore. It was left alone; remove it yourself or choose another directory with --dir.",
                 ])
             }
+            staleTarget = target
         case .other:
             return Report(exitCode: .denied, lines: [], warnings: warnings + [
                 "passstore: \(link) exists and is not a link to PassStore. It was left alone; remove it yourself or choose another directory with --dir.",
             ])
         }
-        guard access(directory, W_OK) == 0 else {
-            return Report(exitCode: .denied, lines: [
-                "\(directory) is not writable. Run:",
-                "  sudo ln -sf \(Self.quote(toolPath)) \(Self.quote(link))",
-            ], warnings: warnings)
+
+        if !isOnPath(directory) {
+            warnings.append("passstore: warning: \(directory) is not on your PATH.")
         }
-        // A new link next to the old one, renamed over it: the command never disappears.
+        guard directoryExists, access(directory, W_OK) == 0 else {
+            var lines = ["\(directory) is not writable by you. To install, run:"]
+            if !directoryExists { lines.append("  sudo mkdir -p \(Self.quote(directory))") }
+            if let staleTarget {
+                lines.append("  sudo rm \(Self.quote(link))    # the old link to \(TerminalText.clean(staleTarget, limit: 300))")
+            }
+            lines.append("  sudo ln -s \(Self.quote(toolPath)) \(Self.quote(link))")
+            if requested == nil {
+                lines.append("or add \(userDirectory) to your PATH and run install again.")
+            }
+            return Report(exitCode: .denied, lines: lines, warnings: warnings)
+        }
+        // A new link next to the old one, renamed over it: the command never disappears. The
+        // rename replaces only a stale link of ours (checked above).
         let temporary = link + ".install-\(getpid())"
         unlink(temporary)
         guard symlink(toolPath, temporary) == 0 else {
             return Report(exitCode: .denied, lines: [], warnings: warnings + ["passstore: could not create \(link): \(String(cString: strerror(errno)))."])
+        }
+        guard existing(at: link) == .none || staleTarget.map({ existing(at: link) == .symlink($0) }) == true else {
+            unlink(temporary)
+            return Report(exitCode: .denied, lines: [], warnings: warnings + ["passstore: \(link) changed while installing; it was left alone."])
         }
         guard rename(temporary, link) == 0 else {
             let error = errno
             unlink(temporary)
             return Report(exitCode: .denied, lines: [], warnings: warnings + ["passstore: could not create \(link): \(String(cString: strerror(error)))."])
         }
-        return Report(exitCode: .success, lines: ["Installed: \(link) → \(toolPath)"], warnings: warnings)
+        let verb = staleTarget == nil ? "Installed" : "Updated"
+        return Report(exitCode: .success, lines: ["\(verb): \(link) → \(toolPath)"], warnings: warnings)
     }
 
     // MARK: Uninstall

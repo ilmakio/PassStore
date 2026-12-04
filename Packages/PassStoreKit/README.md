@@ -20,7 +20,7 @@ No signing and no host app are needed.
 | `PassStoreIPC` | `cli.sock` wire protocol: framing, messages, version handshake, request validation, scan upload limits, exit codes, UNIX socket path checks. Peer inspection (`Peer*.swift`): audit token, `PeerInspector`, code-signing checks over audit tokens, origin classification, requester formatting. |
 | `PassStorePolicy` | `PolicyEngine` (deny / ask / covered by a window), approval prompt model, approval queue, `AccessLogEntry` model. Pure and clock-injected; it never touches a vault and shows no UI. |
 | `SSHAgentCore` | SSH agent protocol core: wire codec, message framing, dispatcher, session binding and forwarding refusal, classification of signed data, Ed25519/ECDSA/RSA keys and signatures, `openssh-key-v1` import. No socket server and no vault access. |
-| `PassStoreCLI` | The `passstore` tool: argument parsing, help and completions (one verb table), the `cli.sock` client with the check that the listener is PassStore, `get` output rules, `run` (PATH resolution, environment merge, `execve`), `scan` uploads (git index or files), `install`/`uninstall`. |
+| `PassStoreCLI` | The `passstore` tool: argument parsing, help and completions (one verb table), the `cli.sock` client (`SocketAccess`: the socket is reached only through the user's own, non-writable, non-symlinked folders; `ServerTrust` + `PeerBinding`: the listener is checked at connect and after every frame; a hello `nonce` the app must echo), `get` output rules, `run` (PATH resolution, `RunVariablePolicy`, environment merge, `execve`), `scan` uploads (git index or files), `install`/`uninstall`. Every child it starts goes through `ChildProcess` (`posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT`). |
 | `passstore` | The executable: `main.swift` calls `PassStoreTool.main()`. The Xcode target `PassStoreTool` builds the same thing into `PassStore.app/Contents/Helpers/passstore`. |
 
 ## Wire protocol (version 1)
@@ -35,6 +35,9 @@ No signing and no host app are needed.
 - **Messages.**
   - tool → app: `hello`, `status`, `list`, `get`, `copy`, `run`, `scanBegin`, `scanChunk`, `scanEnd`
   - app → tool: `hello`, `event`, `status`, `list`, `value`, `copied`, `run`, `scan`, `error`
+- **Hello nonce.** The tool's `hello` carries 32 fresh random bytes (`nonce`); `Handshake.respond`
+  echoes them in the app's `hello`, and the tool refuses a reply without them, so a reply written
+  before the tool's own `hello` is never accepted.
 - **Versioning.** The tool speaks one version; the app serves a range and replies with its
   `hello` either way. Out of range is exit 7. Different builds inside the range are only a
   warning. Unknown fields are ignored; new fields are optional and default to the old

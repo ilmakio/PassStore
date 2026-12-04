@@ -106,12 +106,22 @@ public enum ListOutput {
     }
 }
 
-/// `scan` findings, one per line: `path:line: item › field (ps://id/…)`.
+/// `scan` findings, one per line: `path:line: <what matched>`.
+///
+/// The app reports only where a stored secret appears, not which one: the item is the nil
+/// UUID with a generic title and no field. Older answers that do name an item are shown with
+/// its reference.
 public enum ScanOutput {
+    static let anonymousItem = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
+
     public static func render(_ result: ScanResult) -> String {
         result.findings.map { finding in
-            let reference = ReferenceParser.format(.id(finding.itemID, field: finding.fieldKey.isEmpty ? nil : finding.fieldKey)) ?? ""
-            return "\(TerminalText.clean(finding.path, limit: 300)):\(finding.line): value of \(TerminalText.clean(finding.itemTitle, limit: 120)) › \(TerminalText.clean(finding.fieldLabel, limit: 120)) (\(reference))\n"
+            let location = "\(TerminalText.clean(finding.path, limit: 300)):\(finding.line)"
+            if finding.itemID == anonymousItem || finding.fieldKey.isEmpty {
+                return "\(location): \(TerminalText.clean(finding.itemTitle.isEmpty ? "a secret stored in PassStore" : finding.itemTitle, limit: 120))\n"
+            }
+            let reference = ReferenceParser.format(.id(finding.itemID, field: finding.fieldKey)) ?? ""
+            return "\(location): value of \(TerminalText.clean(finding.itemTitle, limit: 120)) › \(TerminalText.clean(finding.fieldLabel, limit: 120)) (\(reference))\n"
         }.joined()
     }
 }

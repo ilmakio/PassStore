@@ -69,8 +69,8 @@ public struct ToolContext {
         case .completions(let shell):
             console.out.write(Array(Completions.script(for: shell).utf8))
             return .success
-        case let .install(directory):
-            return report(installer().install(into: directory))
+        case let .install(directory, force):
+            return report(installer().install(into: directory, force: force))
         case let .uninstall(directory):
             return report(installer().uninstall(from: directory))
         case .status:
@@ -113,7 +113,7 @@ public struct ToolContext {
     // MARK: Connection
 
     func settings() -> ConnectionSettings {
-        let address = overrides.socketDirectory.map { SocketAddress(directory: $0) }
+        let address = overrides.socketDirectory.map { SocketAddress.development(directory: $0) }
             ?? SocketAddress.app(homeDirectory: SocketAddress.realHomeDirectory())
         let trust = ServerTrust.resolve(
             ownIdentity: CodeSigning.ownIdentity(),
@@ -159,14 +159,25 @@ public struct ToolContext {
     }
 
     /// Sends a request and returns the app's result, showing progress while it waits.
-    func perform(_ messages: [ClientMessage]) throws(CLIFailure) -> ServerMessage {
-        let session = try openSession(settings(), launch: true)
+    ///
+    /// `waitsForUnlock: false` gives up as soon as the app says it is waiting for an unlock.
+    func perform(
+        _ messages: [ClientMessage],
+        settings: ConnectionSettings? = nil,
+        launch: Bool = true,
+        waitsForUnlock: Bool = true
+    ) throws(CLIFailure) -> ServerMessage {
+        let session = try openSession(settings ?? self.settings(), launch: launch)
         defer { session.close() }
-        return try session.request(messages) { kind in
+        return try session.request(messages) { kind throws(CLIFailure) in
             switch kind {
-            case .awaitingApproval: console.progress("Waiting for approval in PassStore…")
-            case .awaitingUnlock: console.progress("PassStore is locked: unlock it to continue…")
-            default: console.progress("Waiting for PassStore…")
+            case .awaitingApproval:
+                console.progress("Waiting for approval in PassStore…")
+            case .awaitingUnlock:
+                guard waitsForUnlock else { throw CLIFailure(.lockedTimeout, "PassStore is locked.") }
+                console.progress("PassStore is locked: unlock it to continue…")
+            default:
+                console.progress("Waiting for PassStore…")
             }
         }
     }
@@ -182,6 +193,12 @@ public struct ToolContext {
         let identity = settings.identity
         console.print("passstore \(identity.version) (\(identity.build)), protocol \(ProtocolVersion.current)")
         console.print("App signature: \(settings.trust.summary)")
+        let inspection = SocketAccess.inspect(settings.address)
+        if let directory = inspection.directory { Darwin.close(directory) }
+        for line in inspection.lines { console.print(TerminalText.clean(line, limit: 600)) }
+        if settings.trust.requirement != nil {
+            console.print("  the answering process is re-checked after every message")
+        }
         let session: Session
         do {
             session = try openSession(settings, launch: false)
@@ -212,38 +229,50 @@ public struct ToolContext {
         let childEnvironment = try RunEnvironment.merge(
             inherited: RunEnvironment.current(),
             vault: variables.variables,
-            noOverride: invocation.noOverride,
-            allowReserved: invocation.allowReserved
+            invocation: invocation
         )
         throw Exec.replaceProcess(with: executable, arguments: invocation.command, environment: childEnvironment)
     }
 
     // MARK: scan
 
+    /// D10. Without `--strict` this is a pre-commit check that must never hold a commit up:
+    /// it does not open PassStore, does not wait for an unlock, gives up after
+    /// `StagedScanPolicy.patience`, and lets the commit go ahead (with a warning) whenever the
+    /// check could not run. Only a person's explicit denial in PassStore, or a found value,
+    /// stops it. `--strict` waits as long as any request and fails whenever the check fails.
     func scanStaged(strict: Bool) throws -> ExitCode {
-        guard let git = StagedFiles.findGit(path: environment["PATH"], workingDirectory: workingDirectory) else {
-            throw CLIFailure.usage("git was not found.", verb: "scan")
-        }
-        let staged = StagedFiles(git: git, workingDirectory: workingDirectory, environment: environment)
-        let top = try staged.topLevel()
-        var skips = ScanSkips()
-        let inputs = try staged.inputs(for: try staged.entries(in: top), top: top, skips: &skips)
-        for warning in skips.warnings { console.warning(warning) }
-        if strict, !skips.overTotal.isEmpty || skips.unnamable > 0 {
-            throw CLIFailure(.internalError, "Not every staged file could be checked (--strict).")
-        }
-        guard !inputs.isEmpty else { return .success }
         do {
-            return try scan(ScanBegin(mode: .staged, repositoryPath: top), inputs: inputs)
+            guard let git = StagedFiles.findGit(path: environment["PATH"], workingDirectory: workingDirectory) else {
+                throw CLIFailure.usage("git was not found.", verb: "scan")
+            }
+            var staged = StagedFiles(git: git, workingDirectory: workingDirectory, environment: environment)
+            if !strict { staged.timeout = StagedScanPolicy.patience }
+            let top = try staged.topLevel()
+            var skips = ScanSkips()
+            let inputs = try staged.inputs(for: try staged.entries(in: top), top: top, skips: &skips)
+            for warning in skips.warnings { console.warning(warning) }
+            if strict, !skips.overTotal.isEmpty || skips.unnamable > 0 || skips.tooMany > 0 {
+                throw CLIFailure(.internalError, "Not every staged file could be checked (--strict).")
+            }
+            guard !inputs.isEmpty else { return .success }
+            let plan = StagedScanPolicy.connection(strict: strict, base: settings())
+            return try scan(ScanBegin(mode: .staged, repositoryPath: top), inputs: inputs,
+                            settings: plan.settings, launch: plan.launch, waitsForUnlock: strict)
         } catch let failure as CLIFailure where !strict && StagedScanPolicy.failsOpen(failure) {
-            // D10: a check that cannot run does not block the commit.
             console.warning("staged files were not checked for vault values: \(failure.message)")
             return .success
         }
     }
 
-    func scan(_ begin: ScanBegin, inputs: [ScanInput]) throws -> ExitCode {
-        let result = try perform(ScanUpload.messages(begin, inputs: inputs))
+    func scan(
+        _ begin: ScanBegin,
+        inputs: [ScanInput],
+        settings: ConnectionSettings? = nil,
+        launch: Bool = true,
+        waitsForUnlock: Bool = true
+    ) throws -> ExitCode {
+        let result = try perform(ScanUpload.messages(begin, inputs: inputs), settings: settings, launch: launch, waitsForUnlock: waitsForUnlock)
         guard case let .scan(scan) = result else { throw unexpected() }
         guard !scan.findings.isEmpty else {
             console.progress("No vault values found in \(inputs.count) file(s).")
@@ -272,15 +301,30 @@ public struct ToolContext {
     }
 }
 
-/// D10: which failures of `scan --staged` let the commit go ahead without `--strict`.
+/// D10: how `scan --staged` connects, and which failures let the commit go ahead.
 public enum StagedScanPolicy {
-    /// PassStore locked, not running or unreachable, or no answer in time. A person's explicit
-    /// denial, an ambiguous or malformed request and internal errors still fail.
+    /// The longest a non-strict check waits for PassStore, git included.
+    public static let patience: TimeInterval = 25
+
+    /// Non-strict: never open PassStore, a short handshake, `patience` for the answer.
+    /// Strict: like any request.
+    public static func connection(strict: Bool, base: ConnectionSettings) -> (settings: ConnectionSettings, launch: Bool) {
+        guard !strict else { return (base, true) }
+        var settings = base
+        settings.handshakeTimeout = min(settings.handshakeTimeout, 5)
+        settings.replyTimeout = min(settings.replyTimeout, patience)
+        return (settings, false)
+    }
+
+    /// Without `--strict`, every failure lets the commit go ahead except a person's explicit
+    /// denial in PassStore and a misuse of the command (not in a repository, no git). Locked,
+    /// not running, no answer in time, cancelled (PassStore locked or slept during the
+    /// approval), refused by policy or for the session, or any error: the check did not run.
     public static func failsOpen(_ failure: CLIFailure) -> Bool {
         switch failure.exitCode {
-        case .lockedTimeout, .appUnavailable: true
-        case .denied: failure.message.hasPrefix("Timed out")
-        default: false
+        case .usage, .success, .secretsFound: false
+        case .denied: failure.reason != .user
+        default: true
         }
     }
 }
