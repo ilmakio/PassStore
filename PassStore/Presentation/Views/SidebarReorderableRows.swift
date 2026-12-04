@@ -67,6 +67,17 @@ struct SidebarRowAction {
     }
 }
 
+/// Drops a sidebar list takes besides its own reorder drags — files from Finder, items from the
+/// item list. The list stays generic: what a drop means is decided by whoever supplies this.
+struct SidebarExternalDrop {
+    /// Registered on the table alongside the reorder type.
+    let acceptedTypes: [NSPasteboard.PasteboardType]
+    /// The operation for this drag over the row with this id (nil: not over a row); `[]` refuses.
+    let validate: @MainActor (_ info: NSDraggingInfo, _ rowID: String?) -> NSDragOperation
+    /// Performs the drop. False when nothing was done.
+    let perform: @MainActor (_ info: NSDraggingInfo, _ rowID: String?) -> Bool
+}
+
 // MARK: - NSViewRepresentable
 
 /// An AppKit-backed list with native drag-to-reorder (works from anywhere on the row, like Finder).
@@ -93,6 +104,8 @@ struct ReorderableRows: NSViewRepresentable {
     var contextActions: (String) -> [SidebarRowAction] = { _ in [] }
     /// Called when a disclosure triangle is clicked. Toggling never changes the selection.
     var onToggleExpansion: (String) -> Void = { _ in }
+    /// Drops onto a row other than a reorder. Nil keeps the list a reorder-only target.
+    var externalDrop: SidebarExternalDrop?
 
     func makeNSView(context: Context) -> NSTableView {
         let table = SidebarTableView()
@@ -114,8 +127,10 @@ struct ReorderableRows: NSViewRepresentable {
         table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
 
         if context.coordinator.reorderable {
-            table.registerForDraggedTypes([Self.pasteType])
+            table.registerForDraggedTypes([Self.pasteType] + (externalDrop?.acceptedTypes ?? []))
             table.setDraggingSourceOperationMask(.move, forLocal: true)
+        } else if let externalDrop {
+            table.registerForDraggedTypes(externalDrop.acceptedTypes)
         }
 
         table.dataSource = context.coordinator
@@ -137,6 +152,7 @@ struct ReorderableRows: NSViewRepresentable {
         c.onReorder = onReorder
         c.contextActions = contextActions
         c.onToggleExpansion = onToggleExpansion
+        c.externalDrop = externalDrop
 
         table.reloadData()
 
@@ -169,6 +185,7 @@ struct ReorderableRows: NSViewRepresentable {
         var onReorder: ([String]) -> Void
         var contextActions: (String) -> [SidebarRowAction]
         var onToggleExpansion: (String) -> Void
+        var externalDrop: SidebarExternalDrop?
         var isUpdating = false
         weak var tableView: NSTableView?
 
@@ -237,13 +254,25 @@ struct ReorderableRows: NSViewRepresentable {
 
         func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo,
                        proposedRow row: Int, proposedDropOperation op: NSTableView.DropOperation) -> NSDragOperation {
+            if let externalDrop, !isReorderDrag(info) {
+                // Onto the row under the pointer, never between rows: an item or a file goes
+                // *into* a workspace or an environment.
+                let hovered = hoveredRow(for: info, in: tableView)
+                tableView.setDropRow(hovered, dropOperation: .on)
+                return externalDrop.validate(info, hovered >= 0 ? items[hovered].id : nil)
+            }
+            guard reorderable else { return [] }
             tableView.setDropRow(row, dropOperation: .above)
             return .move
         }
 
         func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo,
                        row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
-            guard let srcID = info.draggingPasteboard.string(forType: ReorderableRows.pasteType) else {
+            if let externalDrop, !isReorderDrag(info) {
+                let rowID = (dropOperation == .on && row >= 0 && row < items.count) ? items[row].id : nil
+                return externalDrop.perform(info, rowID)
+            }
+            guard reorderable, let srcID = info.draggingPasteboard.string(forType: ReorderableRows.pasteType) else {
                 return false
             }
             // Only top-level rows have an order. With children on screen a visible row index is
@@ -256,6 +285,16 @@ struct ReorderableRows: NSViewRepresentable {
             parentIDs.move(fromOffsets: IndexSet(integer: fromIndex), toOffset: parentsBeforeDrop)
             onReorder(parentIDs)
             return true
+        }
+
+        private func isReorderDrag(_ info: NSDraggingInfo) -> Bool {
+            info.draggingPasteboard.types?.contains(ReorderableRows.pasteType) == true
+        }
+
+        /// The row under the pointer, or -1 between and below rows.
+        private func hoveredRow(for info: NSDraggingInfo, in tableView: NSTableView) -> Int {
+            let row = tableView.row(at: tableView.convert(info.draggingLocation, from: nil))
+            return row < items.count ? row : -1
         }
 
         // MARK: Cell views
@@ -476,6 +515,18 @@ private final class SidebarCell: NSView {
 
 private final class ClearRowView: NSTableRowView {
     override func drawSelection(in dirtyRect: NSRect) {}
+
+    /// A row something is about to be dropped on, drawn like the app's other drop targets: the
+    /// accent fill under a rule in the stronger accent, at the cell's own corner radius.
+    override func drawDraggingDestinationFeedback(in dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: 1, dy: 2)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
+        (NSColor(named: "AccentColor") ?? .controlAccentColor).withAlphaComponent(0.12).setFill()
+        path.fill()
+        path.lineWidth = 2
+        (NSColor(named: "AccentStrong") ?? .controlAccentColor).setStroke()
+        path.stroke()
+    }
 }
 
 // MARK: - NSColor hex helper

@@ -42,6 +42,13 @@ struct MenuBarPanelView: View {
                     Label("Open PassStore", systemImage: "macwindow")
                 }
             }
+
+            // Works with the main window closed: Settings is a window of its own.
+            Button {
+                viewModel.vault.presentSettings()
+            } label: {
+                Label("Settings…", systemImage: "gearshape")
+            }
         }
     }
 

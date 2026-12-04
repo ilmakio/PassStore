@@ -38,11 +38,28 @@ final class VaultViewModel {
     var selectedType: SecretItemType?
     var activeSheet: VaultSheet?
     var alertMessage: String? {
-        didSet { if alertMessage == nil { alertTitle = nil } }
+        didSet {
+            if alertMessage == nil {
+                alertTitle = nil
+            } else {
+                // Shown on the window the owner is looking at: an error from a Settings pane
+                // belongs on the Settings window, not on a main window behind it or closed.
+                alertPresentsInSettings = isSettingsWindowKey
+            }
+        }
     }
     /// What failed, shown as the alert's title. Nil keeps the plain "PassStore" title.
     var alertTitle: String?
-    var isSettingsPresented = false
+    /// Whether the current alert is shown by the Settings window rather than the main one.
+    var alertPresentsInSettings = false
+    /// The Settings tab entry points open on.
+    var settingsTab: SettingsTab = .general
+    /// Whether the Settings window is the one in front: the last of the app's two windows to
+    /// become key, and still open. Item commands and the list's keys stand down while it is, so
+    /// nothing typed into a Settings field reaches the vault's selection.
+    var isSettingsWindowKey = false
+    /// Opens or fronts the Settings window. Installed by the app; a no-op in tests.
+    @ObservationIgnored var opensSettingsWindow: () -> Void = {}
 
     /// Set by the sidebar's Delete Workspace action; drives the confirmation alert in `AppView`.
     var workspacePendingDeletion: WorkspaceEntity?
@@ -1319,6 +1336,48 @@ final class VaultViewModel {
         announceUndoable("Moved \(moving.count) \(noun) to \(destination.title).")
     }
 
+    /// Moves secrets into another workspace, optionally into one of its environments as well —
+    /// what dropping them on a workspace, or on one of its environments, in the sidebar does.
+    ///
+    /// Same rules as moving a multi-selection with Edit Items: the secret keeps its id and
+    /// history, and its environment comes along unless `environment` names one. One undo step.
+    func moveItems(_ itemIDs: [UUID], toWorkspace workspaceID: UUID, environment: EnvironmentValue? = nil) {
+        guard workspace(for: workspaceID) != nil else { return }
+        let destinationKey = environment.map { WorkspaceEnvironment.matchKey(for: $0.title) }
+        let moving = itemIDs.compactMap { id in items.first { $0.id == id } }.filter { item in
+            guard item.workspace?.id == workspaceID else { return true }
+            guard let destinationKey else { return false }
+            return WorkspaceEnvironment.matchKey(for: item.environmentValue.title) != destinationKey
+        }
+        guard !moving.isEmpty, let workspaceName = workspace(for: workspaceID)?.name else { return }
+
+        let previousUndo = undoStep
+        captureUndo("Move to Workspace", restoringSelection: true)
+        do {
+            try container.memoryStore.performTransaction {
+                for item in moving {
+                    var draft = makeDraft(from: item)
+                    draft.id = item.id
+                    draft.workspaceID = workspaceID
+                    if let environment {
+                        draft.environment = environment
+                        try declareEnvironmentIfNeeded(environment, inWorkspaceWithID: workspaceID)
+                    }
+                    try container.itemRepository.saveItem(draft)
+                }
+            }
+        } catch {
+            undoStep = previousUndo
+            handleMutationFailure(error)
+            return
+        }
+        // Rows that moved out of the list being viewed leave the selection in `reload`.
+        reload()
+        let noun = moving.count == 1 ? "secret" : "secrets"
+        let place = environment.map { "\(workspaceName) › \($0.title)" } ?? workspaceName
+        announceUndoable("Moved \(moving.count) \(noun) to \(place).")
+    }
+
     /// Environments a selection can be sent to: the ones its workspace offers, minus the one it is
     /// already in. Nil when the selection spans workspaces, where there is no shared answer.
     func environmentDestinations(forItemIDs itemIDs: [UUID]) -> [EnvironmentValue] {
@@ -1654,7 +1713,6 @@ final class VaultViewModel {
         selectedType = nil
         activeSheet = nil
         alertMessage = nil
-        isSettingsPresented = false
         workspacePendingDeletion = nil
         itemsPendingDeletion = []
         isCommandPalettePresented = false

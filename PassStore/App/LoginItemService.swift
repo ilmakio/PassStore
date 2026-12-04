@@ -69,7 +69,9 @@ enum ActivationPolicyController {
 
     /// Re-evaluates the policy from the preference and whether a window is open.
     static func refresh() {
-        let wantsAccessory = showsInMenuBarOnly() && !hasVisibleMainWindow
+        // Settings counts as a window too: hiding the Dock icon while it is open would leave a
+        // window that ⌘-Tab and the Dock can no longer bring back.
+        let wantsAccessory = showsInMenuBarOnly() && !hasVisibleMainWindow && !SettingsWindowPresenter.hasVisibleWindow
         apply(wantsAccessory ? .accessory : .regular)
     }
 

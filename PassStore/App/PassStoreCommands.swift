@@ -50,7 +50,7 @@ struct PassStoreCommands: Commands {
     private var settingsCommand: some Commands {
         CommandGroup(replacing: .appSettings) {
             Button {
-                viewModel.isSettingsPresented = true
+                viewModel.presentSettings()
             } label: {
                 Label("Settings…", systemImage: "gearshape")
             }
