@@ -2156,8 +2156,8 @@ struct AppSettingsView: View {
             ForEach(SettingsTab.allCases) { tab in
                 pane(for: tab)
                     .frame(
-                        minWidth: 560, idealWidth: 720, maxWidth: 1200,
-                        minHeight: 420, idealHeight: 600, maxHeight: 1000,
+                        minWidth: 520, idealWidth: 580, maxWidth: 1200,
+                        minHeight: 480, idealHeight: 720, maxHeight: 1400,
                         alignment: .top
                     )
                     .tabItem { Label(tab.title, systemImage: tab.systemImage) }
