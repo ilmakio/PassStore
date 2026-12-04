@@ -1025,6 +1025,7 @@ enum BuiltInTemplates {
                 .init(id: UUID(uuidString: "62BFC934-6D62-4990-8A5A-A2DF2D5D1075")!, key: "privateKey", label: "Private Key", kind: .multiline, isSensitive: true, isCopyable: true, isMaskedByDefault: true, sortOrder: 4)
             ]
         ),
+        KeyPairItemFields.template,
         TemplateDraft(
             id: UUID(uuidString: "D2E4F6A8-B0C1-2345-CDEF-6789ABCDEF01"),
             name: "Saved Command",

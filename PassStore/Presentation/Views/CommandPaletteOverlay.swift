@@ -356,6 +356,14 @@ extension VaultViewModel {
                 perform: wrap { self.activeSheet = .passwordGenerator }
             ),
             .init(
+                id: "cmd.generateKeyPair",
+                title: "Generate Key Pair…",
+                subtitle: "Ed25519 for SSH, or a post-quantum key",
+                keywords: ["generate", "key", "pair", "ssh", "ed25519", "post-quantum", "ml-dsa", "ml-kem", "x-wing"],
+                isEnabled: canGenerateKeyPair,
+                perform: wrap { self.beginKeyPairGeneration() }
+            ),
+            .init(
                 id: "cmd.vaultHealth",
                 title: "Vault Health…",
                 subtitle: "Find reused, weak and stale secrets",

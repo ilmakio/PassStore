@@ -98,9 +98,10 @@ struct ItemCreationFlowSheet: View {
     @State private var originalDraft: SecretItemDraft
     @State private var isConfirmingDiscard = false
 
-    init(viewModel: VaultViewModel) {
+    /// - Parameter itemType: starts the sheet on this type's template instead of the default one.
+    init(viewModel: VaultViewModel, itemType: SecretItemType? = nil) {
         self.viewModel = viewModel
-        let draft = viewModel.newItemDraft()
+        let draft = viewModel.newItemDraft(template: itemType.flatMap { viewModel.defaultTemplate(for: $0) })
         _draft = State(initialValue: draft)
         _originalDraft = State(initialValue: draft)
     }
@@ -586,6 +587,10 @@ private struct ItemEditorContent: View {
                         sourceURL: $envImportSourceURL,
                         linkToSourceFile: $envImportLinkToFile
                     )
+                }
+
+                if draft.type == .keyPair {
+                    KeyPairEditorSection(draft: $draft, accent: accent)
                 }
 
                 fieldsSection
@@ -4610,6 +4615,8 @@ private struct SimpleFieldEditor: View {
             .labelsHidden()
             .pickerStyle(.menu)
             .frame(maxWidth: .infinity, alignment: .leading)
+        } else if itemType == .keyPair, KeyPairItemFields.derivedKeys.contains(field.key) {
+            KeyPairDerivedFieldValue(field: field)
         } else {
             switch field.kind {
             case .totp:
