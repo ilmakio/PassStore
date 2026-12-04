@@ -18,7 +18,7 @@ struct VaultFormatV2CodecTests {
         #expect(container.serialized == file)
         #expect(try container.decodeHeaderBeforeAuthentication().serialized() == container.headerBytes)
         let opened = try V2.open(container, password: V2Fixtures.password, policy: V2Fixtures.policy)
-        #expect(opened.plaintext == V2Fixtures.plaintext)
+        #expect(opened.plaintext.bytes == V2Fixtures.plaintext)
         #expect(try opened.header.serialized() == container.headerBytes)
         #expect(opened.header.writerUUID == V2Fixtures.writerA)
         #expect(opened.header.features.isEmpty)
@@ -37,7 +37,7 @@ struct VaultFormatV2CodecTests {
         #expect(container.serialized == sealed.bytes)
         #expect(container.preamble.keySlots == nil)
         #expect(try container.decodeHeaderBeforeAuthentication().writerID == nil)
-        #expect(try V2.openRollback(container, with: vault.key).plaintext == V2Fixtures.plaintext)
+        #expect(try V2.openRollback(container, with: vault.key).plaintext.bytes == V2Fixtures.plaintext)
         #expect(throws: VaultFormatV2Error.wrongFileKind) {
             try V2.open(container, password: V2Fixtures.password, policy: V2Fixtures.policy)
         }
@@ -48,7 +48,7 @@ struct VaultFormatV2CodecTests {
     @Test func emptyPlaintextIsAllowed() throws {
         let vault = try V2Fixtures.makeVault()
         let file = try V2Fixtures.sealedFile(vault, plaintext: Data())
-        #expect(try V2Fixtures.openWithPassword(file).plaintext.isEmpty)
+        #expect(try V2Fixtures.openWithPassword(file).plaintext.bytes.isEmpty)
     }
 
     // MARK: - Exhaustive tampering

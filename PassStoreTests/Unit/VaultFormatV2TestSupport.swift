@@ -183,3 +183,8 @@ final class V2DerivationCounter: @unchecked Sendable {
         )
     }
 }
+
+extension SensitiveBytes {
+    /// A copy of the bytes, for comparisons in tests.
+    var bytes: Data { withUnsafeBytes { Data($0) } }
+}

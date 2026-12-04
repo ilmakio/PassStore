@@ -154,7 +154,7 @@ struct VaultFormatV2VectorTests {
         let nfc = String(decoding: Self.hex(vectors.password_nfc_utf8), as: UTF8.self)
         for password in [vectors.password_typed, nfc] {
             let opened = try V2.open(container, password: password, policy: V2Fixtures.policy)
-            #expect(opened.plaintext == Self.hex(m.plaintext))
+            #expect(opened.plaintext.bytes == Self.hex(m.plaintext))
             #expect(opened.header == sealed.header)
             #expect(opened.vault != nil)
         }
@@ -201,7 +201,7 @@ struct VaultFormatV2VectorTests {
         #expect(sealed.bytes == Self.hex(r.file))
 
         let opened = try V2Fixtures.openWithPassword(Self.hex(r.file), password: r.new_password)
-        #expect(opened.plaintext == Self.hex(r.plaintext))
+        #expect(opened.plaintext.bytes == Self.hex(r.plaintext))
         #expect(opened.header.savedAtMilliseconds == -1_234)
         #expect(opened.header.unknownRecords == write.preservedRecords)
         #expect(opened.header.features == write.features)
@@ -224,7 +224,7 @@ struct VaultFormatV2VectorTests {
         #expect(entropy.isExhausted)
         #expect(sealed.bytes == Self.hex(b.file))
         let opened = try V2.openRollback(V2.Container.parse(Self.hex(b.file)), with: vault.key)
-        #expect(opened.plaintext == Self.hex(b.plaintext))
+        #expect(opened.plaintext.bytes == Self.hex(b.plaintext))
     }
 
     @Test func unknownSlotSurvivesASaveAndIsDroppedByARotation() throws {

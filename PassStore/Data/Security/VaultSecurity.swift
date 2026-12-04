@@ -597,6 +597,16 @@ final class VaultSessionManager {
     private let memoryStore: VaultMemoryStore
     private var activeVaultKey: Data?
     private var metadata: VaultMetadata?
+    /// Opens format 2 vault files.
+    private let formatV2Reader: VaultFormatV2Reader
+    /// The per-vault Touch ID items of format 2 vaults. Nil: no Touch ID for format 2.
+    private let formatV2Keys: VaultFormatV2KeyStore?
+    /// This Mac's record of the format 2 versions it accepted, and its Touch ID flags.
+    private let formatV2LocalState: VaultFormatV2LocalState
+    /// The key of an open format 2 vault. Such a session is read-only: this build reads format 2
+    /// but has no writer for it yet, and `activeVaultKey` stays nil so no format 1 write can
+    /// happen with it.
+    private var activeFormatV2Key: VaultFormatV2.VaultKey?
     /// Identifies this install in the metadata it writes. See `VaultMetadata.lastWriterID`.
     private let installIdentifier: String
     /// The write counter this session last read or wrote. Anything else on disk means another
@@ -633,9 +643,14 @@ final class VaultSessionManager {
         vaultStore: EncryptedVaultStore,
         keyStore: VaultKeyStore,
         memoryStore: VaultMemoryStore,
-        installIdentifier: String = UUID().uuidString
+        installIdentifier: String = UUID().uuidString,
+        formatV2Policy: VaultFormatV2.KDFPolicy = .production,
+        formatV2KeyStore: VaultFormatV2KeyStore? = nil
     ) {
         self.installIdentifier = installIdentifier
+        self.formatV2Reader = VaultFormatV2Reader(policy: formatV2Policy)
+        self.formatV2Keys = formatV2KeyStore ?? (keyStore as? VaultFormatV2KeyStore)
+        self.formatV2LocalState = VaultFormatV2LocalState(defaults: defaults)
         self.defaults = defaults
         self.settings = settings
         self.cryptoService = cryptoService
@@ -763,6 +778,17 @@ final class VaultSessionManager {
         isBusy = true
         defer { finishExclusiveSecurityOperation(operation) }
         do {
+            if case let .formatV2(container) = try storedFormat() {
+                let opened = try await formatV2Reader.openOffMain(container, password: password)
+                do {
+                    try requireCurrentSecurityOperation(operation, expectedState: .locked)
+                } catch {
+                    opened.key.wipe()
+                    throw error
+                }
+                applyFormatV2Unlock(opened, withPassword: true)
+                return true
+            }
             // Read the file rather than the cache. A vault in a synced folder can have been
             // rewritten since this process last looked, and unlocking a stale copy would show the
             // wrong contents and then refuse to save them.
@@ -780,6 +806,7 @@ final class VaultSessionManager {
                 rewrapped = try await cryptoService.wrapVaultKeyOffMain(opened.vaultKey, password: password)
             }
             try requireCurrentSecurityOperation(operation, expectedState: .locked)
+            // Format 1 has no feature list, so it is always read-write.
             try applyUnlock(
                 metadata: metadata,
                 envelope: envelope,
@@ -800,8 +827,9 @@ final class VaultSessionManager {
 
     /// Blocking variant, for tests and previews. See `createVaultSynchronously`.
     ///
-    /// `access` stands in for what the v2 reader will derive from the vault's header. A v1 vault
-    /// has no feature list, so every production unlock is read-write until that reader exists.
+    /// A format 2 vault's access comes from its header (`VaultFormatV2Reader`). `access` applies
+    /// to a format 1 vault only, which has no feature list and opens read-write in production:
+    /// tests use it to stand in for a feature level on a format 1 fixture.
     @discardableResult
     func unlockWithPasswordSynchronously(_ password: String, access: VaultSessionAccess = .readWrite) -> Bool {
         if let message = lockoutMessage() {
@@ -811,6 +839,10 @@ final class VaultSessionManager {
         guard !isBusy, lockState == .locked else { return false }
         _ = beginExclusiveSecurityOperation()
         do {
+            if case let .formatV2(container) = try storedFormat() {
+                applyFormatV2Unlock(try formatV2Reader.open(container, password: password), withPassword: true)
+                return true
+            }
             let metadata = try vaultStore.loadMetadataFromStorage()
             guard metadata.version == 1 else { throw VaultCryptoError.unsupportedVaultVersion }
             let envelope = try vaultStore.loadEnvelope()
@@ -952,6 +984,9 @@ final class VaultSessionManager {
         defer { finishExclusiveSecurityOperation(operation, clearsBiometricPrompt: true) }
 
         do {
+            if case let .formatV2(container) = try storedFormat() {
+                return try await unlockFormatV2WithBiometrics(container, operation: operation)
+            }
             let metadata = try vaultStore.loadMetadataFromStorage()
             guard metadata.version == 1 else { throw VaultCryptoError.unsupportedVaultVersion }
             guard metadata.biometricUnlockEnabled else {
@@ -974,7 +1009,7 @@ final class VaultSessionManager {
             }.value
             defer { Self.overwrite(&opened.0) }
             try requireCurrentSecurityOperation(operation, expectedState: .locked)
-            // The v2 reader will derive the access from the header; a v1 vault is read-write.
+            // Format 1 has no feature list, so it is always read-write.
             let activationWarning = activate(snapshot: opened.1, key: opened.0, metadata: metadata, access: .readWrite)
             clearLockout()
             lastErrorMessage = activationWarning
@@ -1004,9 +1039,9 @@ final class VaultSessionManager {
 
     /// Copies the encrypted vault aside before a destructive operation.
     func writeRollbackCopy() throws {
-        guard let activeVaultKey else { throw VaultCryptoError.vaultLocked }
         // Nothing that follows a rollback copy (import, accepting a share) may run read-only.
         try requireWritableSession()
+        guard let activeVaultKey else { throw VaultCryptoError.vaultLocked }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         var settingsData = try encoder.encode(settings.makeSettingsSnapshot())
@@ -1029,8 +1064,8 @@ final class VaultSessionManager {
     /// belongs to another vault, throws `rollbackCopyUnusable` and leaves the vault on disk — and
     /// this session — exactly as they are.
     func restoreRollbackCopy() throws {
-        guard let activeVaultKey else { throw VaultCryptoError.vaultLocked }
         try requireWritableSession()
+        guard let activeVaultKey else { throw VaultCryptoError.vaultLocked }
         let copy = try vaultStore.loadRollbackCopy()
         guard copy.metadata.version == 1, copy.envelope.version == 1 else {
             throw VaultCryptoError.unsupportedVaultVersion
@@ -1145,13 +1180,16 @@ final class VaultSessionManager {
             }
         }
         activeVaultKey = nil
+        let erasedFormatV2VaultID = activeFormatV2Key?.vaultID
+        activeFormatV2Key?.wipe()
+        activeFormatV2Key = nil
         metadata = nil
         loadedWriteCounter = 0
         hasForeignChange = false
         access = .readWrite
         let cleanupError: Error?
         do {
-            try performResetCleanup(requiringCompleteKeychainCleanup: true)
+            try performResetCleanup(requiringCompleteKeychainCleanup: true, formatV2VaultID: erasedFormatV2VaultID)
             cleanupError = nil
         } catch {
             cleanupError = error
@@ -1237,11 +1275,11 @@ final class VaultSessionManager {
     /// Both derivations run off the main actor — this is the slowest operation in the app
     /// (two full Argon2id passes) and it used to freeze the settings sheet solid.
     func changeMasterPassword(current: String, to newPassword: String) async throws {
+        // A password change rewrites the key slot and the vault; rotation is refused read-only.
+        try requireWritableSession()
         guard !isBusy, lockState == .unlocked, var metadata, let activeVaultKey else {
             throw VaultCryptoError.vaultLocked
         }
-        // A password change rewrites the key slot and the vault; rotation is refused read-only.
-        try requireWritableSession()
         guard !newPassword.isEmpty else { throw VaultCryptoError.emptyPassword }
         guard newPassword.count >= Self.minimumPasswordLength else {
             throw VaultCryptoError.passwordTooShort(Self.minimumPasswordLength)
@@ -1364,6 +1402,16 @@ final class VaultSessionManager {
     nonisolated static let minimumPasswordLength = 8
 
     func syncBiometricPreferenceIfUnlocked() throws {
+        // Format 2 keeps Touch ID per Mac, outside the vault. Turning it off removes this vault's
+        // item now; turning it on takes effect at the next password unlock, which proves the slot.
+        if lockState == .unlocked, let formatV2Key = activeFormatV2Key {
+            if !settings.biometricsEnabled {
+                formatV2LocalState.removeTouchIDFlag(for: formatV2Key.vaultID)
+                try? formatV2Keys?.deleteFormatV2Key(vaultID: formatV2Key.vaultID)
+            }
+            refreshBiometricAvailability()
+            return
+        }
         guard lockState == .unlocked, let activeVaultKey, var metadata else {
             refreshBiometricAvailability()
             return
@@ -1465,6 +1513,8 @@ final class VaultSessionManager {
             }
         }
         activeVaultKey = nil
+        activeFormatV2Key?.wipe()
+        activeFormatV2Key = nil
         metadata = nil
         memoryStore.clear()
         settings.securelyClearPrivateSidebarOrders()
@@ -1729,17 +1779,43 @@ final class VaultSessionManager {
     }
 
     private func refreshBiometricAvailability() {
+        // Format 2: per Mac. Offered only while the Keychain item holds the key the file names,
+        // so a key changed on another Mac hides the button instead of failing a prompt.
+        if let preamble = formatV2Source?.formatV2Preamble() {
+            isBiometricAvailable = settings.biometricsEnabled
+                && (formatV2Keys?.isBiometricHardwareAvailable ?? false)
+                && formatV2LocalState.offersTouchID(vaultID: preamble.vaultID, keyID: preamble.keyID)
+            return
+        }
         let metadata = try? vaultStore.loadMetadata()
         isBiometricAvailable = settings.biometricsEnabled
             && keyStore.isBiometricHardwareAvailable
             && (metadata?.biometricUnlockEnabled ?? false)
     }
 
-    private func performResetCleanup(requiringCompleteKeychainCleanup: Bool = false) throws {
+    private func performResetCleanup(requiringCompleteKeychainCleanup: Bool = false, formatV2VaultID: Data? = nil) throws {
         var failures: [String] = []
         do { try keyStore.deleteVaultKey() } catch {
             if requiringCompleteKeychainCleanup {
                 failures.append("Keychain key: \(error.localizedDescription)")
+            }
+        }
+        // A format 2 vault's Touch ID item and this Mac's record of it go with the vault. With an
+        // open session its ID is authenticated, and both go. From the lock screen the only ID
+        // is the one the file about to be deleted claims, which anyone who can write to the
+        // folder can set to another vault's. Then only the Touch ID item and flag go (the worst
+        // a forged ID does is make that other vault ask for its password once), never the
+        // record of what this Mac has seen, which is what notices a rolled-back copy.
+        if let vaultID = formatV2VaultID ?? formatV2Source?.formatV2Preamble()?.vaultID {
+            do { try formatV2Keys?.deleteFormatV2Key(vaultID: vaultID) } catch {
+                if requiringCompleteKeychainCleanup {
+                    failures.append("Keychain key: \(error.localizedDescription)")
+                }
+            }
+            if formatV2VaultID != nil {
+                formatV2LocalState.forget(vaultID: vaultID)
+            } else {
+                formatV2LocalState.removeTouchIDFlag(for: vaultID)
             }
         }
         // Never a hard failure: this clears secrets belonging to a former app identity that a
@@ -1870,6 +1946,170 @@ final class VaultSessionManager {
         // Calling `lock()` while an unlock/create task is in flight invalidates its token even
         // though the visible state is already `.locked`/`.setupRequired`.
         lock()
+    }
+}
+
+// MARK: - Format 2: reading
+//
+// This build opens format 2 vaults (design §7.3) but has no writer for them yet, so every format
+// 2 session is read-only. The access still comes from the authenticated header, so a feature that
+// forbids writing is the reason given when there is one.
+
+extension VaultSessionManager {
+    private enum StoredFormat {
+        case formatV1
+        case formatV2(VaultFormatV2.Container)
+    }
+
+    private var formatV2Source: FormatV2VaultSource? { vaultStore as? FormatV2VaultSource }
+
+    /// What the folder holds, for an unlock. A store without a folder holds format 1. A folder
+    /// whose `vault.v2` does not parse is an error, never a fall-back to its format 1 package.
+    private func storedFormat() throws -> StoredFormat {
+        guard let source = formatV2Source else { return .formatV1 }
+        let inspection = source.inspectFolder()
+        switch inspection.classification {
+        case .empty, .formatV1:
+            return .formatV1
+        case .formatV2:
+            guard let container = inspection.container else { throw VaultCryptoError.vaultFileDamaged }
+            return .formatV2(container)
+        case .formatV2DataMissing:
+            throw VaultCryptoError.vaultDataFileMissing
+        case let .formatV2Unreadable(error):
+            throw VaultFormatV2Reader.sessionError(error)
+        }
+    }
+
+    /// The access of a format 2 session: the header's, made read-only when the header allows
+    /// writing, because this build cannot write format 2 yet.
+    nonisolated static func formatV2SessionAccess(_ derived: VaultSessionAccess) -> VaultSessionAccess {
+        switch derived {
+        case .readOnly:
+            derived
+        case .readWrite:
+            .readOnly(featureName: "vault format 2", minimumAppVersion: "2.0")
+        }
+    }
+
+    private func applyFormatV2Unlock(_ opened: VaultFormatV2Reader.Opened, withPassword: Bool) {
+        let header = opened.header
+        // §5.2. Only a version this Mac accepts moves its record and its Touch ID item. An older
+        // or parallel version still opens (read-only, like every format 2 session here), and the
+        // record keeps pointing at the version seen before.
+        let freshness = formatV2LocalState.seenRecord(for: header.vaultID).freshness(of: header)
+        var warning: String?
+        if freshness == .accept {
+            formatV2LocalState.recordAccepted(header)
+            if withPassword { warning = syncFormatV2TouchID(opened) }
+        } else {
+            warning = Self.freshnessWarning(freshness)
+        }
+
+        activeFormatV2Key = opened.key
+        metadata = nil
+        loadedWriteCounter = 0
+        let access = Self.formatV2SessionAccess(opened.access)
+        self.access = access
+        let legacyOrders = settings.persistedLegacyPrivateSidebarOrders()
+        settings.applyPrivateSidebarOrders(
+            tags: opened.snapshot.privateSidebarTagsOrder ?? legacyOrders.tags,
+            environments: opened.snapshot.privateSidebarEnvironmentsOrder ?? legacyOrders.environments
+        )
+        memoryStore.activate(snapshot: opened.snapshot, access: access) {
+            throw VaultCryptoError.vaultIsReadOnly(featureName: "vault format 2", minimumAppVersion: "2.0")
+        }
+        lockState = .unlocked
+        touchInteraction()
+        refreshBiometricAvailability()
+        clearLockout()
+        lastErrorMessage = warning
+    }
+
+    private static func freshnessWarning(_ freshness: VaultFormatV2Freshness) -> String? {
+        let why = "A sync service or a restored backup can put an older copy back — so can someone with access to the folder."
+        switch freshness {
+        case .accept:
+            return nil
+        case .differentVersion:
+            return "This copy of the vault is not the version this Mac opened last, although both were saved at the same point. Another Mac may have saved changes at the same time."
+        case .olderVersion(seenHere: true):
+            return "This is an older version of the vault, one this Mac has opened before. \(why)"
+        case .olderVersion(seenHere: false), .olderKey:
+            return "This vault is older than the one this Mac last opened. \(why)"
+        }
+    }
+
+    /// After a password unlock of an accepted version: stores the vault key for Touch ID when the
+    /// owner wants it, or removes it. Per Mac (decision 10), so nothing is written to the vault.
+    /// The flag is set only after the item is stored, and removed before the item is deleted, so
+    /// it never offers a key that is not there.
+    private func syncFormatV2TouchID(_ opened: VaultFormatV2Reader.Opened) -> String? {
+        guard let keys = formatV2Keys else { return nil }
+        let vaultID = opened.header.vaultID
+        guard settings.biometricsEnabled, keys.isBiometricHardwareAvailable,
+              case let .proven(vault) = opened.slotState else {
+            formatV2LocalState.removeTouchIDFlag(for: vaultID)
+            do {
+                try keys.deleteFormatV2Key(vaultID: vaultID)
+                return nil
+            } catch {
+                return "Touch ID is disabled, but its old Keychain item could not be removed: \(error.localizedDescription)"
+            }
+        }
+        do {
+            var material = try opened.key.withUnsafeKeyMaterial { Data($0) }
+            defer { Self.overwrite(&material) }
+            try keys.saveFormatV2Key(material, vaultID: vaultID)
+            let dropped = formatV2LocalState.setTouchIDFlag(vaultID: vaultID, keyID: opened.key.keyID, slotProof: vault.slotProof)
+            for droppedID in dropped { try? keys.deleteFormatV2Key(vaultID: droppedID) }
+            return nil
+        } catch {
+            formatV2LocalState.removeTouchIDFlag(for: vaultID)
+            try? keys.deleteFormatV2Key(vaultID: vaultID)
+            settings.biometricsEnabled = false
+            return error.localizedDescription
+        }
+    }
+
+    /// Touch ID for a format 2 vault (design §2.5). The button is offered only when this Mac's
+    /// flag names the file's keyID; the key read from the Keychain is checked against the file
+    /// before anything is decrypted, and a stale item is deleted.
+    private func unlockFormatV2WithBiometrics(_ container: VaultFormatV2.Container, operation: UInt64) async throws -> Bool {
+        let preamble = container.preamble
+        guard let keys = formatV2Keys, let flag = formatV2LocalState.touchIDFlag(for: preamble.vaultID) else {
+            lastErrorMessage = "Biometric unlock is not configured."
+            return false
+        }
+        guard VaultFormatV2.constantTimeEquals(flag.keyID, preamble.keyID) else {
+            refreshBiometricAvailability()
+            lastErrorMessage = VaultCryptoError.vaultKeyChangedElsewhere.localizedDescription
+            return false
+        }
+        let reader = formatV2Reader
+        let opened: VaultFormatV2Reader.Opened
+        do {
+            // `SecItemCopyMatching` blocks while the Touch ID sheet is up; see `unlockWithBiometrics`.
+            opened = try await Task.detached(priority: .userInitiated) {
+                var data = try keys.readFormatV2Key(vaultID: preamble.vaultID, prompt: "Unlock PassStore")
+                let material = SensitiveBytes(consuming: &data)
+                defer { material.wipe() }
+                return try reader.open(container, restoringKey: material, slotProof: flag.slotProof)
+            }.value
+        } catch VaultCryptoError.vaultKeyChangedElsewhere {
+            formatV2LocalState.removeTouchIDFlag(for: preamble.vaultID)
+            try? keys.deleteFormatV2Key(vaultID: preamble.vaultID)
+            refreshBiometricAvailability()
+            throw VaultCryptoError.vaultKeyChangedElsewhere
+        }
+        do {
+            try requireCurrentSecurityOperation(operation, expectedState: .locked)
+        } catch {
+            opened.key.wipe()
+            throw error
+        }
+        applyFormatV2Unlock(opened, withPassword: false)
+        return true
     }
 }
 

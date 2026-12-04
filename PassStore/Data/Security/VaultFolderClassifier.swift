@@ -1,0 +1,340 @@
+import CryptoKit
+import Foundation
+
+/// The names of every file a vault folder can hold, in either format.
+///
+/// One list, used by relocation (what to copy), erase (what to delete) and the "folder already
+/// holds vault files" check. A name missing here is a file that a move leaves behind and an erase
+/// does not remove.
+nonisolated enum VaultArtifacts {
+    // Format 1.
+    static let package = "vault.package"
+    static let mirrorMetadata = "vault.meta"
+    static let mirrorEnvelope = "vault.enc"
+    static let rollbackPackage = "vault.rollback"
+    static let rollbackMirrorMetadata = "vault.meta.rollback"
+    static let rollbackMirrorEnvelope = "vault.enc.rollback"
+
+    // Format 2. `vault.package` then holds the stub (`VaultFormatV2.Stub`).
+    static let formatV2 = "vault.v2"
+    static let formatV2Rollback = "vault.v2.rollback"
+    /// The rollback copy staged under a new key; exists only during a rotation or migration.
+    static let formatV2RollbackPending = "vault.v2.rollback.pending"
+    /// The last format 1 package, kept after an upgrade.
+    static let preV2Copy = "vault.package.pre-v2"
+    /// `vault.package.1x-<UTC yyyyMMdd-HHmmss>`: a format 1 package written by PassStore 1.x after
+    /// the upgrade, moved aside. Never deleted automatically.
+    static let setAsidePrefix = "vault.package.1x-"
+
+    /// Every fixed name, in copy order: the files that make up a vault first.
+    static let fixedNames: [String] = [
+        package,
+        mirrorMetadata,
+        mirrorEnvelope,
+        rollbackPackage,
+        rollbackMirrorMetadata,
+        rollbackMirrorEnvelope,
+        formatV2,
+        formatV2Rollback,
+        formatV2RollbackPending,
+        preV2Copy
+    ]
+
+    /// `vault.package.1x-yyyyMMdd-HHmmss`, exactly.
+    static func isSetAsideCopy(_ name: String) -> Bool {
+        guard name.hasPrefix(setAsidePrefix) else { return false }
+        let stamp = Array(name.utf8.dropFirst(setAsidePrefix.utf8.count))
+        guard stamp.count == 15, stamp[8] == UInt8(ascii: "-") else { return false }
+        return stamp.enumerated().allSatisfy { index, byte in
+            index == 8 || (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte)
+        }
+    }
+
+    /// `.vault.*.tmp`: an interrupted write of either format (`.vault.v2.<uuid>.tmp` included).
+    static func isTemporaryFile(_ name: String) -> Bool {
+        name.hasPrefix(".vault.") && name.hasSuffix(".tmp")
+    }
+
+    /// A vault file of either format, not counting temporary files.
+    static func isArtifact(_ name: String) -> Bool {
+        fixedNames.contains(name) || isSetAsideCopy(name)
+    }
+
+    /// The artifacts among `names`, fixed names in copy order, then set-aside copies sorted.
+    static func artifacts(among names: [String]) -> [String] {
+        let present = Set(names)
+        return fixedNames.filter(present.contains) + names.filter(isSetAsideCopy).sorted()
+    }
+}
+
+/// A store that can tell what format its folder holds and read a format 2 vault file. Only the
+/// file-backed store is one; a store that is not holds format 1 by definition.
+protocol FormatV2VaultSource: AnyObject {
+    /// Classifies the folder the store points at, keeping the parsed `vault.v2` so the bytes
+    /// that were classified are the bytes that get opened.
+    func inspectFolder() -> VaultFolderInspection
+    /// The unauthenticated preamble of `vault.v2`, from its first bytes only, or nil when there
+    /// is no readable `vault.v2`. Cheap enough for the lock screen's Touch ID button.
+    func formatV2Preamble() -> VaultFormatV2.Preamble?
+}
+
+nonisolated struct VaultFolderInspection: Sendable {
+    let classification: VaultFolderClassification
+    /// The parsed `vault.v2` when the classification is `.formatV2`.
+    let container: VaultFormatV2.Container?
+}
+
+/// What a vault folder holds, from its file names and the unauthenticated parts of its files
+/// (design §7.3). Nothing here decrypts or writes. The classification decides which reader opens
+/// the folder; every decision about the vault's *contents* waits until a file has been
+/// authenticated.
+nonisolated enum VaultFolderClassification: Equatable, Sendable {
+    /// No vault: setup. `strayArtifacts` are vault files that do not make up a vault on their
+    /// own (a lone rollback copy, half of the 1.1.1 mirror, a pre-v2 copy) and must not be
+    /// adopted or overwritten by a vault moved in.
+    case empty(strayArtifacts: [String])
+    /// A format 1 vault. Opened exactly as before format 2 existed.
+    case formatV1(VaultFolderV1Layout)
+    /// `vault.v2` is present and parses. It is the vault, whatever `vault.package` holds.
+    case formatV2(VaultFolderV2State)
+    /// `vault.package` is the stub but `vault.v2` is missing (P5): the folder is still syncing,
+    /// or the file was lost. Never re-migrated or opened from anything else.
+    case formatV2DataMissing(stubVaultID: Data)
+    /// `vault.v2` is present but does not parse. An error, and **never** a fall-back to the
+    /// format 1 package beside it.
+    case formatV2Unreadable(VaultFormatV2Error)
+}
+
+nonisolated enum VaultFolderV1Layout: Equatable, Sendable {
+    /// `vault.package`, with or without the 1.1.1 mirror beside it.
+    case package
+    /// Only `vault.meta` + `vault.enc`: a 1.1.1 vault.
+    case mirrorOnly
+}
+
+nonisolated struct VaultFolderV2State: Equatable, Sendable {
+    /// From `vault.v2`'s header, **not authenticated**: enough to find the Touch ID item and the
+    /// local record, nothing to base a decision on.
+    let vaultID: Data
+    let keyEpoch: UInt32
+    let keyID: Data
+    let package: VaultFolderPackageState
+    /// Other files in the folder with the vault magic and the same vaultID: copies a sync service
+    /// made of `vault.v2` when two Macs wrote it at once ("vault 2.v2", "vault (conflicted copy).v2").
+    /// Offered for review and merge; never opened automatically. Sorted by name.
+    let conflictCopies: [String]
+    /// A staged rollback copy from an interrupted rotation or migration.
+    let hasPendingRollback: Bool
+}
+
+/// What `vault.package` holds next to a `vault.v2`.
+nonisolated enum VaultFolderPackageState: Equatable, Sendable {
+    case absent
+    /// The format 2 stub, naming this vaultID (or, if a stub was copied in, another).
+    case stub(vaultID: Data)
+    /// A format 1 package: either the one this vault was migrated from (the upgrade did not
+    /// finish) or one PassStore 1.x wrote after the upgrade (P4). Told apart by comparing the
+    /// digest with the authenticated `migratedFrom` record (`resolve(against:)`).
+    case formatV1(sha256: Data)
+    /// Neither: unreadable, too large or not JSON.
+    case unrecognised
+}
+
+/// What to do about `vault.package` once `vault.v2` has been authenticated (design §7.3).
+nonisolated enum VaultFolderPackageAction: Equatable, Sendable {
+    /// The stub for this vault: nothing.
+    case none
+    /// No stub, or a stub for another vault: write this vault's stub.
+    case rewriteStub
+    /// The format 1 package this vault was migrated from: finish the upgrade (M4–M5).
+    case finishMigration
+    /// A format 1 package written after the upgrade, or something unrecognisable: set it aside
+    /// and tell the owner (P4).
+    case setAsideForeignPackage
+}
+
+nonisolated extension VaultFolderPackageState {
+    /// Uses the **authenticated** header of the opened `vault.v2`.
+    func resolve(against header: VaultFormatV2.Header) -> VaultFolderPackageAction {
+        switch self {
+        case .absent:
+            return .rewriteStub
+        case let .stub(vaultID):
+            return vaultID == header.vaultID ? .none : .rewriteStub
+        case let .formatV1(digest):
+            if let migratedFrom = header.migratedFrom, migratedFrom.v1PackageDigest == digest {
+                return .finishMigration
+            }
+            return .setAsideForeignPackage
+        case .unrecognised:
+            return .setAsideForeignPackage
+        }
+    }
+}
+
+/// Classifies a folder through a `VaultFileSystem`, reading as little as it can: names, the stub
+/// (at most 64 KiB), each candidate copy's header (at most 64 KiB each, at most
+/// `maximumConflictCandidates` of them), and `vault.v2` itself.
+nonisolated struct VaultFolderClassifier {
+    /// Upper bound on the files read while looking for conflict copies, so a folder full of
+    /// look-alike names cannot make classification read without end.
+    static let maximumConflictCandidates = 32
+    /// Enough for the prefix, the largest header, the nonce and the tag.
+    static let headerProbeLength = VaultFormatV2.prefixLength + VaultFormatV2.headerLengthRange.upperBound
+        + VaultFormatV2.nonceLength + VaultFormatV2.tagLength
+
+    let fileSystem: VaultFileSystem
+    let directory: URL
+
+    func classify() -> VaultFolderClassification {
+        inspect().classification
+    }
+
+    func inspect() -> VaultFolderInspection {
+        let names = listedNames()
+        let present = Set(names)
+        let package = present.contains(VaultArtifacts.package) ? readStubIfAny() : nil
+
+        if present.contains(VaultArtifacts.formatV2) {
+            let container: VaultFormatV2.Container
+            do {
+                container = try readVaultContainer()
+            } catch let error as VaultFormatV2Error {
+                return VaultFolderInspection(classification: .formatV2Unreadable(error), container: nil)
+            } catch {
+                return VaultFolderInspection(classification: .formatV2Unreadable(.malformed(.truncated)), container: nil)
+            }
+            guard container.kind == .vault else {
+                return VaultFolderInspection(classification: .formatV2Unreadable(.wrongFileKind), container: nil)
+            }
+            let preamble = container.preamble
+            let packageState: VaultFolderPackageState
+            if !present.contains(VaultArtifacts.package) {
+                packageState = .absent
+            } else if let package {
+                packageState = .stub(vaultID: package.vaultID)
+            } else if let digest = packageDigest() {
+                packageState = .formatV1(sha256: digest)
+            } else {
+                packageState = .unrecognised
+            }
+            let state = VaultFolderV2State(
+                vaultID: preamble.vaultID,
+                keyEpoch: preamble.keyEpoch,
+                keyID: preamble.keyID,
+                package: packageState,
+                conflictCopies: conflictCopies(among: names, vaultID: preamble.vaultID),
+                hasPendingRollback: present.contains(VaultArtifacts.formatV2RollbackPending)
+            )
+            return VaultFolderInspection(classification: .formatV2(state), container: container)
+        }
+
+        let classification: VaultFolderClassification
+        if let package {
+            classification = .formatV2DataMissing(stubVaultID: package.vaultID)
+        } else if present.contains(VaultArtifacts.package) {
+            // The same rule `FileEncryptedVaultStore.hasVault` has always applied to format 1.
+            classification = .formatV1(.package)
+        } else if present.contains(VaultArtifacts.mirrorMetadata), present.contains(VaultArtifacts.mirrorEnvelope) {
+            classification = .formatV1(.mirrorOnly)
+        } else {
+            classification = .empty(strayArtifacts: VaultArtifacts.artifacts(among: names))
+        }
+        return VaultFolderInspection(classification: classification, container: nil)
+    }
+
+    /// The preamble of `vault.v2` from its first bytes, or nil.
+    func probeFormatV2Preamble() -> VaultFormatV2.Preamble? {
+        let url = directory.appendingPathComponent(VaultArtifacts.formatV2, isDirectory: false)
+        guard fileSystem.fileExists(at: url) else { return nil }
+        return probeVaultHeader(at: url)
+    }
+
+    /// `vault.v2`, read with the same 256 MiB cap as every vault file and parsed. Structurally
+    /// valid, not authenticated.
+    func readVaultContainer() throws -> VaultFormatV2.Container {
+        let url = directory.appendingPathComponent(VaultArtifacts.formatV2, isDirectory: false)
+        let data = try fileSystem.readData(at: url, upToCount: VaultFormatV2.maximumFileLength + 1)
+        return try VaultFormatV2.Container.parse(data)
+    }
+
+    // MARK: Private
+
+    /// The folder's entries. A folder that can be searched but not listed (execute permission
+    /// without read) would otherwise look empty, and a format 1 `vault.package` beside a good
+    /// `vault.v2` would open read-write (§7.3 forbids that fall-back). Then only the fixed names
+    /// are looked up one by one; conflict copies and set-aside copies cannot be found that way.
+    private func listedNames() -> [String] {
+        if let names = try? fileSystem.contentsOfDirectory(at: directory) { return names }
+        return VaultArtifacts.fixedNames.filter { name in
+            fileSystem.linkStatus(at: directory.appendingPathComponent(name, isDirectory: false)) != nil
+        }
+    }
+
+    private func readStubIfAny() -> VaultFormatV2.Stub? {
+        let url = directory.appendingPathComponent(VaultArtifacts.package, isDirectory: false)
+        guard let data = try? fileSystem.readData(at: url, upToCount: VaultFormatV2.Stub.maximumLength + 1),
+              data.count <= VaultFormatV2.Stub.maximumLength else { return nil }
+        return VaultFormatV2.Stub.decode(data)
+    }
+
+    /// SHA-256 of a `vault.package` that decodes as a format 1 package, or nil.
+    private func packageDigest() -> Data? {
+        let url = directory.appendingPathComponent(VaultArtifacts.package, isDirectory: false)
+        guard let data = try? fileSystem.readData(at: url, upToCount: VaultFormatV2.maximumFileLength + 1),
+              data.count <= VaultFormatV2.maximumFileLength,
+              (try? JSONDecoder.vaultDecoder.decode(FormatV1PackageProbe.self, from: data)) != nil else { return nil }
+        return Data(SHA256.hash(data: data))
+    }
+
+    /// The members every format 1 package has, and nothing else.
+    private struct FormatV1PackageProbe: Decodable {
+        let metadata: VaultMetadata
+        let envelope: VaultEnvelope
+    }
+
+    /// Only the first `maximumConflictCandidates` candidate names, in sorted order, are read. So
+    /// 32 files with names that sort earlier ("vault 0…") can hide a real conflict copy. That is
+    /// accepted: whoever can put files in the folder can just as well delete the copy.
+    private func conflictCopies(among names: [String], vaultID: Data) -> [String] {
+        let candidates = names
+            .filter(Self.isConflictCandidate)
+            .sorted()
+            .prefix(Self.maximumConflictCandidates)
+        return candidates.filter { name in
+            // `readData` refuses anything but a regular file, links included.
+            guard let preamble = probeVaultHeader(at: directory.appendingPathComponent(name, isDirectory: false)) else {
+                return false
+            }
+            return preamble.vaultID == vaultID
+        }
+    }
+
+    /// A name a sync service could have given a copy of `vault.v2`: not one of ours, not
+    /// hidden, and starting with "vault".
+    static func isConflictCandidate(_ name: String) -> Bool {
+        !VaultArtifacts.isArtifact(name)
+            && !name.hasPrefix(".")
+            && name.lowercased().hasPrefix("vault")
+    }
+
+    /// The preamble of a vault-magic file, from its first `headerProbeLength` bytes only.
+    private func probeVaultHeader(at url: URL) -> VaultFormatV2.Preamble? {
+        guard let data = try? fileSystem.readData(at: url, upToCount: Self.headerProbeLength) else { return nil }
+        return Self.vaultPreamble(fromPrefix: data)
+    }
+
+    /// Parses a file's first bytes as far as the header. The ciphertext is cut off, which the
+    /// parser accepts (it only needs the nonce and tag lengths to be present), and nothing beyond
+    /// the preamble is used.
+    static func vaultPreamble(fromPrefix data: Data) -> VaultFormatV2.Preamble? {
+        guard VaultFormatV2.kind(of: data) == .vault, data.count >= VaultFormatV2.prefixLength else { return nil }
+        let bytes = [UInt8](data.prefix(VaultFormatV2.prefixLength))
+        let headerLength = Int(bytes[12]) << 24 | Int(bytes[13]) << 16 | Int(bytes[14]) << 8 | Int(bytes[15])
+        guard VaultFormatV2.headerLengthRange.contains(headerLength) else { return nil }
+        let needed = VaultFormatV2.prefixLength + headerLength + VaultFormatV2.nonceLength + VaultFormatV2.tagLength
+        guard data.count >= needed,
+              let container = try? VaultFormatV2.Container.parse(data.prefix(needed)) else { return nil }
+        return container.preamble
+    }
+}

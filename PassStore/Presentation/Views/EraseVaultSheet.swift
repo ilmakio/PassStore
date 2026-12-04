@@ -75,6 +75,7 @@ struct EraseVaultSheet: View {
             VaultSection("What will not be touched", systemImage: "checkmark.shield", tint: .green) {
                 bullet("`.pstore` backup files saved anywhere else on your Mac.")
                 bullet("Any `.env` files on disk that items were linked to.")
+                bullet("Copies of the vault file a sync service made, such as “vault 2.v2”. They still hold your encrypted secrets.")
                 bullet("After erasing you can set up a new vault and restore a backup into it — if you have one, and if you remember its export password.")
             }
 

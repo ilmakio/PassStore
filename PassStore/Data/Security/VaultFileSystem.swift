@@ -76,7 +76,8 @@ nonisolated protocol VaultFileSystem: AnyObject, Sendable {
     /// Names of the entries in a directory.
     func contentsOfDirectory(at url: URL) throws -> [String]
     /// At most `count` bytes from the start of the file. Callers pass one more than they accept,
-    /// so an oversized file is detected without reading all of it.
+    /// so an oversized file is detected without reading all of it. Only a regular file is read:
+    /// a symbolic link (not followed), a FIFO, a device or a directory is an error, at once.
     func readData(at url: URL, upToCount count: Int) throws -> Data
 
     /// Creates the directory and any missing parents with `permissions`. An existing directory is
@@ -257,9 +258,32 @@ nonisolated class PosixVaultFileSystem: VaultFileSystem, @unchecked Sendable {
     }
 
     func readData(at url: URL, upToCount count: Int) throws -> Data {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        return try handle.read(upToCount: count) ?? Data()
+        // O_NOFOLLOW: a symbolic link is refused, not followed (to /dev/zero, say, or out of the
+        // folder). O_NONBLOCK: opening a FIFO must not wait for a writer; it is then refused
+        // below, like a device or a directory, before anything is read.
+        let descriptor = try Self.open(url, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        defer { Darwin.close(descriptor) }
+        var info = Darwin.stat()
+        guard fstat(descriptor, &info) == 0 else { throw Self.posixError() }
+        guard info.st_mode & S_IFMT == S_IFREG else { throw Self.posixError(EFTYPE) }
+        let flags = fcntl(descriptor, F_GETFL)
+        guard flags >= 0, fcntl(descriptor, F_SETFL, flags & ~O_NONBLOCK) == 0 else { throw Self.posixError() }
+
+        // Sized from the file, not from `count`: callers pass a 256 MiB bound.
+        var data = Data()
+        data.reserveCapacity(min(max(count, 0), Int(max(info.st_size, 0)) + 1))
+        var chunk = [UInt8](repeating: 0, count: 64 * 1_024)
+        while data.count < count {
+            let wanted = min(chunk.count, count - data.count)
+            let got = chunk.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress, wanted) }
+            if got < 0 {
+                if errno == EINTR { continue }
+                throw Self.posixError()
+            }
+            if got == 0 { break }
+            data.append(contentsOf: chunk[0..<got])
+        }
+        return data
     }
 
     func createDirectory(at url: URL, permissions: mode_t) throws {

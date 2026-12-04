@@ -5,7 +5,8 @@ import Foundation
 ///
 /// The on-disk form of a vault from PassStore 2.0 on. This comment is the specification; the
 /// key schedule is implemented in `VaultFormatV2KeySchedule.swift` and the 1.x stub in
-/// `VaultFormatV2Stub.swift`. Nothing in the app reads or writes these files yet.
+/// `VaultFormatV2Stub.swift`. The app reads these files (`VaultFormatV2Reader`, read-only
+/// sessions); nothing writes them yet.
 ///
 /// ## Files
 ///
@@ -899,11 +900,14 @@ nonisolated enum VaultFormatV2 {
 
         /// Opens the payload with `subkey` (AAD = `headerBytes`), then decodes the whole header.
         /// The header is only ever decoded after the tag has verified.
-        func openPayload(with subkey: SymmetricKey) throws -> (header: Header, plaintext: Data) {
-            var plaintext: Data
+        func openPayload(with subkey: SymmetricKey) throws -> (header: Header, plaintext: SensitiveBytes) {
+            let plaintext: SensitiveBytes
             do {
                 let box = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: nonce), ciphertext: ciphertext, tag: tag)
-                plaintext = try AES.GCM.open(box, using: subkey, authenticating: headerBytes)
+                var opened = try AES.GCM.open(box, using: subkey, authenticating: headerBytes)
+                // From here the decrypted bytes have one owner, which wipes them; the `Data` that
+                // CryptoKit returned is zeroed while it is still the only reference.
+                plaintext = SensitiveBytes(consuming: &opened)
             } catch {
                 throw VaultFormatV2Error.authenticationFailed
             }
@@ -911,7 +915,7 @@ nonisolated enum VaultFormatV2 {
                 let header = try Header.decode(kind: kind, formatMinor: formatMinor, records: records)
                 return (header, plaintext)
             } catch {
-                VaultCryptoService.overwrite(&plaintext)
+                plaintext.wipe()
                 throw error
             }
         }
