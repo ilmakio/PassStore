@@ -36,12 +36,14 @@ nonisolated struct SharedSecretsPayload: Codable, Sendable {
     /// - per-item change history, dismissed health warnings, last-access time, trash state;
     /// - every field's previous values (old secrets the recipient was never given);
     /// - linked file references (a path and bookmark on the sender's disk);
-    /// - a workspace's notes and linked folder (the same kind of path and bookmark).
+    /// - a workspace's notes and linked folder (the same kind of path and bookmark);
+    /// - members written by a newer PassStore, on every record: a share carries what this build
+    ///   can show, and a crafted share must not plant opaque data a merge would then keep forever.
     static func sanitized(_ snapshot: VaultSnapshot) -> VaultSnapshot {
         VaultSnapshot(
             workspaces: snapshot.workspaces.map(sanitized),
             items: snapshot.items.map(sanitized),
-            customTemplates: snapshot.customTemplates,
+            customTemplates: snapshot.customTemplates.map(sanitized),
             masterPasswordHistory: [],
             privateSidebarTagsOrder: [],
             privateSidebarEnvironmentsOrder: []
@@ -62,6 +64,29 @@ nonisolated struct SharedSecretsPayload: Codable, Sendable {
             sortOrder: workspace.sortOrder,
             environments: workspace.environments,
             linkedFolder: nil
+        )
+    }
+
+    /// Templates travel whole, minus members a newer PassStore wrote, on them and their fields.
+    private static func sanitized(_ template: TemplateSnapshot) -> TemplateSnapshot {
+        TemplateSnapshot(
+            id: template.id,
+            itemTypeRawValue: template.itemTypeRawValue,
+            name: template.name,
+            createdAt: template.createdAt,
+            updatedAt: template.updatedAt,
+            fieldDefinitions: template.fieldDefinitions.map { definition in
+                TemplateFieldSnapshot(
+                    id: definition.id,
+                    key: definition.key,
+                    label: definition.label,
+                    kindRawValue: definition.kindRawValue,
+                    isSensitive: definition.isSensitive,
+                    isCopyable: definition.isCopyable,
+                    isMaskedByDefault: definition.isMaskedByDefault,
+                    sortOrder: definition.sortOrder
+                )
+            }
         )
     }
 

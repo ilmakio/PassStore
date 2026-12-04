@@ -769,6 +769,8 @@ final class SecretItemRepository: SecretItemRepositoryProtocol {
     /// list with ⌥↓. The timestamp is worth keeping, but not at that price.
     func recordItemAccess(_ item: SecretItemEntity) throws {
         try store.requireUnlocked()
+        // A read-only session could never save the stamp, and memory must keep matching the file.
+        guard !store.isReadOnly else { return }
         guard let storedItem = store.items.first(where: { $0.id == item.id }) else { return }
         storedItem.lastAccessedAt = .now
         store.persistSoon()

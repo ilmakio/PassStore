@@ -11,7 +11,9 @@ import Foundation
 /// `maximumUnknownBytesPerVault` of it (checked by `VaultSnapshot.validateResourceLimits`).
 ///
 /// Numbers are doubles. A newer writer must store any number a double cannot hold exactly as a
-/// string, so nothing is rounded on the way through.
+/// string, so nothing is rounded on the way through. A number outside a double's range (such as
+/// `1e400`) makes the whole decode fail rather than turn into infinity or a string: the vault or
+/// backup does not open, which is the safe outcome, since a lossy copy would be written back.
 nonisolated enum JSONValue: Hashable, Sendable {
     case null
     case bool(Bool)
@@ -23,8 +25,10 @@ nonisolated enum JSONValue: Hashable, Sendable {
     static let maximumDepth = 64
     static let maximumUnknownBytesPerVault = 16 * 1_024 * 1_024
 
-    /// Roughly how many bytes this value takes as JSON. Used only to enforce the budget, so it
-    /// errs on the generous side (strings are counted without escaping).
+    /// Roughly how many bytes this value takes as JSON, for the unknown-data budget. It bounds
+    /// the memory the decoded data occupies, not the exact size of what is written: strings are
+    /// counted without escaping, so one full of control characters (six bytes each as `\u0000`)
+    /// encodes larger than counted, and containers and numbers are rounded generously.
     var approximateEncodedSize: Int {
         switch self {
         case .null, .bool: 5

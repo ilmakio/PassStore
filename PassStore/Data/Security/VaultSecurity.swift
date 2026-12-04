@@ -605,6 +605,10 @@ final class VaultSessionManager {
     /// Set when a save was refused because the vault moved underneath us, so the UI can offer the
     /// two ways out instead of only reporting a failure.
     private(set) var hasForeignChange = false
+    /// What the open vault allows. Read-only when it uses a feature this build may show but not
+    /// write (format v2, §6): every write path refuses, including the ones that bypass the memory
+    /// store (metadata, password change, rollback copy). Back to read-write when the vault locks.
+    private(set) var access: VaultSessionAccess = .readWrite
     private var lastInteractionAt = ContinuousClock.now
     /// The idle check. Readable so a test can check the run-loop modes it fires in.
     private(set) var timer: Timer?
@@ -739,7 +743,7 @@ final class VaultSessionManager {
             }
             throw operationError
         }
-        let activationWarning = activate(snapshot: initialSnapshot, key: vaultKey, metadata: metadata)
+        let activationWarning = activate(snapshot: initialSnapshot, key: vaultKey, metadata: metadata, access: .readWrite)
         clearLockout()
         lastErrorMessage = activationWarning
     }
@@ -781,7 +785,8 @@ final class VaultSessionManager {
                 envelope: envelope,
                 vaultKey: opened.vaultKey,
                 snapshot: opened.snapshot,
-                rewrappedKey: rewrapped
+                rewrappedKey: rewrapped,
+                access: .readWrite
             )
             return true
         } catch is CancellationError {
@@ -794,8 +799,11 @@ final class VaultSessionManager {
     }
 
     /// Blocking variant, for tests and previews. See `createVaultSynchronously`.
+    ///
+    /// `access` stands in for what the v2 reader will derive from the vault's header. A v1 vault
+    /// has no feature list, so every production unlock is read-write until that reader exists.
     @discardableResult
-    func unlockWithPasswordSynchronously(_ password: String) -> Bool {
+    func unlockWithPasswordSynchronously(_ password: String, access: VaultSessionAccess = .readWrite) -> Bool {
         if let message = lockoutMessage() {
             lastErrorMessage = message
             return false
@@ -817,7 +825,8 @@ final class VaultSessionManager {
                 envelope: envelope,
                 vaultKey: vaultKey,
                 snapshot: snapshot,
-                rewrappedKey: rewrapped
+                rewrappedKey: rewrapped,
+                access: access
             )
             return true
         } catch {
@@ -836,8 +845,19 @@ final class VaultSessionManager {
         envelope: VaultEnvelope,
         vaultKey: Data,
         snapshot: VaultSnapshot,
-        rewrappedKey: WrappedVaultKey?
+        rewrappedKey: WrappedVaultKey?,
+        access: VaultSessionAccess
     ) throws {
+        // A read-only session writes nothing, not even the KDF re-wrap or the Touch ID flag: both
+        // rewrite the metadata, and the vault must stay exactly as the newer PassStore left it.
+        // They happen at the first read-write unlock instead.
+        if access != .readWrite {
+            loadedWriteCounter = metadata.writeCounter
+            let activationWarning = activate(snapshot: snapshot, key: vaultKey, metadata: metadata, access: access)
+            clearLockout()
+            lastErrorMessage = activationWarning
+            return
+        }
         // Adopt the version that was just read before anything is written from it. The migration
         // write below is based on this metadata, and comparing it against a counter left over from
         // before the last lock would report a conflict with nobody.
@@ -880,7 +900,7 @@ final class VaultSessionManager {
                 throw operationError
             }
         }
-        let activationWarning = activate(snapshot: snapshot, key: vaultKey, metadata: updatedMetadata)
+        let activationWarning = activate(snapshot: snapshot, key: vaultKey, metadata: updatedMetadata, access: access)
         clearLockout()
         lastErrorMessage = activationWarning
     }
@@ -954,7 +974,8 @@ final class VaultSessionManager {
             }.value
             defer { Self.overwrite(&opened.0) }
             try requireCurrentSecurityOperation(operation, expectedState: .locked)
-            let activationWarning = activate(snapshot: opened.1, key: opened.0, metadata: metadata)
+            // The v2 reader will derive the access from the header; a v1 vault is read-write.
+            let activationWarning = activate(snapshot: opened.1, key: opened.0, metadata: metadata, access: .readWrite)
             clearLockout()
             lastErrorMessage = activationWarning
             return true
@@ -984,6 +1005,8 @@ final class VaultSessionManager {
     /// Copies the encrypted vault aside before a destructive operation.
     func writeRollbackCopy() throws {
         guard let activeVaultKey else { throw VaultCryptoError.vaultLocked }
+        // Nothing that follows a rollback copy (import, accepting a share) may run read-only.
+        try requireWritableSession()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         var settingsData = try encoder.encode(settings.makeSettingsSnapshot())
@@ -1007,6 +1030,7 @@ final class VaultSessionManager {
     /// this session — exactly as they are.
     func restoreRollbackCopy() throws {
         guard let activeVaultKey else { throw VaultCryptoError.vaultLocked }
+        try requireWritableSession()
         let copy = try vaultStore.loadRollbackCopy()
         guard copy.metadata.version == 1, copy.envelope.version == 1 else {
             throw VaultCryptoError.unsupportedVaultVersion
@@ -1124,6 +1148,7 @@ final class VaultSessionManager {
         metadata = nil
         loadedWriteCounter = 0
         hasForeignChange = false
+        access = .readWrite
         let cleanupError: Error?
         do {
             try performResetCleanup(requiringCompleteKeychainCleanup: true)
@@ -1215,6 +1240,8 @@ final class VaultSessionManager {
         guard !isBusy, lockState == .unlocked, var metadata, let activeVaultKey else {
             throw VaultCryptoError.vaultLocked
         }
+        // A password change rewrites the key slot and the vault; rotation is refused read-only.
+        try requireWritableSession()
         guard !newPassword.isEmpty else { throw VaultCryptoError.emptyPassword }
         guard newPassword.count >= Self.minimumPasswordLength else {
             throw VaultCryptoError.passwordTooShort(Self.minimumPasswordLength)
@@ -1352,6 +1379,12 @@ final class VaultSessionManager {
             refreshBiometricAvailability()
             return
         }
+        // The flag lives in the metadata, which a read-only session must not rewrite. Put the
+        // toggle back before the Keychain is touched.
+        if access != .readWrite {
+            settings.biometricsEnabled = metadata.biometricUnlockEnabled
+            try requireWritableSession()
+        }
         let previousMetadata = metadata
         let biometricWarning = syncBiometricState(using: activeVaultKey, metadata: &metadata)
         do {
@@ -1443,6 +1476,7 @@ final class VaultSessionManager {
         // this, unlocking a vault a sync client had rolled back would look like a conflict.
         loadedWriteCounter = 0
         hasForeignChange = false
+        access = .readWrite
         // The failed-attempt penalty is deliberately left alone: a successful unlock clears
         // it, and locking must not become a way to shrug one off.
         // Do not immediately offer to undo what was just asked for.
@@ -1496,6 +1530,8 @@ final class VaultSessionManager {
         envelope: VaultEnvelope,
         checkingForForeignWrite: Bool = true
     ) throws -> VaultMetadata {
+        // Every write to the vault files funnels through here, repair writes included.
+        try requireWritableSession()
         if checkingForForeignWrite {
             try requireNoForeignWrite()
         }
@@ -1506,6 +1542,13 @@ final class VaultSessionManager {
         loadedWriteCounter = stamped.writeCounter
         hasForeignChange = false
         return stamped
+    }
+
+    /// Throws `vaultIsReadOnly` when the open vault may be viewed but not written.
+    func requireWritableSession() throws {
+        if case let .readOnly(featureName, minimumAppVersion) = access {
+            throw VaultCryptoError.vaultIsReadOnly(featureName: featureName, minimumAppVersion: minimumAppVersion)
+        }
     }
 
     /// Puts the notice away without choosing. The conflict itself is unresolved, so the next save
@@ -1573,13 +1616,15 @@ final class VaultSessionManager {
         memoryStore.discardPendingPersist()
         hasForeignChange = false
         loadedWriteCounter = metadata.writeCounter
-        let warning = activate(snapshot: snapshot, key: activeVaultKey, metadata: metadata)
+        // The same vault, so the same access. The v2 reader will re-derive it from the header.
+        let warning = activate(snapshot: snapshot, key: activeVaultKey, metadata: metadata, access: access)
         lastErrorMessage = warning
     }
 
     /// Keeps this session's version and writes over the other one.
     func overwriteForeignChange() throws {
         guard activeVaultKey != nil else { throw VaultCryptoError.vaultLocked }
+        try requireWritableSession()
         // Adopt whatever is on disk as the floor, so the write lands above it and the other Mac
         // sees a conflict in turn rather than silently losing this one too.
         loadedWriteCounter = max(loadedWriteCounter, onDiskWriteCounter ?? 0)
@@ -1599,6 +1644,9 @@ final class VaultSessionManager {
     /// The metadata and ciphertext a save would write: everything that needs the key.
     private func prepareSave(metadataOverride: VaultMetadata? = nil) throws -> (metadata: VaultMetadata, envelope: VaultEnvelope) {
         guard let activeVaultKey else { throw VaultCryptoError.vaultLocked }
+        // Sidebar orders, the private-metadata migration and every other direct save land here
+        // without going through a memory-store transaction.
+        try memoryStore.requireWritable()
         guard var metadata = metadataOverride ?? self.metadata else { throw VaultCryptoError.metadataMissing }
         metadata.updatedAt = .now
         let envelope = try cryptoService.encryptVault(currentSnapshotIncludingPrivateSettings(), using: activeVaultKey)
@@ -1613,7 +1661,12 @@ final class VaultSessionManager {
     }
 
     @discardableResult
-    private func activate(snapshot: VaultSnapshot, key: Data, metadata: VaultMetadata) -> String? {
+    private func activate(
+        snapshot: VaultSnapshot,
+        key: Data,
+        metadata: VaultMetadata,
+        access: VaultSessionAccess
+    ) -> String? {
         let legacyOrders = settings.persistedLegacyPrivateSidebarOrders()
         let needsPrivateMetadataMigration = snapshot.privateSidebarTagsOrder == nil
             || snapshot.privateSidebarEnvironmentsOrder == nil
@@ -1627,7 +1680,8 @@ final class VaultSessionManager {
         // counter than the metadata this was called with, and the copy that came back from a sync
         // conflict may carry a lower one. Either way the counter must not go backwards.
         loadedWriteCounter = max(loadedWriteCounter, metadata.writeCounter)
-        memoryStore.activate(snapshot: snapshot) { [weak self] in
+        self.access = access
+        memoryStore.activate(snapshot: snapshot, access: access) { [weak self] in
             try self?.saveCurrentVault()
         }
         lockState = .unlocked
@@ -1638,6 +1692,9 @@ final class VaultSessionManager {
             settings.removePersistedPrivateSidebarOrders()
             return nil
         }
+        // The move into the encrypted vault is a write; the legacy copy stays until a read-write
+        // session can make it.
+        guard access == .readWrite else { return nil }
         do {
             try saveCurrentVault()
             settings.removePersistedPrivateSidebarOrders()
