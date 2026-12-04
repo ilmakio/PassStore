@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import PassStore
 
@@ -40,9 +41,9 @@ struct KeyPairItemTests {
 
     // MARK: - Round trips
 
-    @Test func aKeyPairItemSurvivesLockingAndUnlocking() throws {
+    @Test func aKeyPairItemSurvivesLockingAndUnlocking() async throws {
         let (container, viewModel, _) = makeVault()
-        let item = try saveGeneratedItem(.ed25519, comment: "roundtrip@example.test", in: viewModel)
+        let item = try await saveGeneratedItem(.ed25519, comment: "roundtrip@example.test", in: viewModel)
         let itemID = item.id
         let storedPublic = try #require(viewModel.keyPairField(KeyPairItemFields.publicKey, of: item)?.value)
 
@@ -63,9 +64,9 @@ struct KeyPairItemTests {
         #expect(OpenSSHKeyFormat.publicKeyLine(ed25519PublicKey: parsed.publicKey, comment: parsed.comment) == publicKey)
     }
 
-    @Test func aKeyPairItemSurvivesABackupExportAndImport() throws {
+    @Test func aKeyPairItemSurvivesABackupExportAndImport() async throws {
         let (container, viewModel, _) = makeVault()
-        let item = try saveGeneratedItem(.mlDSA65, in: viewModel)
+        let item = try await saveGeneratedItem(.mlDSA65, in: viewModel)
         let privateKey = try #require(viewModel.keyPairField(KeyPairItemFields.privateKey, of: item)?.value)
 
         let backup = ExportedBackupPayload(
@@ -160,14 +161,15 @@ struct KeyPairItemTests {
     // MARK: - Generation fills the fields
 
     @Test(arguments: KeyPairAlgorithm.allCases)
-    func generatingFillsTheFieldsForEachAlgorithm(_ algorithm: KeyPairAlgorithm) throws {
+    func generatingFillsTheFieldsForEachAlgorithm(_ algorithm: KeyPairAlgorithm) async throws {
         let (_, viewModel, _) = makeVault()
-        var draft = keyPairDraft(viewModel)
-        let model = KeyPairEditorModel(draft: draft)
+        let box = DraftBox(keyPairDraft(viewModel))
+        let model = KeyPairEditorModel(draft: box.draft)
         #expect(model.algorithm == .ed25519, "Ed25519 is the default")
         model.algorithm = algorithm
         model.comment = "deploy@example.test"
-        model.requestGeneration(into: &draft)
+        await generate(model, into: box)
+        let draft = box.draft
 
         #expect(model.errorMessage == nil)
         #expect(!model.isConfirmingReplacement)
@@ -239,64 +241,128 @@ struct KeyPairItemTests {
         #expect(KeyPairItemContent.suggestedFileName(for: nil, part: .privateKey) == "private_key")
     }
 
+    // MARK: - Generating off the main actor
+
+    @Test func theEditorIsBusyWhileAKeyIsGeneratedAndIgnoresASecondRequest() async throws {
+        let (_, viewModel, _) = makeVault()
+        let box = DraftBox(keyPairDraft(viewModel))
+        let model = KeyPairEditorModel(draft: box.draft)
+        #expect(!model.isGenerating)
+
+        model.requestGeneration(into: box.binding)
+        #expect(model.isGenerating)
+        let running = try #require(model.generationTask)
+        #expect(!KeyPairItemContent.holdsPrivateKey(box.draft), "Nothing lands in the draft before the key is made")
+
+        model.requestGeneration(into: box.binding)
+        #expect(model.generationTask == running, "A second request starts nothing")
+        #expect(!model.isConfirmingReplacement, "…and asks nothing either")
+
+        await running.value
+        #expect(!model.isGenerating)
+        #expect(model.generationTask == nil)
+        #expect(KeyPairItemContent.holdsPrivateKey(box.draft))
+        #expect(model.lastGeneration?.algorithm == .ed25519)
+    }
+
+    @Test func aGenerationCancelledBeforeItEndsLeavesTheDraftAlone() async throws {
+        let (_, viewModel, _) = makeVault()
+        let box = DraftBox(keyPairDraft(viewModel))
+        let before = box.draft
+        let model = KeyPairEditorModel(draft: box.draft)
+
+        model.requestGeneration(into: box.binding)
+        let running = try #require(model.generationTask)
+        model.cancelGeneration()
+        #expect(!model.isGenerating)
+        #expect(model.generationTask == nil)
+
+        await running.value
+        #expect(box.draft == before, "The key that arrived after Cancel was dropped")
+        #expect(model.lastGeneration == nil)
+        #expect(model.errorMessage == nil)
+        #expect(!model.isGenerating)
+    }
+
+    @Test func aGenerationWhoseAlgorithmChangedMeanwhileIsDropped() async throws {
+        let (_, viewModel, _) = makeVault()
+        let box = DraftBox(keyPairDraft(viewModel))
+        let before = box.draft
+        let model = KeyPairEditorModel(draft: box.draft)
+
+        model.requestGeneration(into: box.binding)
+        model.algorithm = .xWing
+        await model.generationTask?.value
+
+        #expect(box.draft == before, "An Ed25519 key is not what the owner wants any more")
+        #expect(model.lastGeneration == nil)
+        #expect(!model.isGenerating)
+
+        // The next request makes the key now selected.
+        await generate(model, into: box)
+        #expect(KeyPairItemContent.value(of: KeyPairItemFields.algorithm, in: box.draft) == KeyPairAlgorithm.xWing.title)
+    }
+
     // MARK: - Regenerating
 
-    @Test func regeneratingAnItemThatHoldsAKeyAsksFirst() throws {
+    @Test func regeneratingAnItemThatHoldsAKeyAsksFirst() async throws {
         let (_, viewModel, _) = makeVault()
-        var draft = keyPairDraft(viewModel)
-        let model = KeyPairEditorModel(draft: draft)
+        let box = DraftBox(keyPairDraft(viewModel))
+        let model = KeyPairEditorModel(draft: box.draft)
 
-        model.requestGeneration(into: &draft)
+        await generate(model, into: box)
         #expect(!model.isConfirmingReplacement, "An empty item generates straight away")
-        let first = try #require(KeyPairItemContent.value(of: KeyPairItemFields.privateKey, in: draft))
+        let first = try #require(KeyPairItemContent.value(of: KeyPairItemFields.privateKey, in: box.draft))
 
-        model.requestGeneration(into: &draft)
+        model.requestGeneration(into: box.binding)
         #expect(model.isConfirmingReplacement)
         #expect(model.pendingReplacement == .generate)
-        #expect(KeyPairItemContent.value(of: KeyPairItemFields.privateKey, in: draft) == first, "Nothing changes before the go-ahead")
+        #expect(!model.isGenerating, "Nothing starts before the go-ahead")
+        #expect(KeyPairItemContent.value(of: KeyPairItemFields.privateKey, in: box.draft) == first, "Nothing changes before the go-ahead")
 
         model.cancelReplacement()
         #expect(!model.isConfirmingReplacement)
-        #expect(KeyPairItemContent.value(of: KeyPairItemFields.privateKey, in: draft) == first)
+        #expect(KeyPairItemContent.value(of: KeyPairItemFields.privateKey, in: box.draft) == first)
 
-        model.requestGeneration(into: &draft)
-        model.confirmReplacement(into: &draft)
+        model.requestGeneration(into: box.binding)
+        model.confirmReplacement(into: box.binding)
         #expect(!model.isConfirmingReplacement)
-        let second = try #require(KeyPairItemContent.value(of: KeyPairItemFields.privateKey, in: draft))
+        await model.generationTask?.value
+        let second = try #require(KeyPairItemContent.value(of: KeyPairItemFields.privateKey, in: box.draft))
         #expect(second != first)
 
         // Pasting over a key asks too.
-        model.requestImport("-----BEGIN RSA PRIVATE KEY-----\nnot-a-real-key\n-----END RSA PRIVATE KEY-----\n", into: &draft)
+        model.requestImport("-----BEGIN RSA PRIVATE KEY-----\nnot-a-real-key\n-----END RSA PRIVATE KEY-----\n", into: &box.draft)
         #expect(model.isConfirmingReplacement)
-        #expect(KeyPairItemContent.value(of: KeyPairItemFields.privateKey, in: draft) == second)
+        #expect(KeyPairItemContent.value(of: KeyPairItemFields.privateKey, in: box.draft) == second)
         model.cancelReplacement()
 
         #expect(KeyPairEditorModel.replaceConfirmationMessage
             == "This replaces the private key; anything that trusted the old public key stops working.")
     }
 
-    @Test func editingAnExistingItemStartsFromItsAlgorithmAndComment() throws {
+    @Test func editingAnExistingItemStartsFromItsAlgorithmAndComment() async throws {
         let (_, viewModel, _) = makeVault()
-        var draft = keyPairDraft(viewModel)
-        let model = KeyPairEditorModel(draft: draft)
+        let box = DraftBox(keyPairDraft(viewModel))
+        let model = KeyPairEditorModel(draft: box.draft)
         model.algorithm = .xWing
-        model.requestGeneration(into: &draft)
-        #expect(KeyPairEditorModel(draft: draft).algorithm == .xWing)
+        await generate(model, into: box)
+        #expect(KeyPairEditorModel(draft: box.draft).algorithm == .xWing)
 
-        var other = keyPairDraft(viewModel)
-        let ed25519 = KeyPairEditorModel(draft: other)
+        let other = DraftBox(keyPairDraft(viewModel))
+        let ed25519 = KeyPairEditorModel(draft: other.draft)
         ed25519.comment = "kept@example.test"
-        ed25519.requestGeneration(into: &other)
-        let reopened = KeyPairEditorModel(draft: other)
+        await generate(ed25519, into: other)
+        let reopened = KeyPairEditorModel(draft: other.draft)
         #expect(reopened.algorithm == .ed25519)
         #expect(reopened.comment == "kept@example.test")
     }
 
     // MARK: - Copying
 
-    @Test func copyingGoesThroughTheClipboardServiceWithThePrivateKeyOnTheSensitivePath() throws {
+    @Test func copyingGoesThroughTheClipboardServiceWithThePrivateKeyOnTheSensitivePath() async throws {
         let (container, viewModel, pasteboard) = makeVault()
-        let item = try saveGeneratedItem(.ed25519, comment: "copy@example.test", in: viewModel)
+        let item = try await saveGeneratedItem(.ed25519, comment: "copy@example.test", in: viewModel)
         let publicKey = try #require(viewModel.keyPairField(KeyPairItemFields.publicKey, of: item)?.value)
         let privateKey = try #require(viewModel.keyPairField(KeyPairItemFields.privateKey, of: item)?.value)
 
@@ -336,9 +402,9 @@ struct KeyPairItemTests {
 
     // MARK: - Saving to a file
 
-    @Test func savingThePrivateKeyWritesAnOwnerOnlyFile() throws {
+    @Test func savingThePrivateKeyWritesAnOwnerOnlyFile() async throws {
         let (_, viewModel, _) = makeVault()
-        let item = try saveGeneratedItem(.ed25519, comment: "file@example.test", in: viewModel)
+        let item = try await saveGeneratedItem(.ed25519, comment: "file@example.test", in: viewModel)
         let privateKey = try #require(viewModel.keyPairField(KeyPairItemFields.privateKey, of: item)?.value)
         let publicKey = try #require(viewModel.keyPairField(KeyPairItemFields.publicKey, of: item)?.value)
 
@@ -373,9 +439,9 @@ struct KeyPairItemTests {
     }
 
     @Test(.enabled(if: SSHKeygen.url != nil, "ssh-keygen is not installed"))
-    func aSavedPrivateKeyIsAcceptedBySSHKeygen() throws {
+    func aSavedPrivateKeyIsAcceptedBySSHKeygen() async throws {
         let (_, viewModel, _) = makeVault()
-        let item = try saveGeneratedItem(.ed25519, comment: "tool@example.test", in: viewModel)
+        let item = try await saveGeneratedItem(.ed25519, comment: "tool@example.test", in: viewModel)
         let publicKey = try #require(viewModel.keyPairField(KeyPairItemFields.publicKey, of: item)?.value)
         try withTemporaryDirectory { directory in
             let url = directory.appendingPathComponent("id_ed25519")
@@ -451,17 +517,18 @@ struct KeyPairItemTests {
         }
     }
 
-    @Test func anythingElseIsStoredAsPastedWithNothingDerived() throws {
+    @Test func anythingElseIsStoredAsPastedWithNothingDerived() async throws {
         let (_, viewModel, _) = makeVault()
-        var draft = keyPairDraft(viewModel)
-        let model = KeyPairEditorModel(draft: draft)
+        let box = DraftBox(keyPairDraft(viewModel))
+        let model = KeyPairEditorModel(draft: box.draft)
         // First a real key, so the derived fields have something to lose.
-        model.requestGeneration(into: &draft)
-        #expect(KeyPairItemContent.value(of: KeyPairItemFields.comment, in: draft) != nil)
+        await generate(model, into: box)
+        #expect(KeyPairItemContent.value(of: KeyPairItemFields.comment, in: box.draft) != nil)
 
         let unknown = "-----BEGIN RSA PRIVATE KEY-----\nnot+a+real+key+only+test+text\n-----END RSA PRIVATE KEY-----\n"
-        model.requestImport(unknown, into: &draft)
-        model.confirmReplacement(into: &draft)
+        model.requestImport(unknown, into: &box.draft)
+        model.confirmReplacement(into: box.binding)
+        var draft = box.draft
 
         #expect(KeyPairItemContent.value(of: KeyPairItemFields.privateKey, in: draft) == unknown, "Exactly as pasted")
         #expect(KeyPairItemContent.value(of: KeyPairItemFields.algorithm, in: draft) == "Imported (not parsed)")
@@ -480,10 +547,10 @@ struct KeyPairItemTests {
 
     // MARK: - Vault Health
 
-    @Test func vaultHealthNeitherScoresNorMislabelsKeysButReportsReuse() throws {
+    @Test func vaultHealthNeitherScoresNorMislabelsKeysButReportsReuse() async throws {
         let (_, viewModel, _) = makeVault()
-        _ = try saveGeneratedItem(.ed25519, in: viewModel)
-        _ = try saveGeneratedItem(.xWing, in: viewModel)
+        _ = try await saveGeneratedItem(.ed25519, in: viewModel)
+        _ = try await saveGeneratedItem(.xWing, in: viewModel)
 
         // A pasted key PassStore did not parse, short enough to fail any strength check.
         var weakLooking = keyPairDraft(viewModel)
@@ -508,9 +575,9 @@ struct KeyPairItemTests {
 
     // MARK: - Locked
 
-    @Test func nothingIsReachableWhileTheVaultIsLocked() throws {
+    @Test func nothingIsReachableWhileTheVaultIsLocked() async throws {
         let (container, viewModel, pasteboard) = makeVault()
-        let item = try saveGeneratedItem(.ed25519, in: viewModel)
+        let item = try await saveGeneratedItem(.ed25519, in: viewModel)
         #expect(viewModel.canGenerateKeyPair)
         #expect(viewModel.makeCommandPaletteEntries().first { $0.id == "cmd.generateKeyPair" }?.isEnabled == true)
 
@@ -579,18 +646,38 @@ struct KeyPairItemTests {
         _ algorithm: KeyPairAlgorithm,
         comment: String = "",
         in viewModel: VaultViewModel
-    ) throws -> SecretItemEntity {
-        var draft = keyPairDraft(viewModel)
-        draft.title = "\(algorithm.title) key"
-        let model = KeyPairEditorModel(draft: draft)
+    ) async throws -> SecretItemEntity {
+        let box = DraftBox(keyPairDraft(viewModel))
+        box.draft.title = "\(algorithm.title) key"
+        let model = KeyPairEditorModel(draft: box.draft)
         model.algorithm = algorithm
         model.comment = comment
-        model.requestGeneration(into: &draft)
-        return try #require(viewModel.saveNewItem(draft, linkingTo: nil, parsedIntoFields: false))
+        await generate(model, into: box)
+        return try #require(viewModel.saveNewItem(box.draft, linkingTo: nil, parsedIntoFields: false))
+    }
+
+    /// Asks for a key pair into an empty item and waits until it is in the draft.
+    private func generate(_ model: KeyPairEditorModel, into box: DraftBox) async {
+        model.requestGeneration(into: box.binding)
+        await model.generationTask?.value
     }
 }
 
 // MARK: - Test support
+
+/// The sheet's draft as the editor sees it: a binding the generation can write to when it ends.
+@MainActor
+private final class DraftBox {
+    var draft: SecretItemDraft
+
+    init(_ draft: SecretItemDraft) {
+        self.draft = draft
+    }
+
+    var binding: Binding<SecretItemDraft> {
+        Binding(get: { self.draft }, set: { self.draft = $0 })
+    }
+}
 
 /// Records what each copy asks for and keeps the data on a private, uniquely named pasteboard —
 /// never the system clipboard of whoever runs the tests.

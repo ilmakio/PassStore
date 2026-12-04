@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 
 // MARK: - Editor
 
@@ -9,6 +10,10 @@ import Foundation
 /// Owned by the sheet. A generated key pair never outlives the call that made it: its fields go
 /// straight into the draft and the key pair is wiped, so the only copy left is the one the
 /// draft carries to the vault on Save — or drops on Cancel.
+///
+/// Generating runs off the main actor (a large key can take a while) and comes back to it only
+/// to fill the draft. If the sheet closed, the algorithm or comment changed, or the draft's key
+/// changed meanwhile, the new key pair is wiped instead of applied.
 @Observable
 final class KeyPairEditorModel {
     /// Something waiting on the owner's go-ahead because it would replace a private key.
@@ -26,6 +31,10 @@ final class KeyPairEditorModel {
     /// What the last paste turned out to be.
     private(set) var importNote: String?
     private(set) var errorMessage: String?
+    /// True while a key pair is being generated; a second request is ignored until it ends.
+    private(set) var isGenerating = false
+    /// The generation in flight, kept so the sheet can cancel it and tests can wait for it.
+    private(set) var generationTask: Task<Void, Never>?
 
     static let replaceConfirmationTitle = "Replace the private key?"
     static let replaceConfirmationMessage =
@@ -43,13 +52,22 @@ final class KeyPairEditorModel {
     // MARK: Generate
 
     /// Generates straight away into an empty item, and asks first when the item already holds a
-    /// private key.
-    func requestGeneration(into draft: inout SecretItemDraft) {
-        if KeyPairItemContent.holdsPrivateKey(draft) {
+    /// private key. Does nothing while a generation is already running.
+    func requestGeneration(into draft: Binding<SecretItemDraft>) {
+        guard !isGenerating else { return }
+        if KeyPairItemContent.holdsPrivateKey(draft.wrappedValue) {
             pendingReplacement = .generate
         } else {
-            generate(into: &draft)
+            startGeneration(into: draft)
         }
+    }
+
+    /// Stops waiting for a generation in flight: its key pair is wiped when it arrives. Called
+    /// when the sheet goes away.
+    func cancelGeneration() {
+        generationTask?.cancel()
+        generationTask = nil
+        isGenerating = false
     }
 
     // MARK: Paste
@@ -71,12 +89,15 @@ final class KeyPairEditorModel {
 
     // MARK: Confirmation
 
-    func confirmReplacement(into draft: inout SecretItemDraft) {
+    func confirmReplacement(into draft: Binding<SecretItemDraft>) {
         guard let pending = pendingReplacement else { return }
         pendingReplacement = nil
         switch pending {
-        case .generate: generate(into: &draft)
-        case .paste(let text): importKey(text, into: &draft)
+        case .generate:
+            guard !isGenerating else { return }
+            startGeneration(into: draft)
+        case .paste(let text):
+            importKey(text, into: &draft.wrappedValue)
         }
     }
 
@@ -86,20 +107,80 @@ final class KeyPairEditorModel {
 
     // MARK: Work
 
-    private func generate(into draft: inout SecretItemDraft) {
-        do {
-            let pair = try KeyPairGenerator.generate(algorithm, comment: algorithm.acceptsComment ? comment : "")
+    /// What the result of a generation must still match to be applied.
+    private struct GenerationRequest: Equatable {
+        let algorithm: KeyPairAlgorithm
+        let comment: String
+        let draftID: UUID?
+        let privateKey: String?
+    }
+
+    private func generationRequest(for draft: SecretItemDraft) -> GenerationRequest {
+        GenerationRequest(
+            algorithm: algorithm,
+            comment: comment,
+            draftID: draft.id,
+            privateKey: KeyPairItemContent.value(of: KeyPairItemFields.privateKey, in: draft)
+        )
+    }
+
+    private func startGeneration(into draft: Binding<SecretItemDraft>) {
+        let request = generationRequest(for: draft.wrappedValue)
+        let requestedAlgorithm = request.algorithm
+        let requestedComment = requestedAlgorithm.acceptsComment ? request.comment : ""
+        isGenerating = true
+        errorMessage = nil
+        generationTask = Task { [weak self] in
+            let outcome: Result<GeneratedKeyPair, Error>
+            do {
+                outcome = .success(try await Self.generateOffMain(requestedAlgorithm, comment: requestedComment))
+            } catch {
+                outcome = .failure(error)
+            }
+            guard let self, !Task.isCancelled else {
+                if case .success(let pair) = outcome { pair.wipe() }
+                return
+            }
+            self.finishGeneration(outcome, request: request, into: draft)
+        }
+    }
+
+    private func finishGeneration(
+        _ outcome: Result<GeneratedKeyPair, Error>,
+        request: GenerationRequest,
+        into draft: Binding<SecretItemDraft>
+    ) {
+        isGenerating = false
+        generationTask = nil
+        switch outcome {
+        case .success(let pair):
+            // The owner changed what they asked for, or the draft moved on: this key is not
+            // the one wanted any more.
+            guard generationRequest(for: draft.wrappedValue) == request else {
+                pair.wipe()
+                return
+            }
             let summary = KeyPairItemContent.summary(of: pair)
             // Wipes the key pair: from here on the draft holds the only copy.
             let values = KeyPairItemContent.values(consuming: pair)
-            KeyPairItemContent.apply(values, to: &draft)
+            KeyPairItemContent.apply(values, to: &draft.wrappedValue)
             if let stored = values.comment { comment = stored }
             lastGeneration = summary
             importNote = nil
             errorMessage = nil
-        } catch {
+        case .failure(let error):
             errorMessage = error.localizedDescription
         }
+    }
+
+    /// The generator itself, on the concurrent executor so it never holds up the main actor.
+    /// The key pair is made here and handed over whole, with no other reference to it.
+    @concurrent
+    nonisolated private static func generateOffMain(
+        _ algorithm: KeyPairAlgorithm,
+        comment: String
+    ) async throws -> sending GeneratedKeyPair {
+        try KeyPairGenerator.generate(algorithm, comment: comment)
     }
 
     private func importKey(_ text: String, into draft: inout SecretItemDraft) {
