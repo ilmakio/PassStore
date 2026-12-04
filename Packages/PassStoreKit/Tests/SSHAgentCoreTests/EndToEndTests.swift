@@ -29,8 +29,8 @@ struct EndToEndTests {
             server = try TestAgentServer(path: scratch.file("agent.sock"), dispatcher: dispatcher)
         }
 
-        func run(_ tool: String, _ arguments: [String], stdinFile: String? = nil) throws -> OpenSSHTools.Result {
-            let result = try OpenSSHTools.run(tool, arguments, home: scratch.path, agentSocket: server.socketPath.path, stdinFile: stdinFile)
+        func run(_ tool: String, _ arguments: [String], stdinFile: String? = nil, timeout: TimeInterval = 60) throws -> OpenSSHTools.Result {
+            let result = try OpenSSHTools.run(tool, arguments, home: scratch.path, agentSocket: server.socketPath.path, stdinFile: stdinFile, timeout: timeout)
             #expect(!result.timedOut, "\(tool) \(arguments) timed out")
             return result
         }
@@ -114,6 +114,33 @@ struct EndToEndTests {
         #expect(listing.stdout.split(separator: "\n").count == TestKeys.supportedSpecs.count)
         #expect(fixture.server.recordedEvents.contains(.unsupported(type: AgentMessageType.addIdentity.rawValue, extensionName: nil)))
         #expect(fixture.server.recordedEvents.contains(.unsupported(type: AgentMessageType.removeAllIdentities.rawValue, extensionName: nil)))
+    }
+
+    /// The agent must answer while every thread of Swift's cooperative pool is blocked: a
+    /// 3-core CI runner reaches that state whenever CPU-bound tests (key derivation) and tests
+    /// waiting on child processes hold all of its pool threads. The server's I/O and dispatch
+    /// therefore run on their own executor, never on the shared pool.
+    @Test func agentAnswersWhileTheConcurrencyPoolIsSaturated() throws {
+        let fixture = try Fixture()
+        defer { fixture.server.stop() }
+        let key = fixture.keys["ed25519"]!
+        let publicPath = fixture.scratch.file("key.pub")
+        try key.publicKey.openSSHString().write(toFile: publicPath, atomically: true, encoding: .utf8)
+        let message = fixture.scratch.file("message")
+        try "test-only".write(toFile: message, atomically: true, encoding: .utf8)
+
+        let saturation = PoolSaturation()
+        defer { saturation.release() }
+        try #require(saturation.saturate(), "could not fill the cooperative pool")
+
+        // Answers take milliseconds; the timeout only bounds how long a regression takes to fail.
+        let listing = try fixture.run(OpenSSHTools.sshAdd, ["-L"], timeout: 30)
+        #expect(listing.status == 0, "\(listing.stderr)")
+        #expect(listing.stdout.split(separator: "\n").count == TestKeys.supportedSpecs.count)
+        let sign = try fixture.run(OpenSSHTools.sshKeygen, ["-Y", "sign", "-n", "git", "-f", publicPath, message], timeout: 30)
+        #expect(sign.status == 0, "\(sign.stderr)")
+        saturation.release()
+        #expect(fixture.approver.requests.count == 1)
     }
 
     @Test func socketPathLengthIsEnforced() throws {

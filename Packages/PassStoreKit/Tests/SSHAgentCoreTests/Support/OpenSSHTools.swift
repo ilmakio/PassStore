@@ -28,7 +28,7 @@ enum OpenSSHTools {
         home: String,
         agentSocket: String? = nil,
         stdinFile: String? = nil,
-        timeout: TimeInterval = 20
+        timeout: TimeInterval = 60
     ) throws -> Result {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)

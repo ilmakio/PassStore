@@ -197,6 +197,27 @@ struct EncryptedKeyFixtureTests {
         #expect(polls == 1)
     }
 
+    /// Derivations run outside Swift's cooperative pool, so they cannot starve the rest of the
+    /// process (an agent answering `ssh-add`, for one). With more slow derivations in flight
+    /// than the pool has threads, a new task still runs while all of them are still deriving.
+    /// No clock is involved: a derivation that held a pool thread would have to finish (and
+    /// return an error other than `cancelled`) before the probe could run. 256 rounds keeps a
+    /// regression's failure short; the ceiling is covered by the cancellation test above.
+    @Test(.timeLimit(.minutes(5)))
+    func derivationsLeaveTheConcurrencyPoolFree() async throws {
+        let encrypted = try encryptedKey(EncryptedKeyFixture.named("ed25519-aes256-ctr").armored)
+        let expensive = changing(encrypted, kdf: .bcrypt(salt: encrypted.kdf.salt, rounds: 256))
+        let count = ProcessInfo.processInfo.activeProcessorCount * 2
+        let derivations = (0..<count).map { _ in
+            Task { try await decrypt(expensive, EncryptedKeyFixture.standardPassphrase) }
+        }
+        await Task.detached {}.value
+        for derivation in derivations { derivation.cancel() }
+        for derivation in derivations {
+            await #expect(throws: SSHKeyDecryptionError.cancelled) { try await derivation.value }
+        }
+    }
+
     /// The passphrase source array is zeroed and emptied.
     @Test func passphraseSourceIsWiped() {
         var bytes = Array("test-only".utf8)
