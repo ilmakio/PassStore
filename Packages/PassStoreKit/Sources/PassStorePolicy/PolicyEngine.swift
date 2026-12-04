@@ -32,8 +32,19 @@ public struct PolicyEngine: Sendable {
     private var epoch: UInt64 = 0
     /// Times of requests admitted past the global cap.
     private var admitted: [Date] = []
-    private var recentDenials: [SessionAnchor: [Date]] = [:]
-    private var blockedSessions: [SessionAnchor: Date] = [:]
+    private var recentDenials: [RateLimitKey: [Date]] = [:]
+    private var blocked: [RateLimitKey: Date] = [:]
+
+    /// Denials count per terminal session and, separately, per running app: a new pty
+    /// (`script`) makes a new session, but not a new app.
+    enum RateLimitKey: Hashable, Sendable {
+        case session(SessionAnchor)
+        case application(ApplicationProcess)
+
+        static func keys(for session: SessionAnchor) -> [RateLimitKey] {
+            [.session(session)] + (session.application.map { [.application($0)] } ?? [])
+        }
+    }
 
     public init(settings: PolicySettings = PolicySettings(), formatter: PeerDescriptionFormatter = PeerDescriptionFormatter(), clock: any PolicyClock = SystemPolicyClock()) {
         self.settings = settings
@@ -62,7 +73,9 @@ public struct PolicyEngine: Sendable {
 
         let limits = settings.rateLimits
         pruneRateLimitHistory(at: now)
-        if let until = blockedSessions[session] { return .deny(.sessionRateLimited(until: until)) }
+        if let until = RateLimitKey.keys(for: session).compactMap({ blocked[$0] }).max() {
+            return .deny(.sessionRateLimited(until: until))
+        }
         admitted.removeAll { $0 <= now - limits.globalInterval || $0 > now }
         guard admitted.count < limits.globalRequestCap else { return .deny(.globalRateLimited) }
         admitted.append(now)
@@ -210,13 +223,26 @@ public struct PolicyEngine: Sendable {
             if let variable = run.variables.first(where: { $0.origin == .implicitFromOtherItem }) {
                 return .implicitVariable(variable.name)
             }
-            if !run.allowReserved, let variable = run.variables.first(where: { ReservedVariableNames.isReserved($0.name) }) {
+            // Only names the requester typed (`--var NAME=`). A reserved key inside a `.env`
+            // item is vault content: saying so before an approval would reveal that the item
+            // resolved, so the caller checks those after approval (`reservedEnvItemVariable`).
+            if !run.allowReserved,
+               let variable = run.variables.first(where: { $0.origin == .explicitVariable && ReservedVariableNames.isReserved($0.name) }) {
                 return .reservedVariableName(variable.name)
             }
             return nil
         default:
             return nil
         }
+    }
+
+    /// A reserved name among the variables a `.env` item provides, for the caller to refuse
+    /// after the approval (see `requestRuleViolation`).
+    public static func reservedEnvItemVariable(in run: RunAccess) -> PolicyDenial? {
+        guard !run.allowReserved,
+              let variable = run.variables.first(where: { $0.origin == .envItem && ReservedVariableNames.isReserved($0.name) })
+        else { return nil }
+        return .reservedVariableName(variable.name)
     }
 
     // MARK: - Helpers
@@ -279,7 +305,7 @@ public struct PolicyEngine: Sendable {
     /// Keeps the history bounded by the number of recently active sessions.
     private mutating func pruneRateLimitHistory(at now: Date) {
         let interval = settings.rateLimits.denialInterval
-        blockedSessions = blockedSessions.filter { now < $0.value }
+        blocked = blocked.filter { now < $0.value }
         recentDenials = recentDenials.compactMapValues { times in
             let recent = times.filter { $0 > now - interval && $0 <= now }
             return recent.isEmpty ? nil : recent
@@ -288,13 +314,20 @@ public struct PolicyEngine: Sendable {
 
     private mutating func recordDenial(for session: SessionAnchor, at now: Date) {
         let limits = settings.rateLimits
-        var times = (recentDenials[session] ?? []).filter { $0 > now - limits.denialInterval && $0 <= now }
-        times.append(now)
-        if times.count >= limits.denialThreshold {
-            blockedSessions[session] = now.addingTimeInterval(limits.sessionBlockDuration)
-            recentDenials[session] = nil
-        } else {
-            recentDenials[session] = times
+        for key in RateLimitKey.keys(for: session) {
+            let threshold: Int
+            switch key {
+            case .session: threshold = limits.denialThreshold
+            case .application: threshold = limits.applicationDenialThreshold
+            }
+            var times = (recentDenials[key] ?? []).filter { $0 > now - limits.denialInterval && $0 <= now }
+            times.append(now)
+            if times.count >= threshold {
+                blocked[key] = now.addingTimeInterval(limits.sessionBlockDuration)
+                recentDenials[key] = nil
+            } else {
+                recentDenials[key] = times
+            }
         }
     }
 }

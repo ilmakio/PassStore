@@ -44,8 +44,11 @@ final class VaultAccessService: IPCRequestHandling {
     /// Runs after an approval: an approved prompt counts as activity for auto-lock, IPC traffic
     /// alone does not (§3.2).
     var onApprovedInteraction: () -> Void = {}
-    /// Lines × secrets one scan may compare: a few seconds of work off the main actor.
-    var scanWorkLimit = 20_000_000
+    /// Bytes × secrets one scan may compare (`SecretScanner.workUnits`). Measured on an M-series
+    /// Mac in a release build: about 1.8 billion per second on one long line (the slow case),
+    /// 7.7 billion on short lines, so this is about two seconds of work at most, off the main
+    /// actor and cancellable.
+    var scanWorkLimit = 4_000_000_000
 
     private let vault: any VaultAccessReading
     private var policy: PolicyEngine
@@ -151,6 +154,15 @@ final class VaultAccessService: IPCRequestHandling {
         auditLog.record(AccessLogEntry(
             time: clock.now(), verb: verb ?? AccessVerb(rawValue: "handshake"), outcome: .denied, reason: Self.peerChangedReason,
             targets: AccessLogEntry.Targets(), requester: AccessLogEntry.Requester(requester)
+        ))
+    }
+
+    func connectionRefused(_ connection: IPCConnectionID, observed: PeerDescription?, reason: String) {
+        guard let observed else { return }
+        policy.recordRefusal(from: observed)
+        auditLog.record(AccessLogEntry(
+            time: clock.now(), verb: AccessVerb(rawValue: "handshake"), outcome: .denied, reason: reason,
+            targets: AccessLogEntry.Targets(), requester: AccessLogEntry.Requester(observed)
         ))
     }
 
@@ -280,11 +292,15 @@ final class VaultAccessService: IPCRequestHandling {
         case let .copy(value):
             return .copy(unresolvedAccess(value.reference))
         case let .run(run):
+            // The `--var` names are what the requester typed, so they are known without the
+            // vault: a reserved one is refused here exactly as it would be after resolution.
             return .run(RunAccess(
                 executablePath: run.executablePath,
                 arguments: run.arguments,
                 workingDirectory: run.workingDirectory,
-                variables: [],
+                variables: (run.variables ?? []).map {
+                    RunVariable(name: $0.name, source: ItemFieldReference(itemID: unknownItem), origin: .explicitVariable)
+                },
                 allowReserved: run.allowReserved ?? false
             ))
         case let .scan(begin, _):
@@ -605,6 +621,11 @@ final class VaultAccessService: IPCRequestHandling {
             }
 
         case let .run(access, _):
+            // A reserved key inside a `.env` item is vault content: refused only now, after the
+            // approval, so that a refusal before it cannot tell the requester the item resolved.
+            if let denial = PolicyEngine.reservedEnvItemVariable(in: access) {
+                return .error(Self.errorResponse(for: .deny(denial)))
+            }
             var values: [VariableValue] = []
             for variable in access.variables {
                 guard let value = readValue(variable.source, in: catalog) else { return .error(Self.vanished) }
@@ -645,10 +666,11 @@ final class VaultAccessService: IPCRequestHandling {
         let inputs = blobs.map { SecretScanBlob(path: $0.path, data: $0.data) }
         let limit = scanWorkLimit
         let task = Task.detached(priority: .userInitiated) { () -> ScanOutcome in
-            let lines = inputs.reduce(0) { $0 + SecretScanner.lineCount(of: $1.data) }
-            guard lines.multipliedReportingOverflow(by: max(1, needles.count)).partialValue <= limit,
-                  !lines.multipliedReportingOverflow(by: max(1, needles.count)).overflow
-            else { return .tooMuchWork }
+            var work = 0
+            for input in inputs where input.data.count <= SecretScanner.maximumFileBytes {
+                work += SecretScanner.workUnits(of: input.data, needleCount: needles.count)
+                if work > limit { return .tooMuchWork }
+            }
             let report = SecretScanner.scan(blobs: inputs, needles: needles, isCancelled: { Task.isCancelled })
             return Task.isCancelled ? .cancelled : .findings(report.findings)
         }
@@ -830,11 +852,29 @@ final class VaultAccessService: IPCRequestHandling {
         }
     }
 
+    /// Why a request counts as headless, in words the tool prints: users of tmux, screen,
+    /// iTerm2's session restoration or a self-built terminal must not be left guessing.
+    static func headlessMessage(_ indicator: OriginIndicator) -> String {
+        let at = indicator.executablePath.map { " (at \($0))" } ?? ""
+        switch indicator.cause {
+        case .unverifiedApplication?:
+            return "PassStore answers only requests from a terminal or app it can verify; the app above this command is not signed by Apple or a developer team\(at). Ad-hoc-signed terminals (for example self-built ones) are not accepted."
+        case .interpreter?:
+            return "PassStore answers only requests from a terminal or app it can verify; the app above this command runs scripts\(at)."
+        case .foreignHelper?:
+            return "PassStore answers only requests from a terminal or app it can verify; a helper above this command is signed by someone other than its app\(at)."
+        case .noRunningApplication?:
+            return "PassStore answers only requests from a terminal or app it can verify: a signed app running as a regular app above this command. Scheduled jobs, and shells kept by tmux, screen or iTerm2's session restoration, run outside the terminal app, so they cannot be told apart from a background job and are not served."
+        case nil:
+            return "Requests from scheduled or background jobs are not served\(at)."
+        }
+    }
+
     static func denialMessage(_ denial: PolicyDenial) -> String {
         switch denial {
         case .otherUser: "The request came from another user."
         case .remoteOrigin: "Requests from remote sessions (SSH) are not served."
-        case .headlessOrigin: "Requests from scheduled or background jobs are not served."
+        case let .headlessOrigin(indicator): headlessMessage(indicator)
         case .originUndetermined: "PassStore could not tell where the request came from."
         case .consoleSessionInactive: "Another user's session is in front."
         case .screenLocked: "The screen is locked."

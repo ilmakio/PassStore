@@ -20,10 +20,10 @@ No signing and no host app are needed.
 | `PassStoreIPC` | `cli.sock` wire protocol: framing, messages, version handshake, request validation, scan upload limits, exit codes, UNIX socket path checks. Peer inspection (`Peer*.swift`): audit token, `PeerInspector`, code-signing checks over audit tokens, origin classification, requester formatting. |
 | `PassStorePolicy` | `PolicyEngine` (deny / ask / covered by a window), approval prompt model, approval queue, `AccessLogEntry` model. Pure and clock-injected; it never touches a vault and shows no UI. |
 | `SSHAgentCore` | SSH agent protocol core: wire codec, message framing, dispatcher, session binding and forwarding refusal, classification of signed data, Ed25519/ECDSA/RSA keys and signatures, `openssh-key-v1` import. No socket server and no vault access. |
-| `PassStoreCLI` | The `passstore` tool: argument parsing, help and completions (one verb table), the `cli.sock` client (`SocketAccess`: the socket is reached only through the user's own, non-writable, non-symlinked folders; `ServerTrust` + `PeerBinding`: the listener is checked at connect and after every frame; a hello `nonce` the app must echo), `get` output rules, `run` (PATH resolution, `RunVariablePolicy`, environment merge, `execve`), `scan` uploads (git index or files), `install`/`uninstall`. Every child it starts goes through `ChildProcess` (`posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT`). |
+| `PassStoreCLI` | The `passstore` tool: argument parsing, help and completions (one verb table), the `cli.sock` client (`SocketAccess`: the socket is reached only through the user's own, non-writable, non-symlinked folders; `ServerTrust` + `PeerBinding`: the listener is checked at connect and after every frame; the app's `challenge` echoed in every message; a hello `nonce` the app must echo), `get` output rules, `run` (PATH resolution, `RunVariablePolicy`, environment merge, `execve`), `scan` uploads (git index or files), `install`/`uninstall`. Every child it starts goes through `ChildProcess` (`posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT`). |
 | `passstore` | The executable: `main.swift` calls `PassStoreTool.main()`. The Xcode target `PassStoreTool` builds the same thing into `PassStore.app/Contents/Helpers/passstore`. |
 
-## Wire protocol (version 1)
+## Wire protocol (version 2)
 
 - **Framing.** `UInt32` big-endian payload length, then the payload. A payload is 1 byte to
   1 MiB. A zero or oversized length is rejected as soon as the header arrives; the connection is
@@ -31,13 +31,19 @@ No signing and no host app are needed.
 - **Payload.** One UTF-8 JSON object with a string `type`. Encoding is deterministic (sorted
   keys, no whitespace, unescaped `/`, uppercase UUIDs, Base64 data, absent optionals omitted);
   `Tests/PassStoreIPCTests/Golden/` holds the exact bytes of every message.
-- **Sequence.** One connection per invocation: `hello` → request → `event`s → result or `error`.
+- **Sequence.** One connection per invocation. The app speaks first: `challenge` (32 random
+  bytes) → the tool's `hello` → `hello` → request → `event`s → result or `error`, then the app
+  shuts the connection down. The tool must not write before it has read the challenge (bytes
+  already waiting are refused), and its `hello` and every message after carry the nonce in a
+  top-level `challenge` field (`MessageCodec.encode(_:challenge:)`). See `ServerChallenge` for
+  why: bytes written before an `exec` are credited to the new image, so a protocol in which the
+  tool speaks first can be passed by writing, then `exec`ing a signed program.
 - **Messages.**
   - tool → app: `hello`, `status`, `list`, `get`, `copy`, `run`, `scanBegin`, `scanChunk`, `scanEnd`
-  - app → tool: `hello`, `event`, `status`, `list`, `value`, `copied`, `run`, `scan`, `error`
-- **Hello nonce.** The tool's `hello` carries 32 fresh random bytes (`nonce`); `Handshake.respond`
-  echoes them in the app's `hello`, and the tool refuses a reply without them, so a reply written
-  before the tool's own `hello` is never accepted.
+  - app → tool: `challenge`, `hello`, `event`, `status`, `list`, `value`, `copied`, `run`, `scan`, `error`
+- **Hello nonce (both ways).** The tool's `hello` also carries 32 fresh random bytes of its own
+  (`nonce`); `Handshake.respond` echoes them in the app's `hello`, and the tool refuses a reply
+  without them, so a listener cannot have written its answers before the tool's `hello`.
 - **Versioning.** The tool speaks one version; the app serves a range and replies with its
   `hello` either way. Out of range is exit 7. Different builds inside the range are only a
   warning. Unknown fields are ignored; new fields are optional and default to the old
@@ -59,15 +65,20 @@ No signing and no host app are needed.
   Both sides keep the token captured at connect and `reverify` it (byte-identical token, then
   the code requirement again) after each message they act on and before answering.
   `LOCAL_PEERPID`/`LOCAL_PEEREPID` follow the writer too but carry no pid version, so the token
-  is the authoritative one.
+  is the authoritative one. Not detectable: a process that only waits (`poll`, `select`) on a
+  shared descriptor; only the tool's descriptor hygiene keeps answers from it.
 - **Never guessed**: every probe is `Observed<T>` (`.observed` or `.notDetermined(reason)`), and
   the formatter says "claims to be" for an identifier no certificate vouches for.
 - **Origin** (`OriginClassifier`): an SSH server in the lineage is remote; cron/at is
-  headless; an unknown lineage is undetermined. Otherwise the nearest app ancestor must be a
-  *verified* app (its signature, read by pid between two start-time reads, chains to Apple or
-  a developer team); without one the request is headless. A terminal alone proves nothing
-  (`script` gives any background job a pty), so a detached tmux or screen server counts as
-  headless too. Remote, headless and undetermined are denied without a prompt.
+  headless; an unknown lineage is undetermined. Otherwise the request must come from a *running
+  GUI app*: walking up, every app ancestor must be signed (Apple or a developer team) and not an
+  interpreter, and the first one that the app registry reports as a regular app, launched from
+  its own bundle when the process started (`ProcessInfoSource.applicationFacts`), is the app;
+  helper apps below it must share its signer. Without one the request is headless: a path shape
+  proves nothing, an app's binary run as a tool is not the app, and a terminal proves nothing
+  (`script` gives any background job a pty), so a detached tmux, screen or iTerm2
+  session-restoration server counts as headless too. Remote, headless and undetermined are
+  denied without a prompt.
 
 ## Policy
 
@@ -85,7 +96,8 @@ No signing and no host app are needed.
 A session is a terminal (its tty and top-most process on it) or, without one, the nearest app.
 Every window ends on lock, sleep, screen lock, session switch, biometric change, quit,
 revocation and settings change. Three denials in a minute from one session block it for five
-minutes; at most 30 requests a minute are evaluated overall. Every request gets its own prompt:
+minutes, and six from all the sessions of one running app block the app (a new pty is a new
+session, not a new app); at most 30 requests a minute are evaluated overall. Every request gets its own prompt:
 `ApprovalQueue` merges identical requests only when asked to, because a merged approval would
 serve a second process the prompt never named.
 

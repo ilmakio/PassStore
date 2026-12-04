@@ -11,7 +11,7 @@ let sampleID = UUID(uuidString: "3F2504E0-4F89-11D3-9A0C-0305E82C3301")!
 /// `PASSSTOREKIT_RECORD_GOLDENS=1` and review the diff: a changed golden is a protocol change.
 enum Samples {
     static let client: [(String, ClientMessage)] = [
-        ("hello", .hello(ClientHello(proto: 1, cliVersion: "2.0.0", cliBuild: "200"))),
+        ("hello", .hello(ClientHello(proto: 2, cliVersion: "2.0.0", cliBuild: "200"))),
         ("status", .status(StatusRequest())),
         ("list", .list(ListRequest(workspace: "Work", environment: "Prod", includeArchived: true))),
         ("list-no-workspace", .list(ListRequest(noWorkspace: true))),
@@ -34,7 +34,8 @@ enum Samples {
     ]
 
     static let server: [(String, ServerMessage)] = [
-        ("hello", .hello(ServerHello(proto: 1, appVersion: "2.0.0", appBuild: "200", minProto: 1, maxProto: 1))),
+        ("challenge", .challenge(ServerChallenge(nonce: Data((0..<32).map { UInt8($0) })))),
+        ("hello", .hello(ServerHello(proto: 2, appVersion: "2.0.0", appBuild: "200", minProto: 2, maxProto: 2))),
         ("event", .event(Event(kind: .awaitingApproval))),
         ("status", .status(StatusResult(isLocked: false))),
         ("list", .list(ListResult(items: [
@@ -273,5 +274,39 @@ struct MessageValidationTests {
         let chunk = ClientMessage.scanChunk(ScanChunk(path: path, data: Data(count: ScanLimits.maximumChunkLength), last: false))
         try MessageValidator.validate(chunk)
         _ = try MessageCodec.frame(chunk)
+    }
+}
+
+
+/// Protocol 2: every message from the tool echoes the connection's challenge.
+@Suite("Challenge envelope")
+struct ChallengeEnvelopeTests {
+    static let nonce = Data((0..<32).map { UInt8(255 - $0) })
+
+    @Test func helloAndRequestsCarryTheChallenge() throws {
+        for (name, message) in Samples.client {
+            let bytes = try MessageCodec.encode(message, challenge: Self.nonce)
+            if name == "hello" || name == "get" {
+                _ = try checkGolden("client-\(name)-challenge", bytes)
+            }
+            let decoded = try MessageCodec.decodeClientMessageWithChallenge(bytes)
+            #expect(decoded.message == message, "\(name)")
+            #expect(decoded.challenge == Self.nonce, "\(name)")
+        }
+        // Without one, the challenge is absent.
+        let plain = try MessageCodec.decodeClientMessageWithChallenge(MessageCodec.encode(Samples.client[0].1))
+        #expect(plain.challenge == nil)
+    }
+
+    @Test func challengesMatchOnlyExactly() throws {
+        let challenge = try #require(ServerChallenge.random())
+        #expect(challenge.nonce.count == 32)
+        #expect(challenge.matches(challenge.nonce))
+        var other = challenge.nonce
+        other[31] ^= 1
+        #expect(!challenge.matches(other))
+        #expect(!challenge.matches(challenge.nonce.prefix(31)))
+        #expect(!challenge.matches(nil))
+        #expect(try #require(ServerChallenge.random()) != challenge)
     }
 }

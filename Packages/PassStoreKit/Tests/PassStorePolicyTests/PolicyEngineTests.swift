@@ -36,7 +36,7 @@ struct PolicyDecisionTests {
         ("ssh session", Peers.remote, .unlocked, Requests.list,
          .remoteOrigin(OriginIndicator(pid: 700, executablePath: "/usr/libexec/sshd-session")), .remote),
         ("cron", Peers.cron, .unlocked, Requests.get, .headlessOrigin(OriginIndicator(pid: 700, executablePath: "/usr/sbin/cron")), .remote),
-        ("launchd agent", Peers.launchAgent, .unlocked, Requests.run(), .headlessOrigin(OriginIndicator(pid: 1, executablePath: nil)), .remote),
+        ("launchd agent", Peers.launchAgent, .unlocked, Requests.run(), .headlessOrigin(OriginIndicator(pid: 1, executablePath: nil, cause: .noRunningApplication)), .remote),
         ("undetermined lineage", Peers.undetermined, .unlocked, Requests.sshAuth(), .originUndetermined, .remote),
         ("console inactive", Peers.terminal(), PolicyEnvironment(isVaultLocked: false, isConsoleSessionActive: false), Requests.list,
          .consoleSessionInactive, .remote),
@@ -46,15 +46,26 @@ struct PolicyDecisionTests {
         ("reserved name", Peers.terminal(), .unlocked,
          Requests.run(variables: [RunVariable(name: "DYLD_INSERT_LIBRARIES", source: ItemFieldReference(itemID: itemA), origin: .explicitVariable)]),
          .reservedVariableName("DYLD_INSERT_LIBRARIES"), .policy),
-        ("reserved PATH", Peers.terminal(), .unlocked,
-         Requests.run(variables: [RunVariable(name: "PATH", source: ItemFieldReference(itemID: itemA), origin: .envItem)]),
-         .reservedVariableName("PATH"), .policy),
         ("D12 implicit variable", Peers.terminal(), .unlocked,
          Requests.run(variables: [RunVariable(name: "STRIPE_API_KEY", source: ItemFieldReference(itemID: itemB, fieldKey: "secretKey"), origin: .implicitFromOtherItem)]),
          .implicitVariable("STRIPE_API_KEY"), .policy),
         ("D10 strict scan while locked", Peers.terminal(), .locked,
          .scanStaged(StagedScanAccess(repositoryPath: "/Users/example/code/api", strict: true)), .vaultLockedStrictScan, .policy),
     ]
+
+    /// A reserved key that comes from a `.env` item is vault content: refusing it before an
+    /// approval would tell the requester that the item resolved. The engine prompts; the
+    /// caller refuses after the approval.
+    @Test func reservedNamesFromEnvItemsAreLeftForAfterApproval() {
+        var policy = engine()
+        let run = Requests.run(variables: [RunVariable(name: "PATH", source: ItemFieldReference(itemID: itemA), origin: .envItem)])
+        #expect(policy.evaluate(run, from: Peers.terminal(), environment: .unlocked).prompt != nil)
+        guard case let .run(access) = run else { return }
+        #expect(PolicyEngine.reservedEnvItemVariable(in: access) == .reservedVariableName("PATH"))
+        var allowed = access
+        allowed.allowReserved = true
+        #expect(PolicyEngine.reservedEnvItemVariable(in: allowed) == nil)
+    }
 
     @Test(arguments: denials.indices)
     func deniedWithoutPrompt(_ index: Int) {
@@ -413,6 +424,23 @@ struct RateLimitTests {
         policy.recordRefusal(from: Peers.terminal())
         #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked).denial?.wireReason == .rateLimited)
         #expect(policy.evaluate(Requests.list, from: Peers.terminal(device: 0x1000004), environment: .unlocked).prompt != nil)
+    }
+
+    /// A new pty per attempt (`script`) makes a new terminal session every time; the running
+    /// app above them all collects the denials too, and blocks after six.
+    @Test func denialsAcrossNewPtysBlockTheApp() {
+        let clock = ManualClock()
+        var policy = engine(clock)
+        for attempt in 0..<6 {
+            let pty = Peers.terminal(device: 0x1000100 + UInt32(attempt), loginPID: 7000 + pid_t(attempt))
+            let prompt = policy.evaluate(Requests.get, from: pty, environment: .unlocked).prompt!
+            _ = policy.resolve(prompt, outcome: .denied)
+            clock.advance(5)
+        }
+        let fresh = Peers.terminal(device: 0x1000200, loginPID: 7100)
+        #expect(policy.evaluate(Requests.list, from: fresh, environment: .unlocked).denial?.wireReason == .rateLimited)
+        clock.advance(300)
+        #expect(policy.evaluate(Requests.list, from: fresh, environment: .unlocked).prompt != nil)
     }
 
     @Test func denialsSpreadOverMoreThanAMinuteDoNotBlock() {

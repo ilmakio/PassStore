@@ -45,6 +45,64 @@ struct PeerOriginTests {
             F.ancestor(530, "/tmp/Terminal.app/Contents/MacOS/Terminal", offset: 2, verified: false),
             F.launchd,
         ]), .headless(pid: 530)),
+        // N3: signed apps that only run scripts, or an app's binary run as a tool.
+        ("Python.app from the Command Line Tools, under script", F.peer(ancestors: [
+            F.ancestor(800, "/usr/bin/script", terminal: tty, offset: 1),
+            F.ancestor(700, "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python", offset: 2),
+            F.launchd,
+        ]), .headless(pid: 700)),
+        ("VS Code's binary run as Node by a job", F.peer(terminal: .observed(.none), ancestors: [
+            F.ancestor(800, "/bin/sh", offset: 1),
+            F.ancestor(530, "/Applications/Visual Studio Code.app/Contents/MacOS/Code", offset: 2, running: false),
+            F.launchd,
+        ]), .headless(pid: 530)),
+        ("VS Code's terminal: helper, then the running app", F.peer(ancestors: [
+            F.ancestor(800, "/bin/zsh", terminal: tty, offset: 1),
+            F.ancestor(540, "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)", offset: 2, running: false),
+            F.ancestor(530, "/Applications/Visual Studio Code.app/Contents/MacOS/Code", offset: 3),
+            F.launchd,
+        ]), .terminal(anchorPID: 800, app: "/Applications/Visual Studio Code.app/Contents/MacOS/Code")),
+        ("a helper signed by someone else", F.peer(ancestors: [
+            F.ancestor(800, "/bin/zsh", terminal: tty, offset: 1),
+            AncestorProcess(pid: 540, executablePath: .observed("/tmp/Other.app/Contents/MacOS/Other"),
+                            startTime: ProcessStartTime(seconds: F.start.seconds - 2, microseconds: 0), terminal: .none,
+                            codeIdentity: .observed(CodeIdentity(signingIdentifier: "com.other", teamIdentifier: "ZZZZZ99999", validityError: nil,
+                                                                 anchor: .developerTeam, isPlatformBinary: false, isHardenedRuntime: true, cdhash: nil))),
+            F.ancestor(530, "/Applications/Visual Studio Code.app/Contents/MacOS/Code", offset: 3),
+            F.launchd,
+        ]), .headless(pid: 540)),
+        ("an app registered from another bundle", F.peer(terminal: .observed(.none), ancestors: [
+            F.ancestor(800, "/bin/sh", offset: 1),
+            AncestorProcess(pid: 530, executablePath: .observed("/tmp/copy/Terminal.app/Contents/MacOS/Terminal"),
+                            startTime: ProcessStartTime(seconds: F.start.seconds - 2, microseconds: 0), terminal: .none,
+                            codeIdentity: F.appIdentity(for: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal", verified: true),
+                            application: .observed(ApplicationFacts(isRegularApplication: true, bundlePath: "/System/Applications/Utilities/Terminal.app",
+                                                                    launchTime: ProcessStartTime(seconds: F.start.seconds - 2, microseconds: 0)))),
+            F.launchd,
+        ]), .headless(pid: 530)),
+        ("an app launched at another time (pid reused)", F.peer(terminal: .observed(.none), ancestors: [
+            F.ancestor(800, "/bin/sh", offset: 1),
+            AncestorProcess(pid: 530, executablePath: .observed("/Applications/Visual Studio Code.app/Contents/MacOS/Code"),
+                            startTime: ProcessStartTime(seconds: F.start.seconds - 2, microseconds: 0), terminal: .none,
+                            codeIdentity: F.appIdentity(for: "/Applications/Visual Studio Code.app/Contents/MacOS/Code", verified: true),
+                            application: .observed(ApplicationFacts(isRegularApplication: true, bundlePath: "/Applications/Visual Studio Code.app",
+                                                                    launchTime: ProcessStartTime(seconds: F.start.seconds - 600, microseconds: 0)))),
+            F.launchd,
+        ]), .headless(pid: 530)),
+        ("an accessory (menu bar) app", F.peer(terminal: .observed(.none), ancestors: [
+            F.ancestor(800, "/bin/sh", offset: 1),
+            AncestorProcess(pid: 530, executablePath: .observed("/Applications/Tool.app/Contents/MacOS/Tool"),
+                            startTime: ProcessStartTime(seconds: F.start.seconds - 2, microseconds: 0), terminal: .none,
+                            codeIdentity: F.appIdentity(for: "/Applications/Tool.app/Contents/MacOS/Tool", verified: true),
+                            application: .observed(ApplicationFacts(isRegularApplication: false, bundlePath: "/Applications/Tool.app",
+                                                                    launchTime: ProcessStartTime(seconds: F.start.seconds - 2, microseconds: 0)))),
+            F.launchd,
+        ]), .headless(pid: 530)),
+        ("iTerm2 session restoration: shells under iTermServer, reparented to launchd", F.peer(ancestors: [
+            F.ancestor(800, "/bin/zsh", terminal: tty, offset: 1),
+            F.ancestor(600, "/Users/example/Library/Application Support/iTerm2/iTermServer-3.5.0", offset: 50),
+            F.launchd,
+        ]), .headless(pid: 1)),
         ("an app whose signature could not be read", F.peer(terminal: .observed(.none), ancestors: [
             F.ancestor(800, "/usr/bin/git", offset: 1),
             AncestorProcess(pid: 520, executablePath: .observed("/Applications/Visual Studio Code.app/Contents/MacOS/Electron"),
@@ -171,7 +229,7 @@ struct PeerPresentationTests {
         #expect(text.requesterLine == "unknown process (pid 900) ← unknown process (pid 800) ← (parent exited) · terminal unknown")
         #expect(text.details == [
             "The requester's executable could not be determined (permission denied); pid 900.",
-            "No signed app was found above the requester.",
+            "No running, signed app was found above the requester.",
             "The terminal could not be determined (permission denied).",
             "The working directory could not be determined (the process changed while being inspected).",
         ])
@@ -186,7 +244,7 @@ struct PeerPresentationTests {
         ], workingDirectory: .observed("/tmp"))
         let text = formatter.present(peer)
         #expect(text.requesterLine == "passstore ← sh ← unverified app at ~/Library/Caches/x/Visual Studio Code.app · no terminal · /tmp")
-        #expect(text.details[1] == "App: ~/Library/Caches/x/Visual Studio Code.app (pid 530). Ad-hoc signed (no developer identity); claims to be “com.example.app”.")
+        #expect(text.details[1] == "Not a verified app: ~/Library/Caches/x/Visual Studio Code.app (pid 530). Ad-hoc signed (no developer identity); claims to be “com.example.app”.")
     }
 
     @Test func longChainsAreCut() {

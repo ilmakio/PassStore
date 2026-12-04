@@ -55,6 +55,9 @@ public struct RateLimits: Hashable, Sendable {
     public var denialInterval: TimeInterval = 60
     /// ...deny everything from that session for this long, without a prompt.
     public var sessionBlockDuration: TimeInterval = 5 * 60
+    /// Denials within `denialInterval` across every session of one running app (all the tabs
+    /// of a terminal, every pty a job opens under it) that block the whole app as long.
+    public var applicationDenialThreshold: Int = 6
     /// At most this many requests (all sessions together) are evaluated per
     /// `globalInterval`; the rest are denied.
     public var globalRequestCap: Int = 30

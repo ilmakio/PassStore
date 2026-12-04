@@ -55,6 +55,10 @@ protocol IPCRequestHandling: AnyObject {
     func cancel(_ connection: IPCConnectionID)
     /// The connection is closed; nothing more will be asked about it.
     func connectionFinished(_ connection: IPCConnectionID)
+    /// A connection refused before its request: the peer failed the code requirement at
+    /// connect, wrote before the challenge, or did not echo it. Logged and counted against the
+    /// observed requester's session and app. `observed` is the peer as described then.
+    func connectionRefused(_ connection: IPCConnectionID, observed: PeerDescription?, reason: String)
     /// The process using the connection is no longer the one inspected at connect (a forked
     /// child talking for an `exec`'d parent, an `exec` in place, an exited peer). The
     /// connection is being closed without an answer; record it and count it as a denial.
@@ -66,8 +70,15 @@ protocol IPCRequestHandling: AnyObject {
 /// A request the server answers before it reaches the handler.
 nonisolated struct IPCRejection: Error {
     let message: ServerMessage
+    var isChallengeMismatch = false
     init(_ response: ErrorResponse) { message = .error(response) }
     init(message: ServerMessage) { self.message = message }
+
+    static let challengeMismatch: IPCRejection = {
+        var rejection = IPCRejection(ErrorResponse(code: .malformedRequest, message: "A message did not carry this connection's challenge."))
+        rejection.isChallengeMismatch = true
+        return rejection
+    }()
 
     var response: ErrorResponse {
         if case let .error(response) = message { return response }
@@ -169,6 +180,12 @@ nonisolated final class IPCServer: @unchecked Sendable {
         var maximumConnections = 8
         /// Open connections one session (terminal or app) may hold.
         var maximumConnectionsPerSession = 3
+        /// Open connections all the sessions of one running app may hold together.
+        var maximumConnectionsPerApplication = 6
+        /// Runs on a new connection before its peer is captured. Nil in the app; tests use it
+        /// to make capture happen late, as when the app was paused (`SIGSTOP`) or busy while
+        /// the connection waited in the listen queue — the timing an attacker can choose.
+        var beforeCapture: (@Sendable (Int32) -> Void)?
         /// Time from `connect()` to a complete `hello`.
         var handshakeTimeout: TimeInterval = 10
         /// The longest gap between two frames of a request (the request itself, scan chunks).
@@ -196,12 +213,13 @@ nonisolated final class IPCServer: @unchecked Sendable {
     private var connections: [IPCConnectionID: IPCConnection] = [:]
     private var nextConnectionID: UInt64 = 1
     private var connectionsPerSession: [SessionAnchor: Int] = [:]
+    private var connectionsPerApplication: [ApplicationProcess: Int] = [:]
     private var scanBytesInFlight = 0
 
     init(
         configuration: Configuration,
         verifier: any IPCPeerVerifying,
-        describer: any IPCPeerDescribing = PeerInspector(),
+        describer: any IPCPeerDescribing = PeerInspector(source: AppProcessInfoSource()),
         handler: any IPCRequestHandling
     ) {
         self.configuration = configuration
@@ -392,13 +410,16 @@ nonisolated final class IPCServer: @unchecked Sendable {
         DispatchQueue.global().asyncAfter(deadline: .now() + configuration.maximumLifetime) { [weak connection] in
             connection?.shutDown()
         }
+        let id = connection.id
 
-        // 1. Who is it? Nothing is read from a peer that fails this. The token is remembered:
-        // the kernel reports whichever process used the socket last, in the image it runs now,
-        // so it is checked again at every step below (`PeerBinding`).
+        // 1. Who is it? The token is remembered: the kernel reports whichever process used the
+        // socket last, in the image it runs now, so it is checked again at every step below
+        // (`PeerBinding`). A refusal here is logged and counted like any other.
+        configuration.beforeCapture?(connection.descriptor)
         guard let binding = try? PeerBinding.capture(socket: connection.descriptor) else { return }
         let token = binding.token
         guard verifier.verify(token).isSatisfied else {
+            await reportRefusal(id, observed: describer.describe(token), reason: "requirementNotSatisfied")
             await connection.send(.error(ErrorResponse(
                 code: .unavailable,
                 message: "PassStore accepts requests only from the passstore tool inside its own app bundle."
@@ -406,37 +427,69 @@ nonisolated final class IPCServer: @unchecked Sendable {
             return
         }
 
-        // 2. Version handshake.
+        // 2. The app speaks first (protocol 2). Bytes already waiting were written before the
+        // check above could see who wrote them — the kernel credits bytes written before an
+        // `exec` to the new image — so such a connection is refused. A tool of protocol 1
+        // (which spoke first) is told it is out of date instead.
+        if connection.hasPendingInput() {
+            if let first = try? await connection.readFrame(timeout: configuration.handshakeTimeout),
+               case let .hello(hello)? = try? MessageCodec.decodeClientMessage(first),
+               case let .reject(reply, error) = Handshake.respond(to: hello, app: configuration.app) {
+                await connection.send(.hello(reply))
+                await connection.send(.error(error))
+                return
+            }
+            await reportRefusal(id, observed: describer.describe(token), reason: "wroteBeforeChallenge")
+            await connection.send(.error(ErrorResponse(code: .malformedRequest, message: "PassStore speaks first; wait for its challenge.")))
+            return
+        }
+        guard let challenge = ServerChallenge.random(), await connection.send(.challenge(challenge)) else { return }
+
+        // 3. Version handshake. The hello must echo the challenge and come from the process
+        // that was checked.
         guard let helloPayload = try? await connection.readFrame(timeout: configuration.handshakeTimeout),
-              case let .hello(hello)? = try? MessageCodec.decodeClientMessage(helloPayload),
+              let decoded = try? MessageCodec.decodeClientMessageWithChallenge(helloPayload),
+              case let .hello(hello) = decoded.message,
               (try? MessageValidator.validate(.hello(hello))) != nil
         else {
             await connection.send(.error(ErrorResponse(code: .malformedRequest, message: "Expected a hello message.")))
             return
         }
-        // The hello must come from the process that was checked.
+        let reply: ServerHello
+        switch Handshake.respond(to: hello, app: configuration.app) {
+        case let .reject(rejection, error):
+            await connection.send(.hello(rejection))
+            await connection.send(.error(error))
+            return
+        case let .accept(accepted):
+            reply = accepted
+        }
+        guard challenge.matches(decoded.challenge) else {
+            await reportRefusal(id, observed: describer.describe(token), reason: "challengeMismatch")
+            await connection.send(.error(ErrorResponse(code: .malformedRequest, message: "The hello did not carry this connection's challenge.")))
+            return
+        }
         switch checkBinding(binding, on: connection) {
         case .intact: break
         case .peerGone: return
         case let .broken(current):
-            await reportBrokenBinding(connection.id, inspected: nil, current: current, verb: nil)
+            await reportBrokenBinding(id, inspected: nil, current: current, verb: nil)
             return
         }
-        switch Handshake.respond(to: hello, app: configuration.app) {
-        case let .reject(reply, error):
-            await connection.send(.hello(reply))
-            await connection.send(.error(error))
-            return
-        case let .accept(reply):
-            guard await connection.send(.hello(reply)) else { return }
-        }
+        guard await connection.send(.hello(reply)) else { return }
 
-        // 3. Describe the requester, and hold it to its session's share of the connections.
+        // 4. Describe the requester, and hold it to its session's and its app's share of the
+        // connections (a new pty is a new session, not a new app).
         let peer = describer.describe(token)
         let session = OriginClassifier.classify(peer).sessionAnchor
+        let application = session?.application
         if let session {
             let admitted = lock.withLock {
                 guard connectionsPerSession[session, default: 0] < configuration.maximumConnectionsPerSession else { return false }
+                if let application {
+                    guard connectionsPerApplication[application, default: 0] < configuration.maximumConnectionsPerApplication else { return false }
+                    connectionsPerApplication[application, default: 0] += 1
+                }
                 connectionsPerSession[session, default: 0] += 1
                 return true
             }
@@ -455,12 +508,15 @@ nonisolated final class IPCServer: @unchecked Sendable {
                 if let session {
                     connectionsPerSession[session, default: 1] -= 1
                     if connectionsPerSession[session] == 0 { connectionsPerSession[session] = nil }
+                    if let application {
+                        connectionsPerApplication[application, default: 1] -= 1
+                        if connectionsPerApplication[application] == 0 { connectionsPerApplication[application] = nil }
+                    }
                 }
                 scanBytesInFlight -= heldScanBytes
             }
         }
         guard let handler else { return }
-        let id = connection.id
         let context = IPCRequestContext(
             connection: id,
             peer: peer,
@@ -472,17 +528,22 @@ nonisolated final class IPCServer: @unchecked Sendable {
             Task { @MainActor [weak handler] in handler?.connectionFinished(id) }
         }
 
-        // 4. The request.
+        // 5. The request; every frame echoes the challenge.
         let deadline = ContinuousClock.now + .milliseconds(Int64(configuration.requestTimeout * 1000))
         let request: IPCRequest
-        switch await readRequest(from: connection, deadline: deadline, context: context, handler: handler, heldScanBytes: &heldScanBytes) {
+        switch await readRequest(
+            from: connection, challenge: challenge, deadline: deadline, context: context, handler: handler, heldScanBytes: &heldScanBytes
+        ) {
         case let .success(value): request = value
         case let .failure(rejection):
+            if rejection.isChallengeMismatch {
+                await reportRefusal(id, observed: peer, reason: "challengeMismatch")
+            }
             await connection.send(rejection.message)
             return
         }
 
-        // 5. The request must come from the process that was checked and is shown in the
+        // 6. The request must come from the process that was checked and is shown in the
         // prompt. Then hand it over while watching for the tool going away.
         switch checkBinding(binding, on: connection) {
         case .intact: break
@@ -496,13 +557,24 @@ nonisolated final class IPCServer: @unchecked Sendable {
         }
         let response = await handler.handle(request, context: context)
         watch.stop()
-        // 6. Nothing goes out unless the same process is still the one on the connection.
+        // 7. Nothing goes out unless the same process is still the one on the connection; then
+        // the connection is shut down at once. A process that merely waits on a shared
+        // descriptor (`poll`, `select`) cannot be detected and can still read this one answer:
+        // only the tool's descriptor hygiene prevents that.
         switch checkBinding(binding, on: connection) {
-        case .intact: await connection.send(response)
-        case .peerGone: return
+        case .intact:
+            await connection.send(response)
+            connection.shutDown()
+        case .peerGone:
+            return
         case let .broken(current):
             await reportBrokenBinding(id, inspected: peer, current: current, verb: Self.verb(of: request))
         }
+    }
+
+    private func reportRefusal(_ id: IPCConnectionID, observed: PeerDescription?, reason: String) async {
+        guard let handler else { return }
+        await handler.connectionRefused(id, observed: observed, reason: reason)
     }
 
     /// Re-reads the peer token and holds it to the captured one and to the code requirement.
@@ -546,6 +618,7 @@ nonisolated final class IPCServer: @unchecked Sendable {
 
     private func readRequest(
         from connection: IPCConnection,
+        challenge: ServerChallenge,
         deadline: ContinuousClock.Instant,
         context: IPCRequestContext,
         handler: any IPCRequestHandling,
@@ -554,7 +627,9 @@ nonisolated final class IPCServer: @unchecked Sendable {
         let message: ClientMessage
         do {
             let payload = try await connection.readFrame(timeout: nextFrameTimeout(deadline))
-            message = try MessageCodec.decodeClientMessage(payload)
+            let decoded = try MessageCodec.decodeClientMessageWithChallenge(payload)
+            guard challenge.matches(decoded.challenge) else { return .failure(.challengeMismatch) }
+            message = decoded.message
             try MessageValidator.validate(message)
         } catch {
             return .failure(IPCRejection(Self.malformed(error)))
@@ -569,7 +644,7 @@ nonisolated final class IPCServer: @unchecked Sendable {
             if let answer = await handler.preflightScan(begin, context: context) {
                 return .failure(IPCRejection(message: answer))
             }
-            return await readScanUpload(begin, from: connection, deadline: deadline, heldScanBytes: &heldScanBytes)
+            return await readScanUpload(begin, from: connection, challenge: challenge, deadline: deadline, heldScanBytes: &heldScanBytes)
         case .hello, .scanChunk, .scanEnd, .unknown:
             return .failure(IPCRejection(ErrorResponse(code: .unsupportedRequest, message: "This PassStore does not serve that request here.")))
         }
@@ -578,6 +653,7 @@ nonisolated final class IPCServer: @unchecked Sendable {
     private func readScanUpload(
         _ begin: ScanBegin,
         from connection: IPCConnection,
+        challenge: ServerChallenge,
         deadline: ContinuousClock.Instant,
         heldScanBytes: inout Int
     ) async -> Result<IPCRequest, IPCRejection> {
@@ -586,7 +662,9 @@ nonisolated final class IPCServer: @unchecked Sendable {
             let message: ClientMessage
             do {
                 let payload = try await connection.readFrame(timeout: nextFrameTimeout(deadline))
-                message = try MessageCodec.decodeClientMessage(payload)
+                let decoded = try MessageCodec.decodeClientMessageWithChallenge(payload)
+                guard challenge.matches(decoded.challenge) else { return .failure(.challengeMismatch) }
+                message = decoded.message
                 try MessageValidator.validate(message)
             } catch {
                 return .failure(IPCRejection(Self.malformed(error)))

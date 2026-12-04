@@ -40,7 +40,7 @@ final class ApprovalRequestModel: Identifiable {
 
     /// The "Allow for N min" option, when there is one to show.
     var windowOffer: WindowOffer? {
-        allowsWindow && !ApprovalText.isCommandTruncated(prompt.subject) ? prompt.windowOffer : nil
+        allowsWindow && !ApprovalText.withholdsWindow(prompt.subject) ? prompt.windowOffer : nil
     }
 
     init(prompt: ApprovalPrompt, extraLines: [String] = [], allowsWindow: Bool = true) {
