@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import Observation
+import os
 import PassStoreAgentCore
 import PassStoreIPC
 import PassStorePolicy
@@ -175,7 +176,13 @@ enum TerminalAgentStatus: Equatable {
 @Observable
 final class TerminalAccessController {
     private(set) var status: TerminalAccessStatus = .off
-    private(set) var agentStatus: TerminalAgentStatus = .off
+    private(set) var agentStatus: TerminalAgentStatus = .off {
+        // States only (no requester, no reference): what the signed-build checks read with
+        // `log show --predicate 'subsystem == "app.makio.PassStore" AND category == "terminal-agent"'`.
+        didSet {
+            if agentStatus != oldValue { Self.agentLog.notice("agent: \(String(describing: self.agentStatus), privacy: .public)") }
+        }
+    }
     @ObservationIgnored let auditLog = InMemoryAccessLog()
     @ObservationIgnored private(set) var service: VaultAccessService?
     @ObservationIgnored private(set) var server: IPCServer?
@@ -417,6 +424,8 @@ final class TerminalAccessController {
     }
 
     // MARK: Facts about this app
+
+    nonisolated private static let agentLog = Logger(subsystem: "app.makio.PassStore", category: "terminal-agent")
 
     static func buildIdentity(bundle: Bundle = .main) -> BuildIdentity {
         BuildIdentity(
