@@ -2,44 +2,53 @@ import Foundation
 import Testing
 @testable import PassStore
 
-/// Runs an operation against a `SimulatedVaultFileSystem` once uninterrupted, then once per
-/// recorded step and interruption mode, each time from the same starting state, and hands every
-/// outcome to a verifier.
+/// Runs an operation against a `SimulatedVaultFileSystem` once undisturbed, then once per
+/// recorded step and mode, each time from the same starting state, and hands every outcome to a
+/// verifier.
+///
+/// Modes, at step *i*: the process dies after it; the power goes after it (one outcome per state
+/// the medium can be in); it fails once; the disk is full from it on; the device fails from it
+/// on; directory flushes fail from it on and the power goes when the operation is over.
 ///
 /// This is the harness later work extends: a new write sequence (key rotation, migration) gets
-/// its own `operation` and `verify`; the step enumeration, the interruption modes and the
-/// restart come from here. Runs are deterministic — the same operation from the same state
-/// records the same steps — and the runner checks that.
+/// its own `operation` and `verify`; the step enumeration, the modes and the restart come from
+/// here. To cover a second crash during recovery, run the recovery as an operation of its own
+/// from `outcome.restarted.snapshot`. Runs are deterministic — the same operation from the same
+/// state records the same steps — and the runner checks that.
 @MainActor
 enum CrashMatrix {
     enum Mode: String, CaseIterable, CustomStringConvertible {
-        case processDeath, powerLoss, failure
+        case processDeath, powerLoss, failure, diskFull, ioError, directoryFlushFailure
         var description: String { rawValue }
+
+        static let crashes: [Mode] = [.processDeath, .powerLoss]
+        static let persistentFailures: [Mode] = [.diskFull, .ioError, .directoryFlushFailure]
     }
 
     struct Outcome: CustomStringConvertible {
-        /// The interrupted step, or nil for the uninterrupted run.
+        /// The disturbed step, or nil for the undisturbed run.
         let step: SimulatedVaultFileSystem.Step?
         let mode: Mode?
+        /// Which of the possible power-loss states this is, when there are several.
+        let variant: Int
         /// What the operation threw, if anything. After a crash this is usually `processGone`.
         let error: Error?
-        /// A fresh, uninterrupted file system holding what a relaunched process would find.
+        /// A fresh, healthy file system holding what a relaunched process finds.
         let restarted: SimulatedVaultFileSystem
 
-        var wasInterrupted: Bool { step != nil }
-        var crashed: Bool { mode == .processDeath || mode == .powerLoss }
-        /// True when the operation reported failure without the process dying: the case where
-        /// callers roll their state back and disk has to agree.
-        var reportedFailure: Bool { mode != .processDeath && mode != .powerLoss && error != nil }
+        var wasDisturbed: Bool { step != nil }
+        var crashed: Bool { mode == .processDeath || mode == .powerLoss || mode == .directoryFlushFailure }
+        /// True when the operation reported failure and the process lived on to act on it.
+        var reportedFailure: Bool { !crashed && error != nil }
 
         var description: String {
-            guard let step, let mode else { return "uninterrupted run" }
-            return "\(mode) at \(step)"
+            guard let step, let mode else { return "undisturbed run" }
+            return variant == 0 ? "\(mode) at \(step)" : "\(mode) at \(step) (state \(variant))"
         }
     }
 
-    /// - Returns: the steps the uninterrupted run recorded, so a test can also assert the shape
-    ///   of the sequence (for example that a flush precedes every rename).
+    /// - Returns: the steps the undisturbed run recorded, so a test can also assert the shape of
+    ///   the sequence (for example that a flush precedes every rename).
     @discardableResult
     static func run(
         from initial: SimulatedVaultFileSystem.Snapshot,
@@ -53,6 +62,7 @@ enum CrashMatrix {
         try await verify(Outcome(
             step: nil,
             mode: nil,
+            variant: 0,
             error: recordedError,
             restarted: SimulatedVaultFileSystem(recording.snapshot)
         ))
@@ -64,6 +74,9 @@ enum CrashMatrix {
                 case .processDeath: .processDeath(afterStep: step.index)
                 case .powerLoss: .powerLoss(afterStep: step.index)
                 case .failure: .failure(atStep: step.index)
+                case .diskFull: .diskFull(fromStep: step.index)
+                case .ioError: .ioError(fromStep: step.index)
+                case .directoryFlushFailure: .directoryFlushFailure(fromStep: step.index)
                 }
                 let fileSystem = SimulatedVaultFileSystem(initial, interruption: interruption)
                 var thrown: Error?
@@ -73,12 +86,16 @@ enum CrashMatrix {
                     Issue.record("Not deterministic: \(mode) run did not reach \(step) (got \(fileSystem.steps.prefix(step.index + 1).last.map(String.init(describing:)) ?? "nothing"))")
                     continue
                 }
-                try await verify(Outcome(
-                    step: step,
-                    mode: mode,
-                    error: thrown,
-                    restarted: SimulatedVaultFileSystem(fileSystem.restartedState)
-                ))
+                let states = mode == .directoryFlushFailure ? fileSystem.powerLossStates : fileSystem.restartedStates
+                for (variant, state) in states.enumerated() {
+                    try await verify(Outcome(
+                        step: step,
+                        mode: mode,
+                        variant: variant,
+                        error: thrown,
+                        restarted: SimulatedVaultFileSystem(state)
+                    ))
+                }
             }
         }
         return steps

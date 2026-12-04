@@ -1,16 +1,54 @@
 import Darwin
 import Foundation
 
+/// How far a flush goes.
+nonisolated enum VaultSyncLevel: Sendable {
+    /// `F_BARRIERFSYNC`: the data is handed to the drive, and everything flushed before this
+    /// reaches the medium before anything issued after it. Ordering, not durability; cheap.
+    case barrier
+    /// `F_FULLFSYNC`: the drive empties its cache. Everything flushed before this is on the
+    /// medium when it returns. A few milliseconds whatever the size.
+    case full
+}
+
+/// A file opened by `createFile`, used for every later step on it, so the steps cannot be
+/// redirected to another file by renaming or linking names in the folder between them.
+nonisolated struct VaultFileHandle: Hashable, Sendable {
+    let descriptor: Int32
+    let url: URL
+}
+
+/// What `lstat`/`fstat` report, reduced to what the store checks.
+nonisolated struct VaultFileStatus: Equatable, Sendable {
+    enum Kind: Sendable { case regularFile, directory, symbolicLink, other }
+    let kind: Kind
+    let permissions: mode_t
+    let linkCount: Int
+    let size: Int
+    let modified: Date?
+}
+
+nonisolated enum VaultFileSystemError: LocalizedError, Equatable {
+    /// The temporary file was linked, replaced or changed while it was being written.
+    case temporaryFileChanged
+
+    var errorDescription: String? {
+        "A temporary vault file was changed by something else while it was being written, so it was not used."
+    }
+}
+
 /// The file operations the vault store performs, and nothing else.
 ///
 /// It exists so the store's write sequences can be exercised one step at a time: tests swap in a
 /// file system that stops after any step, the way a crash or a power cut would, and then open
-/// the folder with a fresh store. Every method is one step that can be interrupted; the order the
-/// store calls them in is what keeps a vault openable, so that order lives in the store and in
-/// `writeDurably` below, not in the implementations.
-protocol VaultFileSystem: AnyObject {
+/// the folder with a fresh store. Every mutating method is one step that can be interrupted; the
+/// order the store calls them in is what keeps a vault openable, so that order lives in the store
+/// and in the helpers below, not in the implementations.
+nonisolated protocol VaultFileSystem: AnyObject, Sendable {
     func fileExists(at url: URL) -> Bool
     func isDirectory(at url: URL) -> Bool
+    /// `lstat`: the entry itself, without following a symbolic link. Nil if there is none.
+    func linkStatus(at url: URL) -> VaultFileStatus?
     func modificationDate(at url: URL) -> Date?
     /// Names of the entries in a directory.
     func contentsOfDirectory(at url: URL) throws -> [String]
@@ -22,72 +60,110 @@ protocol VaultFileSystem: AnyObject {
     /// not an error.
     func createDirectory(at url: URL, permissions: mode_t) throws
     func setPermissions(_ permissions: mode_t, at url: URL) throws
-    /// Creates an empty file that must not exist yet, with exactly `permissions`.
-    func createFile(at url: URL, permissions: mode_t) throws
-    /// Replaces the contents of an existing file.
-    func write(_ data: Data, toFileAt url: URL) throws
-    /// Makes the file's contents reach the storage medium, not just the drive's cache.
-    func synchronizeFile(at url: URL) throws
+    /// Creates and opens a file that must not exist yet, with exactly `permissions`, refusing a
+    /// symbolic link in its place.
+    func createFile(at url: URL, permissions: mode_t) throws -> VaultFileHandle
+    /// Appends all of `data` to the open file.
+    func write(_ data: Data, to file: VaultFileHandle) throws
+    /// Flushes the open file; volumes that cannot do `level` fall back to the next weaker flush
+    /// they support. Real errors (`EIO`, `ENOSPC`, …) are thrown, never papered over.
+    func synchronize(_ file: VaultFileHandle, _ level: VaultSyncLevel) throws
+    /// `fstat` of the open file.
+    func status(of file: VaultFileHandle) throws -> VaultFileStatus
+    func close(_ file: VaultFileHandle)
     /// Atomically replaces `destination` with `source`.
     func rename(_ source: URL, to destination: URL) throws
     /// Like `rename`, but fails with `EEXIST` if `destination` already exists.
     func renameExclusively(_ source: URL, to destination: URL) throws
     /// Makes the directory's entries — files renamed into it or removed from it — durable.
-    func synchronizeDirectory(at url: URL) throws
+    /// Returns false when the volume cannot flush a directory at all; throws on a real error.
+    @discardableResult
+    func synchronizeDirectory(at url: URL, _ level: VaultSyncLevel) throws -> Bool
     /// Removes a file, or a directory and everything in it.
     func removeItem(at url: URL) throws
 }
 
 extension VaultFileSystem {
+    /// Writes `data` to a new owner-only temporary file next to `destination` and returns its
+    /// URL once the contents are flushed (ordered before anything issued later) and the file is
+    /// verified to be the one this call created: a regular file with one link, the size written,
+    /// and the mode it was created with (exactly `permissions` wherever the volume keeps modes).
+    /// The caller renames it into place or removes it.
+    nonisolated func prepareTemporaryFile(
+        _ data: Data,
+        for destination: URL,
+        permissions: mode_t = 0o600,
+        level: VaultSyncLevel = .barrier
+    ) throws -> URL {
+        let temporary = destination.deletingLastPathComponent().appendingPathComponent(
+            ".\(destination.lastPathComponent).\(UUID().uuidString).tmp",
+            isDirectory: false
+        )
+        let file = try createFile(at: temporary, permissions: permissions)
+        do {
+            defer { close(file) }
+            // Volumes without Unix permissions (exFAT, FAT, many network shares) report a fixed
+            // mode whatever was asked for; what matters is that it does not change from here on.
+            let created = try status(of: file)
+            try write(data, to: file)
+            try synchronize(file, level)
+            let status = try status(of: file)
+            // A second link means someone else can reach the file the vault is about to be
+            // renamed from; no link means its name now belongs to something else.
+            guard status.kind == .regularFile,
+                  status.linkCount == 1,
+                  status.permissions == created.permissions,
+                  status.size == data.count else {
+                throw VaultFileSystemError.temporaryFileChanged
+            }
+        } catch {
+            // Only a name goes; whatever it points to now is not overwritten.
+            try? removeItem(at: temporary)
+            throw error
+        }
+        return temporary
+    }
+
     /// Writes `data` so that `destination` holds either everything it held before or all of
     /// `data`, whatever happens — a thrown error, the process dying, or the power going.
     ///
-    /// Owner-only temporary file → write → flush it to the medium → rename over the destination →
-    /// flush the directory. The flush before the rename matters most: without it a power cut can
-    /// leave the new name pointing at contents that never reached the disk.
+    /// Owner-only temporary file → write → barrier flush → rename over the destination → full
+    /// flush of the directory. The barrier puts the contents on the medium before the rename can
+    /// reach it; without it a power cut can leave the new name pointing at nothing.
     ///
     /// Nothing after the rename can throw. By then the new contents are live; reporting a failure
     /// would make callers roll their state back while the file holds the newer one.
     ///
     /// A caller writing several files whose renames need not reach the disk in any particular
-    /// order can pass `synchronizingDirectory: false` and flush the folder once afterwards; each
-    /// file's contents are still on the medium before its name points at them.
-    func writeDurably(
+    /// order passes `synchronizingDirectory: false` and flushes the folder once afterwards.
+    nonisolated func writeDurably(
         _ data: Data,
         to destination: URL,
         permissions: mode_t = 0o600,
         synchronizingDirectory: Bool = true
     ) throws {
-        let directory = destination.deletingLastPathComponent()
-        let temporary = directory.appendingPathComponent(
-            ".\(destination.lastPathComponent).\(UUID().uuidString).tmp",
-            isDirectory: false
-        )
+        let temporary = try prepareTemporaryFile(data, for: destination, permissions: permissions)
         do {
-            try createFile(at: temporary, permissions: permissions)
-            try write(data, toFileAt: temporary)
-            try synchronizeFile(at: temporary)
             try rename(temporary, to: destination)
         } catch {
-            if fileExists(at: temporary) {
-                try? removeItem(at: temporary)
-            }
+            try? removeItem(at: temporary)
             throw error
         }
-        // A volume that cannot flush a directory (some network shares) still has the file
-        // itself on disk; the rename is merely less certain to survive a power cut there.
         if synchronizingDirectory {
-            try? synchronizeDirectory(at: directory)
+            // A volume that cannot flush a directory still has the file itself on disk; the
+            // rename is merely less certain to survive a power cut there.
+            _ = try? synchronizeDirectory(at: destination.deletingLastPathComponent(), .full)
         }
     }
 
     /// Removes every existing file in `urls`, then flushes the directories they were in so the
     /// removals survive a power cut. Tries every file even if one fails, and reports the first
-    /// failure afterwards.
-    func removeDurably(_ urls: [URL]) throws {
+    /// failure afterwards. With `strict`, a failed flush is reported too (a volume that cannot
+    /// flush directories at all is not a failure).
+    nonisolated func removeDurably(_ urls: [URL], strict: Bool = false) throws {
         var firstFailure: Error?
         var touchedDirectories: [URL] = []
-        for url in urls where fileExists(at: url) {
+        for url in urls where linkStatus(at: url) != nil {
             do {
                 try removeItem(at: url)
                 let directory = url.deletingLastPathComponent()
@@ -97,7 +173,11 @@ extension VaultFileSystem {
             }
         }
         for directory in touchedDirectories {
-            try? synchronizeDirectory(at: directory)
+            do {
+                try synchronizeDirectory(at: directory, .full)
+            } catch {
+                if strict, firstFailure == nil { firstFailure = error }
+            }
         }
         if let firstFailure { throw firstFailure }
     }
@@ -105,25 +185,29 @@ extension VaultFileSystem {
 
 /// The real file system: POSIX calls where the durability guarantees live, Foundation elsewhere.
 ///
-/// Not `final` only so tests can make one call fail the way a particular volume would.
-class PosixVaultFileSystem: VaultFileSystem {
-    private let fileManager = FileManager.default
-
+/// Holds no state. Not `final` only so tests can make one call fail the way a volume would.
+nonisolated class PosixVaultFileSystem: VaultFileSystem, @unchecked Sendable {
     func fileExists(at url: URL) -> Bool {
-        fileManager.fileExists(atPath: url.path)
+        FileManager.default.fileExists(atPath: url.path)
     }
 
     func isDirectory(at url: URL) -> Bool {
         var isDirectory: ObjCBool = false
-        return fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory) && isDirectory.boolValue
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && isDirectory.boolValue
+    }
+
+    func linkStatus(at url: URL) -> VaultFileStatus? {
+        var info = Darwin.stat()
+        guard lstat(url.path, &info) == 0 else { return nil }
+        return Self.status(info)
     }
 
     func modificationDate(at url: URL) -> Date? {
-        (try? fileManager.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
     }
 
     func contentsOfDirectory(at url: URL) throws -> [String] {
-        try fileManager.contentsOfDirectory(atPath: url.path)
+        try FileManager.default.contentsOfDirectory(atPath: url.path)
     }
 
     func readData(at url: URL, upToCount count: Int) throws -> Data {
@@ -133,7 +217,7 @@ class PosixVaultFileSystem: VaultFileSystem {
     }
 
     func createDirectory(at url: URL, permissions: mode_t) throws {
-        try fileManager.createDirectory(
+        try FileManager.default.createDirectory(
             at: url,
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: permissions]
@@ -141,26 +225,28 @@ class PosixVaultFileSystem: VaultFileSystem {
     }
 
     func setPermissions(_ permissions: mode_t, at url: URL) throws {
-        try fileManager.setAttributes([.posixPermissions: permissions], ofItemAtPath: url.path)
+        try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: url.path)
     }
 
-    func createFile(at url: URL, permissions: mode_t) throws {
+    func createFile(at url: URL, permissions: mode_t) throws -> VaultFileHandle {
         let descriptor = try Self.open(url, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, permissions)
-        defer { Darwin.close(descriptor) }
-        // The mode given to open(2) is filtered through the umask; the file must be 0600
-        // regardless of what the process inherited.
-        guard fchmod(descriptor, permissions) == 0 else { throw Self.posixError() }
+        // The mode given to open(2) is filtered through the umask; the file must be exactly
+        // `permissions` regardless of what the process inherited.
+        guard fchmod(descriptor, permissions) == 0 else {
+            let code = errno
+            Darwin.close(descriptor)
+            unlink(url.path)
+            throw Self.posixError(code)
+        }
+        return VaultFileHandle(descriptor: descriptor, url: url)
     }
 
-    func write(_ data: Data, toFileAt url: URL) throws {
-        let descriptor = try Self.open(url, O_WRONLY | O_TRUNC | O_NOFOLLOW)
-        var closed = false
-        defer { if !closed { Darwin.close(descriptor) } }
+    func write(_ data: Data, to file: VaultFileHandle) throws {
         try data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
             guard var cursor = buffer.baseAddress else { return }
             var remaining = buffer.count
             while remaining > 0 {
-                let written = Darwin.write(descriptor, cursor, remaining)
+                let written = Darwin.write(file.descriptor, cursor, remaining)
                 if written < 0 {
                     if errno == EINTR { continue }
                     throw Self.posixError()
@@ -169,15 +255,20 @@ class PosixVaultFileSystem: VaultFileSystem {
                 remaining -= written
             }
         }
-        closed = true
-        // A deferred write error can surface at close on some file systems.
-        guard Darwin.close(descriptor) == 0 else { throw Self.posixError() }
     }
 
-    func synchronizeFile(at url: URL) throws {
-        let descriptor = try Self.open(url, O_RDONLY | O_NOFOLLOW)
-        defer { Darwin.close(descriptor) }
-        try Self.fullSynchronize(descriptor)
+    func synchronize(_ file: VaultFileHandle, _ level: VaultSyncLevel) throws {
+        _ = try Self.flush(descriptor: file.descriptor, level)
+    }
+
+    func status(of file: VaultFileHandle) throws -> VaultFileStatus {
+        var info = Darwin.stat()
+        guard fstat(file.descriptor, &info) == 0 else { throw Self.posixError() }
+        return Self.status(info)
+    }
+
+    func close(_ file: VaultFileHandle) {
+        Darwin.close(file.descriptor)
     }
 
     func rename(_ source: URL, to destination: URL) throws {
@@ -190,28 +281,72 @@ class PosixVaultFileSystem: VaultFileSystem {
         // exFAT and FAT report ENOTSUP when the destination is free (and EEXIST when it is not).
         // There the check and the rename cannot be one step; that race is the best they allow.
         guard code == ENOTSUP else { throw Self.posixError(code) }
-        if fileExists(at: destination) { throw Self.posixError(EEXIST) }
+        if linkStatus(at: destination) != nil { throw Self.posixError(EEXIST) }
         try rename(source, to: destination)
     }
 
-    func synchronizeDirectory(at url: URL) throws {
+    @discardableResult
+    func synchronizeDirectory(at url: URL, _ level: VaultSyncLevel) throws -> Bool {
         let descriptor = try Self.open(url, O_RDONLY | O_DIRECTORY)
         defer { Darwin.close(descriptor) }
-        try Self.fullSynchronize(descriptor)
+        return try Self.flush(descriptor: descriptor, level)
     }
 
     func removeItem(at url: URL) throws {
-        try fileManager.removeItem(at: url)
+        try FileManager.default.removeItem(at: url)
     }
 
     // MARK: - POSIX helpers
 
     /// `fsync(2)` on macOS only hands the data to the drive, which may keep it in a volatile
-    /// cache and write it later, out of order. `F_FULLFSYNC` also asks the drive to drain that
-    /// cache. Volumes that do not implement it (some network shares) fall back to `fsync`.
-    private static func fullSynchronize(_ descriptor: Int32) throws {
-        if fcntl(descriptor, F_FULLFSYNC) == 0 { return }
-        guard fsync(descriptor) == 0 else { throw posixError() }
+    /// cache and write it later, out of order. `F_BARRIERFSYNC` also orders it before later I/O;
+    /// `F_FULLFSYNC` also asks the drive to drain that cache.
+    ///
+    /// Only "this volume does not do that" falls back to the next weaker flush. Anything else —
+    /// an I/O error, a full disk — is the answer, and `fsync` returning 0 afterwards must not be
+    /// allowed to turn it into a success.
+    ///
+    /// - Returns: false when even `fsync` is unsupported (some directories on network volumes).
+    private static func flush(descriptor: Int32, _ level: VaultSyncLevel) throws -> Bool {
+        try flush(
+            level,
+            control: { fcntl(descriptor, $0) == 0 ? 0 : errno },
+            fsync: { Darwin.fsync(descriptor) == 0 ? 0 : errno }
+        )
+    }
+
+    /// The fallback policy, with the system calls passed in (each returns 0 or an `errno`).
+    static func flush(_ level: VaultSyncLevel, control: (Int32) -> Int32, fsync: () -> Int32) throws -> Bool {
+        let commands: [Int32] = level == .full ? [F_FULLFSYNC] : [F_BARRIERFSYNC, F_FULLFSYNC]
+        for command in commands {
+            let code = control(command)
+            if code == 0 { return true }
+            guard isUnsupported(code) else { throw posixError(code) }
+        }
+        let code = fsync()
+        if code == 0 { return true }
+        guard isUnsupported(code) else { throw posixError(code) }
+        return false
+    }
+
+    private static func isUnsupported(_ code: Int32) -> Bool {
+        code == ENOTSUP || code == EINVAL || code == ENOTTY
+    }
+
+    private static func status(_ info: Darwin.stat) -> VaultFileStatus {
+        let kind: VaultFileStatus.Kind = switch info.st_mode & S_IFMT {
+        case S_IFREG: .regularFile
+        case S_IFDIR: .directory
+        case S_IFLNK: .symbolicLink
+        default: .other
+        }
+        return VaultFileStatus(
+            kind: kind,
+            permissions: info.st_mode & 0o7777,
+            linkCount: Int(info.st_nlink),
+            size: Int(info.st_size),
+            modified: Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec))
+        )
     }
 
     private static func open(_ url: URL, _ flags: Int32, _ permissions: mode_t = 0) throws -> Int32 {

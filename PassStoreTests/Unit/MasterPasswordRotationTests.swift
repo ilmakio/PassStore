@@ -188,24 +188,30 @@ struct MasterPasswordRotationTests {
         #expect(try Self.titles(in: container).contains("Before Import"))
     }
 
-    /// The pre-release 1.2 two-file rollback cannot be rewritten without breaking its format, so
-    /// it goes rather than staying behind under the old password.
-    @Test func aPreReleaseRollbackPairIsDiscardedByAChange() async throws {
+    /// The pre-release 1.2 two-file rollback copy is brought over to the current format and the
+    /// new password, rather than deleted: it may hold the only copy of what an import replaced.
+    @Test func aPreReleaseRollbackPairIsCarriedOverByAChange() async throws {
         let directory = Self.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let container = Self.makeContainer(directory: directory)
         container.sessionManager.createVaultSynchronously(password: Self.oldPassword)
+        _ = try container.itemRepository.saveItem(Self.draft("Before Import"))
         let fm = FileManager.default
         try fm.copyItem(at: directory.appendingPathComponent("vault.meta"), to: directory.appendingPathComponent("vault.meta.rollback"))
         try fm.copyItem(at: directory.appendingPathComponent("vault.enc"), to: directory.appendingPathComponent("vault.enc.rollback"))
+        _ = try container.itemRepository.saveItem(Self.draft("Imported"))
         #expect(container.sessionManager.rollbackCopyDate() != nil)
 
         try await container.sessionManager.changeMasterPassword(current: Self.oldPassword, to: Self.newPassword)
 
-        #expect(container.sessionManager.rollbackCopyDate() == nil)
         #expect(!fm.fileExists(atPath: directory.appendingPathComponent("vault.meta.rollback").path))
         #expect(!fm.fileExists(atPath: directory.appendingPathComponent("vault.enc.rollback").path))
         #expect(try Self.wrappedKeys(in: directory).allSatisfy { !Self.opens($0.key, with: Self.oldPassword) })
+        #expect(container.sessionManager.rollbackCopyDate() != nil)
+        try container.sessionManager.restoreRollbackCopy()
+        #expect(container.sessionManager.unlockWithPasswordSynchronously(Self.newPassword))
+        let titles = try Self.titles(in: container)
+        #expect(titles.contains("Before Import") && !titles.contains("Imported"))
     }
 
     // MARK: - The compatibility mirror
@@ -509,7 +515,7 @@ private final class RollbackRewrapFailureStore: EncryptedVaultStore {
         try base.writeRollbackCopy(settingsEnvelope: settingsEnvelope)
     }
     func rollbackCopyDate() -> Date? { base.rollbackCopyDate() }
-    func restoreRollbackCopy() throws -> RollbackSettingsPayload? { try base.restoreRollbackCopy() }
+    func loadRollbackCopy() throws -> RollbackCopy { try base.loadRollbackCopy() }
     func discardRollbackCopy() throws {
         if discardFails { throw RotationTestFailure.expected }
         try base.discardRollbackCopy()

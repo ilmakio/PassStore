@@ -2,9 +2,10 @@ import Foundation
 import Testing
 @testable import PassStore
 
-/// The same interruptions as `VaultStoreCrashTests`, driven through the session, so the store
+/// The same disturbances as `VaultStoreCrashTests`, driven through the session, so the store
 /// calls happen in the order the app really makes them and the session's own error handling runs
-/// on every injected failure. After each one, a freshly built app opens the folder.
+/// on every failure. After each one, a freshly built app opens the folder — and its unlock runs
+/// the store's housekeeping, which the checks then cover too.
 @MainActor
 struct VaultSessionCrashTests {
 
@@ -97,7 +98,16 @@ struct VaultSessionCrashTests {
 
     /// Unlocks a freshly built app on the restarted folder and returns its item titles.
     private static func reopen(_ outcome: CrashMatrix.Outcome, with password: String, in suites: Suites) -> (AppContainer, Set<String>)? {
-        let container = makeContainer(outcome.restarted, role: "reopened", in: suites)
+        reopen(outcome.restarted, outcome, with: password, in: suites)
+    }
+
+    private static func reopen(
+        _ fileSystem: SimulatedVaultFileSystem,
+        _ outcome: CustomStringConvertible,
+        with password: String,
+        in suites: Suites
+    ) -> (AppContainer, Set<String>)? {
+        let container = makeContainer(fileSystem, role: "reopened", in: suites)
         guard container.sessionManager.unlockWithPasswordSynchronously(password) else {
             Issue.record("\(outcome): unlocking with the password the package holds failed: \(container.sessionManager.lastErrorMessage ?? "")")
             return nil
@@ -136,6 +146,30 @@ struct VaultSessionCrashTests {
         return fileSystem.snapshot
     }
 
+    // MARK: - Creating the vault
+
+    @Test func everyStepOfCreatingAVaultLeavesNoVaultOrOneThatOpens() async throws {
+        let suites = Suites()
+        defer { suites.removeAll() }
+
+        try await CrashMatrix.run(from: SimulatedVaultFileSystem().snapshot) { fileSystem in
+            let container = Self.makeContainer(fileSystem, role: "live", in: suites)
+            container.sessionManager.createVaultSynchronously(password: Self.oldPassword)
+            if container.sessionManager.lockState != .unlocked {
+                throw SimulatedVaultFileSystem.Fault.injected
+            }
+        } verify: { outcome in
+            let store = FileEncryptedVaultStore(fileSystem: outcome.restarted, baseDirectory: Self.folder, managedDirectory: Self.folder)
+            if !outcome.wasDisturbed { #expect(store.hasVault()) }
+            guard store.hasVault() else { return }
+            guard Self.packagePassword(outcome) == Self.oldPassword else {
+                Issue.record("\(outcome): a vault was left that does not open with its password")
+                return
+            }
+            _ = Self.reopen(outcome, with: Self.oldPassword, in: suites)
+        }
+    }
+
     // MARK: - Master password change
 
     @Test func everyStepOfAPasswordChangeLeavesAVaultThatOpensWithExactlyOnePassword() async throws {
@@ -158,14 +192,16 @@ struct VaultSessionCrashTests {
             }
         } verify: { outcome in
             guard let password = Self.packagePassword(outcome) else { return }
-            if !outcome.wasInterrupted { #expect(password == Self.newPassword, "\(outcome)") }
+            if !outcome.wasDisturbed { #expect(password == Self.newPassword, "\(outcome)") }
             if outcome.reportedFailure, !(outcome.error is LockedAfterFailedRepair) {
                 #expect(password == Self.oldPassword, "\(outcome): the change reported failure but took effect")
             }
 
-            // Once the package holds the new password, nothing in the folder opens with the old one.
+            // Once the package holds the new password, no vault file opens with the old one; only
+            // the rollback copy's prepared original, a temporary file, may until it is removed.
             if password == Self.newPassword {
-                for entry in (try? VaultFolderInspection.wrappedKeys(in: Self.folder, of: outcome.restarted)) ?? [] {
+                for entry in (try? VaultFolderInspection.wrappedKeys(in: Self.folder, of: outcome.restarted)) ?? []
+                where !entry.file.hasPrefix(".vault.rollback.") {
                     #expect(!Self.opens(entry.key, with: Self.oldPassword), "\(outcome): \(entry.file) still opens with the old password")
                 }
             }
@@ -173,13 +209,16 @@ struct VaultSessionCrashTests {
             guard let (container, titles) = Self.reopen(outcome, with: password, in: suites) else { return }
             #expect(titles.isSuperset(of: ["Before Import", "Imported"]), "\(outcome): lost items, found \(titles)")
 
-            // The undo of the import survived and still restores to the state before it. A copy
-            // that fails to be rewritten is discarded on purpose — a lost undo is the lesser harm
-            // than a copy under the retired password — so only a crash must keep it.
-            if outcome.mode != .failure {
-                #expect(container.sessionManager.rollbackCopyDate() != nil, "\(outcome): the rollback copy is gone")
+            // After the unlock's housekeeping, every file opens with that password only.
+            let afterUnlock = (try? VaultFolderInspection.wrappedKeys(in: Self.folder, of: outcome.restarted)) ?? []
+            for entry in afterUnlock {
+                #expect(Self.opens(entry.key, with: password), "\(outcome): after unlocking, \(entry.file) does not open with the password in use")
             }
-            guard container.sessionManager.rollbackCopyDate() != nil else { return }
+            let leftovers = outcome.restarted.files(in: Self.folder).keys.filter { $0.hasSuffix(".tmp") }
+            #expect(leftovers.isEmpty, "\(outcome): temporary files left after unlocking: \(leftovers.sorted())")
+
+            // The undo of the import survived and still restores to the state before it.
+            #expect(container.sessionManager.rollbackCopyDate() != nil, "\(outcome): the rollback copy is gone")
             do {
                 try container.sessionManager.restoreRollbackCopy()
             } catch {
@@ -190,6 +229,24 @@ struct VaultSessionCrashTests {
             let restored = (try? Self.titles(in: container)) ?? []
             #expect(restored.contains("Before Import") && !restored.contains("Imported"), "\(outcome): restored \(restored)")
         }
+    }
+
+    /// The case that used to lose the undo copy: the disk is full, and deleting files frees
+    /// nothing (local snapshots). The change is refused before anything is touched, and says why.
+    @Test func aPasswordChangeOnAFullDiskChangesNothingAndSaysWhy() async throws {
+        let suites = Suites()
+        defer { suites.removeAll() }
+        let initial = try Self.folderAfterAnImport(in: suites)
+        let before = SimulatedVaultFileSystem(initial).files(in: Self.folder)
+
+        let fileSystem = SimulatedVaultFileSystem(initial, interruption: .diskFull(fromStep: 0))
+        let container = Self.makeContainer(fileSystem, role: "live", in: suites)
+        #expect(container.sessionManager.unlockWithPasswordSynchronously(Self.oldPassword))
+        await #expect(throws: VaultCryptoError.rollbackCopyBlocksPasswordChange) {
+            try await container.sessionManager.changeMasterPassword(current: Self.oldPassword, to: Self.newPassword)
+        }
+        #expect(container.sessionManager.lockState == .unlocked)
+        #expect(fileSystem.files(in: Self.folder) == before)
     }
 
     // MARK: - Restoring the rollback copy
@@ -211,7 +268,7 @@ struct VaultSessionCrashTests {
             guard let (container, titles) = Self.reopen(outcome, with: password, in: suites) else { return }
             #expect(titles.contains("Before Import"), "\(outcome): lost items, found \(titles)")
             let restored = !titles.contains("Imported")
-            if !outcome.wasInterrupted { #expect(restored, "\(outcome)") }
+            if !outcome.wasDisturbed { #expect(restored, "\(outcome)") }
             // Until the import is undone, the way to undo it is still there.
             if !restored {
                 #expect(container.sessionManager.rollbackCopyDate() != nil, "\(outcome): the import stayed and its undo is gone")
@@ -243,4 +300,94 @@ struct VaultSessionCrashTests {
             #expect(titles.contains("Before Import"), "\(outcome): lost items, found \(titles)")
         }
     }
+
+    /// One changed character, or a copy that belongs to another vault (files swapped in a synced
+    /// folder): the copy does not decrypt with this vault's key, so nothing may be written.
+    @Test(arguments: ["damaged", "foreign"])
+    func aRollbackCopyThatDoesNotDecryptChangesNothing(_ kind: String) async throws {
+        let suites = Suites()
+        defer { suites.removeAll() }
+        let fileSystem = SimulatedVaultFileSystem(try Self.folderAfterAnImport(in: suites))
+        let rollbackURL = Self.folder.appendingPathComponent("vault.rollback")
+        let unusable: Data
+        if kind == "damaged" {
+            let original = try #require(fileSystem.files(in: Self.folder)["vault.rollback"])
+            var json = try #require(try JSONSerialization.jsonObject(with: original) as? [String: Any])
+            var envelope = try #require(json["envelope"] as? [String: Any])
+            var ciphertext = Array(try #require(envelope["ciphertext"] as? String))
+            ciphertext[ciphertext.count / 2] = ciphertext[ciphertext.count / 2] == "A" ? "B" : "A"
+            envelope["ciphertext"] = String(ciphertext)
+            json["envelope"] = envelope
+            unusable = try JSONSerialization.data(withJSONObject: json)
+        } else {
+            let other = SimulatedVaultFileSystem()
+            let otherContainer = Self.makeContainer(other, role: "other", in: suites)
+            otherContainer.sessionManager.createVaultSynchronously(password: Self.oldPassword)
+            _ = try otherContainer.itemRepository.saveItem(Self.draft("Someone Else's"))
+            try otherContainer.sessionManager.writeRollbackCopy()
+            unusable = try #require(other.files(in: Self.folder)["vault.rollback"])
+        }
+        fileSystem.seed(unusable, at: rollbackURL)
+        let container = Self.makeContainer(fileSystem, role: "live", in: suites)
+        #expect(container.sessionManager.unlockWithPasswordSynchronously(Self.oldPassword))
+        let before = fileSystem.files(in: Self.folder)
+        let stepsBefore = fileSystem.steps.count
+
+        #expect(throws: VaultCryptoError.rollbackCopyUnusable) {
+            try container.sessionManager.restoreRollbackCopy()
+        }
+        #expect(fileSystem.steps.count == stepsBefore, "restoring wrote something: \(fileSystem.steps.dropFirst(stepsBefore))")
+        #expect(fileSystem.files(in: Self.folder) == before)
+        #expect(container.sessionManager.lockState == .unlocked)
+        #expect(try Self.titles(in: container).isSuperset(of: ["Before Import", "Imported"]))
+    }
+
+    // MARK: - Locking
+
+    /// A lock — on sleep or screen lock too — must not keep the key in memory while a slow
+    /// volume finishes the write it still owes. That write is encrypted first and performed after
+    /// the plaintext and the key are gone.
+    @Test func theWriteOwedAtLockHappensAfterThePlaintextIsGone() throws {
+        let suites = Suites()
+        defer { suites.removeAll() }
+        let store = WatchingStore()
+        let container = AppContainer(
+            inMemory: true,
+            defaults: UserDefaults(suiteName: suites.name("lock"))!,
+            keyStore: InMemoryVaultKeyStore(isBiometricHardwareAvailable: false),
+            encryptedVaultStore: store
+        )
+        container.sessionManager.createVaultSynchronously(password: Self.oldPassword)
+        let item = try container.itemRepository.saveItem(Self.draft("Touched"))
+        store.onSave = { [weak container] in store.unlockedDuringSave.append(container?.memoryStore.isUnlocked ?? true) }
+
+        try container.itemRepository.recordItemAccess(item)
+        container.sessionManager.lock()
+
+        #expect(store.unlockedDuringSave == [false])
+        #expect(container.sessionManager.unlockWithPasswordSynchronously(Self.oldPassword))
+        #expect(try container.itemRepository.fetchAll(includeArchived: true).first?.lastAccessedAt != nil)
+    }
+}
+
+@MainActor
+private final class WatchingStore: EncryptedVaultStore {
+    private let base = InMemoryEncryptedVaultStore()
+    var onSave: (() -> Void)?
+    var unlockedDuringSave: [Bool] = []
+
+    func hasVault() -> Bool { base.hasVault() }
+    func loadMetadata() throws -> VaultMetadata { try base.loadMetadata() }
+    func loadEnvelope() throws -> VaultEnvelope { try base.loadEnvelope() }
+    func save(metadata: VaultMetadata, envelope: VaultEnvelope) throws {
+        onSave?()
+        try base.save(metadata: metadata, envelope: envelope)
+    }
+    func resetSecureVault() throws { try base.resetSecureVault() }
+    func resetLegacyArtifacts() throws { try base.resetLegacyArtifacts() }
+    func writeRollbackCopy(settingsEnvelope: VaultEnvelope) throws { try base.writeRollbackCopy(settingsEnvelope: settingsEnvelope) }
+    func rollbackCopyDate() -> Date? { base.rollbackCopyDate() }
+    func loadRollbackCopy() throws -> RollbackCopy { try base.loadRollbackCopy() }
+    func discardRollbackCopy() throws { try base.discardRollbackCopy() }
+    func rewrapRollbackCopy(with wrappedVaultKey: WrappedVaultKey) throws { try base.rewrapRollbackCopy(with: wrappedVaultKey) }
 }

@@ -2,45 +2,53 @@ import Darwin
 import Foundation
 @testable import PassStore
 
-/// An in-memory `VaultFileSystem` that can be interrupted after any step.
+/// An in-memory `VaultFileSystem` that can be interrupted after any step, or made to fail.
 ///
-/// Every mutating call is one numbered, named step. A run can be stopped in three ways:
+/// Every mutating call is one numbered, named step. A run can be disturbed in these ways:
 ///
 /// - **process death** after step *i*: step *i* happens, nothing after it does. Everything the
-///   kernel had accepted stays, synced or not.
-/// - **power loss** after step *i*: as above, and then everything that was never flushed is
-///   lost. File contents survive only as of their last `synchronizeFile`; directory entries
-///   (files renamed in or removed, directories created) only as of the last
-///   `synchronizeDirectory` of the directory holding them. A file whose name survived but whose
-///   contents never reached the disk comes back empty.
-/// - **failure** at step *i*: step *i* throws without doing anything and the run carries on, so
-///   the caller's own error handling is exercised.
+///   kernel had accepted stays, flushed or not.
+/// - **power loss** after step *i*: as above, then everything that had not reached the medium
+///   may be lost — see "Durability" below. There is usually more than one possible outcome, and
+///   `restartedStates` lists all of them.
+/// - **a failure** at step *i*, once (`.failure`), or for good from step *i* on: a full disk
+///   (`.diskFull`: creating and writing files fails with `ENOSPC`, renames and removals still
+///   work), a dying device (`.ioError`: every mutating step fails with `EIO`), or a volume whose
+///   directory flushes fail (`.directoryFlushFailure`). The run carries on, so the caller's own
+///   error handling is exercised.
 ///
-/// After an interruption, `restartedState` is what a relaunched process finds; build a fresh
-/// file system from it and open the folder with a fresh store.
+/// After a disturbance, `restartedStates` is what a relaunched process can find; build a fresh
+/// file system from each and open the folder with a fresh store. A state restarted after a
+/// process death keeps what was not yet durable, so a later power cut — a second crash during
+/// recovery — can still lose it.
 ///
-/// The model is deliberately pessimistic about what survives a power cut and does not try to be
-/// more precise than that: a flush of a file does not make its name durable, and a directory flush
-/// covers that directory's own entries only. It does not model torn writes inside one file.
-@MainActor
-final class SimulatedVaultFileSystem: VaultFileSystem {
+/// **Durability.** File contents reach the medium only when the file is flushed
+/// (`synchronize`, at either level); writes after that are not durable until the next flush.
+/// Each file flush also acts as a barrier: everything issued before it reaches the medium before
+/// anything issued after it. Directory operations (create, rename, remove) are otherwise in no
+/// guaranteed order. A full flush of a directory makes everything issued before it durable. So
+/// after a power cut, the possible states are: every barrier-separated group of operations up to
+/// some point complete, any subset of the next group, nothing later. This is the documented
+/// meaning of `F_BARRIERFSYNC`/`F_FULLFSYNC`; it does not model torn writes inside one file, or a
+/// journal-less file system damaging a directory mid-update.
+final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
 
     // MARK: - Steps
 
-    enum StepKind: String, CaseIterable {
+    enum StepKind: String, CaseIterable, Sendable {
         case createDirectory, setPermissions, createFile, write, synchronizeFile
         case rename, renameExclusively, synchronizeDirectory, remove
     }
 
     /// One mutating call, as recorded in a run. Temporary file names are reduced to
     /// `.vault.package.*.tmp`, so the same operation records the same steps every time.
-    struct Step: Hashable, CustomStringConvertible {
+    struct Step: Hashable, CustomStringConvertible, Sendable {
         let index: Int
         let kind: StepKind
         let path: String
         let destination: String?
 
-        /// `rename .vault.package.*.tmp → vault.package`
+        /// `rename vault/.vault.package.*.tmp → vault/vault.package`
         var name: String {
             let source = Self.displayName(path)
             if let destination { return "\(kind.rawValue) \(source) → \(Self.displayName(destination))" }
@@ -49,7 +57,7 @@ final class SimulatedVaultFileSystem: VaultFileSystem {
 
         var description: String { "#\(index) \(name)" }
 
-        private static func displayName(_ path: String) -> String {
+        static func displayName(_ path: String) -> String {
             let url = URL(fileURLWithPath: path)
             let folder = url.deletingLastPathComponent().lastPathComponent
             var name = url.lastPathComponent
@@ -63,10 +71,13 @@ final class SimulatedVaultFileSystem: VaultFileSystem {
         }
     }
 
-    enum Interruption: Equatable {
+    enum Interruption: Equatable, Sendable {
         case processDeath(afterStep: Int)
         case powerLoss(afterStep: Int)
         case failure(atStep: Int)
+        case diskFull(fromStep: Int)
+        case ioError(fromStep: Int)
+        case directoryFlushFailure(fromStep: Int)
     }
 
     enum Fault: Error, Equatable {
@@ -76,303 +87,425 @@ final class SimulatedVaultFileSystem: VaultFileSystem {
         case processGone
     }
 
-    private(set) var steps: [Step] = []
-    let interruption: Interruption?
-    private(set) var hasCrashed = false
-
     // MARK: - State
 
-    fileprivate final class Inode {
+    fileprivate struct Inode: Equatable {
         var contents: Data
-        /// Contents as of the last flush; nil if the file was never flushed.
-        var durableContents: Data?
         var permissions: mode_t
         var modified: Date
+    }
 
-        init(contents: Data, durableContents: Data?, permissions: mode_t, modified: Date) {
-            self.contents = contents
-            self.durableContents = durableContents
-            self.permissions = permissions
-            self.modified = modified
+    fileprivate struct Directory: Equatable {
+        var permissions: mode_t
+        var entries: [String: Int] = [:]
+    }
+
+    /// One complete file system: what is live, or what is on the medium.
+    fileprivate struct Volume: Equatable {
+        var directories: [String: Directory] = ["/": Directory(permissions: 0o755)]
+        var inodes: [Int: Inode] = [:]
+
+        func inodeID(at path: String) -> Int? {
+            directories[parent(of: path)]?.entries[name(of: path)]
+        }
+
+        func linkCount(of id: Int) -> Int {
+            directories.values.reduce(0) { $0 + $1.entries.values.filter { $0 == id }.count }
+        }
+
+        /// Applies a recorded operation; an operation whose preconditions no longer hold (its
+        /// file was never created on this medium, say) is skipped, as it would be on disk.
+        mutating func apply(_ operation: Operation) {
+            switch operation {
+            case let .createDirectory(path, permissions):
+                var missing: [String] = []
+                var cursor = path
+                while directories[cursor] == nil {
+                    missing.append(cursor)
+                    cursor = parent(of: cursor)
+                }
+                for created in missing.reversed() { directories[created] = Directory(permissions: permissions) }
+            case let .createFile(path, id, permissions, modified):
+                guard directories[parent(of: path)] != nil, inodeID(at: path) == nil else { return }
+                inodes[id] = Inode(contents: Data(), permissions: permissions, modified: modified)
+                directories[parent(of: path)]!.entries[name(of: path)] = id
+            case let .contents(id, data, modified):
+                guard inodes[id] != nil else { return }
+                inodes[id]!.contents = data
+                inodes[id]!.modified = modified
+            case let .rename(source, destination):
+                guard let id = inodeID(at: source), directories[parent(of: destination)] != nil,
+                      directories[destination] == nil else { return }
+                directories[parent(of: source)]!.entries[name(of: source)] = nil
+                directories[parent(of: destination)]!.entries[name(of: destination)] = id
+            case let .remove(path):
+                if directories[path] != nil {
+                    for key in directories.keys where key == path || key.hasPrefix(path + "/") {
+                        directories[key] = nil
+                    }
+                } else {
+                    directories[parent(of: path)]?.entries[name(of: path)] = nil
+                }
+            case let .setPermissions(path, permissions):
+                if directories[path] != nil {
+                    directories[path]!.permissions = permissions
+                } else if let id = inodeID(at: path) {
+                    inodes[id]!.permissions = permissions
+                }
+            case .barrier:
+                break
+            }
         }
     }
 
-    fileprivate struct Directory {
-        var entries: [String: Inode] = [:]
-        var durableEntries: [String: Inode] = [:]
-        var permissions: mode_t
-        /// False until the parent directory is flushed after this one was created.
-        var isDurable: Bool
+    fileprivate enum Operation: Equatable {
+        case createDirectory(String, mode_t)
+        case createFile(String, Int, mode_t, Date)
+        case contents(Int, Data, Date)
+        case rename(String, String)
+        case remove(String)
+        case setPermissions(String, mode_t)
+        case barrier
     }
 
     /// A frozen copy of the whole file system, from which any number of runs can start.
-    struct Snapshot {
-        fileprivate let directories: [String: Directory]
+    struct Snapshot: Sendable {
+        fileprivate let live: Volume
+        /// What is certainly on the medium.
+        fileprivate let durable: Volume
+        /// Issued since then, not yet certainly on the medium.
+        fileprivate let pending: [Operation]
+        fileprivate let nextInode: Int
     }
 
-    private var directories: [String: Directory]
+    private let lock = NSRecursiveLock()
+    private var live: Volume
+    private var durable: Volume
+    private var pending: [Operation]
+    private var nextInode: Int
+    private var stepsTaken: [Step] = []
+    private var crashed = false
+    let interruption: Interruption?
+
+    var steps: [Step] { lock.withLock { stepsTaken } }
+    var hasCrashed: Bool { lock.withLock { crashed } }
 
     init(_ snapshot: Snapshot? = nil, interruption: Interruption? = nil) {
-        self.directories = snapshot.map { Self.copy($0.directories, losingUnsyncedState: false) } ?? [:]
+        live = snapshot?.live ?? Volume()
+        durable = snapshot?.durable ?? Volume()
+        pending = snapshot?.pending ?? []
+        nextInode = snapshot?.nextInode ?? 1
         self.interruption = interruption
-        if directories["/"] == nil {
-            directories["/"] = Directory(permissions: 0o755, isDurable: true)
-        }
     }
 
-    /// What a relaunched process finds: everything after a process death, only what was flushed
-    /// after a power loss, and the live state otherwise.
-    var restartedState: Snapshot {
-        if case .powerLoss = interruption, hasCrashed {
-            return Snapshot(directories: Self.copy(directories, losingUnsyncedState: true))
-        }
-        return Snapshot(directories: Self.copy(directories, losingUnsyncedState: false))
+    /// The live state, with what is and is not yet durable.
+    var snapshot: Snapshot {
+        lock.withLock { Snapshot(live: live, durable: durable, pending: pending, nextInode: nextInode) }
     }
 
-    /// The live state, for a run that was not interrupted.
-    var snapshot: Snapshot { Snapshot(directories: Self.copy(directories, losingUnsyncedState: false)) }
+    /// What a relaunched process can find. After a power loss: every state the medium can be in
+    /// (see "Durability"). Otherwise: the live state, one entry.
+    var restartedStates: [Snapshot] {
+        if case .powerLoss = interruption, hasCrashed { return powerLossStates }
+        return [snapshot]
+    }
+
+    /// Every state the medium can be in if the power goes now.
+    var powerLossStates: [Snapshot] {
+        lock.withLock {
+            var groups: [[Operation]] = [[]]
+            for operation in pending {
+                if operation == .barrier { groups.append([]) } else { groups[groups.count - 1].append(operation) }
+            }
+            var volumes: [Volume] = []
+            var complete = durable
+            for group in groups {
+                // Any subset of this group, on top of every group before it.
+                let count = min(group.count, 12)
+                for mask in 0..<(1 << count) {
+                    var volume = complete
+                    for (index, operation) in group.prefix(count).enumerated() where mask & (1 << index) != 0 {
+                        volume.apply(operation)
+                    }
+                    if !volumes.contains(volume) { volumes.append(volume) }
+                }
+                for operation in group { complete.apply(operation) }
+            }
+            if !volumes.contains(complete) { volumes.append(complete) }
+            return volumes.map { Snapshot(live: $0, durable: $0, pending: [], nextInode: nextInode) }
+        }
+    }
 
     // MARK: - Test conveniences
 
     /// Every file in `directory` and its contents, hidden files included.
     func files(in directory: URL) -> [String: Data] {
-        (directories[Self.key(directory)]?.entries ?? [:]).mapValues(\.contents)
+        lock.withLock {
+            (live.directories[Self.key(directory)]?.entries ?? [:]).compactMapValues { live.inodes[$0]?.contents }
+        }
     }
 
     func permissions(at url: URL) -> mode_t? {
-        if let directory = directories[Self.key(url)] { return directory.permissions }
-        return inode(at: url)?.permissions
+        lock.withLock {
+            let key = Self.key(url)
+            if let directory = live.directories[key] { return directory.permissions }
+            return live.inodeID(at: key).flatMap { live.inodes[$0]?.permissions }
+        }
     }
 
     /// Puts a file in place as if it had been written and flushed long ago.
     func seed(_ data: Data, at url: URL) {
-        let parent = Self.key(url.deletingLastPathComponent())
-        if directories[parent] == nil { makeDirectories(parent, permissions: 0o700, durable: true) }
-        let inode = Inode(contents: data, durableContents: data, permissions: 0o600, modified: Date(timeIntervalSince1970: 0))
-        directories[parent]!.entries[url.lastPathComponent] = inode
-        directories[parent]!.durableEntries[url.lastPathComponent] = inode
+        lock.withLock {
+            let key = Self.key(url)
+            let id = nextInode
+            nextInode += 1
+            let operations: [Operation] = [
+                .createDirectory(parent(of: key), 0o700),
+                .remove(key),
+                .createFile(key, id, 0o600, Date(timeIntervalSince1970: 0)),
+                .contents(id, data, Date(timeIntervalSince1970: 0)),
+            ]
+            for operation in operations {
+                live.apply(operation)
+                durable.apply(operation)
+            }
+        }
     }
 
     // MARK: - Reads
 
     func fileExists(at url: URL) -> Bool {
-        guard !hasCrashed else { return false }
-        return directories[Self.key(url)] != nil || inode(at: url) != nil
+        lock.withLock {
+            guard !crashed else { return false }
+            let key = Self.key(url)
+            return live.directories[key] != nil || live.inodeID(at: key) != nil
+        }
     }
 
     func isDirectory(at url: URL) -> Bool {
-        guard !hasCrashed else { return false }
-        return directories[Self.key(url)] != nil
+        lock.withLock { !crashed && live.directories[Self.key(url)] != nil }
+    }
+
+    func linkStatus(at url: URL) -> VaultFileStatus? {
+        lock.withLock {
+            guard !crashed else { return nil }
+            let key = Self.key(url)
+            if let directory = live.directories[key] {
+                return VaultFileStatus(kind: .directory, permissions: directory.permissions, linkCount: 2, size: 0, modified: nil)
+            }
+            guard let id = live.inodeID(at: key) else { return nil }
+            return status(ofInode: id)
+        }
     }
 
     func modificationDate(at url: URL) -> Date? {
-        guard !hasCrashed else { return nil }
-        return inode(at: url)?.modified
+        linkStatus(at: url)?.modified
     }
 
     func contentsOfDirectory(at url: URL) throws -> [String] {
-        try requireAlive()
-        let key = Self.key(url)
-        guard let directory = directories[key] else { throw Self.posix(ENOENT) }
-        let subdirectories = directories.keys.filter { Self.parent(of: $0) == key && $0 != key }.map { Self.name(of: $0) }
-        return (Array(directory.entries.keys) + subdirectories).sorted()
+        try lock.withLock {
+            try requireAlive()
+            let key = Self.key(url)
+            guard let directory = live.directories[key] else { throw Self.posix(ENOENT) }
+            let subdirectories = live.directories.keys.filter { $0 != key && parent(of: $0) == key }.map(name(of:))
+            return (Array(directory.entries.keys) + subdirectories).sorted()
+        }
     }
 
     func readData(at url: URL, upToCount count: Int) throws -> Data {
-        try requireAlive()
-        guard let inode = inode(at: url) else {
-            throw Self.posix(directories[Self.key(url)] == nil ? ENOENT : EISDIR)
+        try lock.withLock {
+            try requireAlive()
+            let key = Self.key(url)
+            guard let id = live.inodeID(at: key) else {
+                throw Self.posix(live.directories[key] == nil ? ENOENT : EISDIR)
+            }
+            return live.inodes[id]!.contents.prefix(count)
         }
-        return inode.contents.prefix(count)
     }
+
+    func status(of file: VaultFileHandle) throws -> VaultFileStatus {
+        try lock.withLock {
+            try requireAlive()
+            guard live.inodes[Int(file.descriptor)] != nil else { throw Self.posix(EBADF) }
+            return status(ofInode: Int(file.descriptor))
+        }
+    }
+
+    func close(_ file: VaultFileHandle) {}
 
     // MARK: - Steps
 
     func createDirectory(at url: URL, permissions: mode_t) throws {
-        try step(.createDirectory, url)
-        let key = Self.key(url)
-        if directories[key] != nil { return finish() }
-        if inode(at: url) != nil { throw Self.posix(EEXIST) }
-        makeDirectories(key, permissions: permissions, durable: false)
-        finish()
+        try lock.withLock {
+            let key = Self.key(url)
+            try step(.createDirectory, key)
+            if live.directories[key] != nil { return finish() }
+            if live.inodeID(at: key) != nil { throw Self.posix(EEXIST) }
+            record(.createDirectory(key, permissions))
+            finish()
+        }
     }
 
     func setPermissions(_ permissions: mode_t, at url: URL) throws {
-        try step(.setPermissions, url)
-        let key = Self.key(url)
-        if directories[key] != nil {
-            directories[key]!.permissions = permissions
-        } else if let inode = inode(at: url) {
-            inode.permissions = permissions
-        } else {
-            throw Self.posix(ENOENT)
+        try lock.withLock {
+            let key = Self.key(url)
+            try step(.setPermissions, key)
+            guard live.directories[key] != nil || live.inodeID(at: key) != nil else { throw Self.posix(ENOENT) }
+            record(.setPermissions(key, permissions))
+            finish()
         }
-        finish()
     }
 
-    func createFile(at url: URL, permissions: mode_t) throws {
-        try step(.createFile, url)
-        let parent = Self.key(url.deletingLastPathComponent())
-        guard directories[parent] != nil else { throw Self.posix(ENOENT) }
-        guard !fileExists(at: url) else { throw Self.posix(EEXIST) }
-        directories[parent]!.entries[url.lastPathComponent] = Inode(
-            contents: Data(),
-            durableContents: nil,
-            permissions: permissions,
-            modified: clock
-        )
-        finish()
+    func createFile(at url: URL, permissions: mode_t) throws -> VaultFileHandle {
+        try lock.withLock {
+            let key = Self.key(url)
+            try step(.createFile, key, allocates: true)
+            guard live.directories[parent(of: key)] != nil else { throw Self.posix(ENOENT) }
+            guard live.directories[key] == nil, live.inodeID(at: key) == nil else { throw Self.posix(EEXIST) }
+            let id = nextInode
+            nextInode += 1
+            record(.createFile(key, id, permissions, clock))
+            finish()
+            return VaultFileHandle(descriptor: Int32(id), url: url)
+        }
     }
 
-    func write(_ data: Data, toFileAt url: URL) throws {
-        try step(.write, url)
-        guard let inode = inode(at: url) else { throw Self.posix(ENOENT) }
-        inode.contents = data
-        inode.modified = clock
-        finish()
+    func write(_ data: Data, to file: VaultFileHandle) throws {
+        try lock.withLock {
+            let id = Int(file.descriptor)
+            try step(.write, Self.key(file.url), allocates: true)
+            guard live.inodes[id] != nil else { throw Self.posix(EBADF) }
+            // Not recorded: unflushed writes never reach the medium in this model.
+            live.inodes[id]!.contents.append(data)
+            live.inodes[id]!.modified = clock
+            finish()
+        }
     }
 
-    func synchronizeFile(at url: URL) throws {
-        try step(.synchronizeFile, url)
-        guard let inode = inode(at: url) else { throw Self.posix(ENOENT) }
-        inode.durableContents = inode.contents
-        finish()
+    func synchronize(_ file: VaultFileHandle, _ level: VaultSyncLevel) throws {
+        try lock.withLock {
+            let id = Int(file.descriptor)
+            try step(.synchronizeFile, Self.key(file.url))
+            guard let inode = live.inodes[id] else { throw Self.posix(EBADF) }
+            pending.append(.contents(id, inode.contents, inode.modified))
+            pending.append(.barrier)
+            finish()
+        }
     }
 
     func rename(_ source: URL, to destination: URL) throws {
-        try step(.rename, source, destination)
-        try move(source, to: destination)
-        finish()
+        try lock.withLock {
+            try step(.rename, Self.key(source), Self.key(destination))
+            try move(Self.key(source), to: Self.key(destination))
+            finish()
+        }
     }
 
     func renameExclusively(_ source: URL, to destination: URL) throws {
-        try step(.renameExclusively, source, destination)
-        guard !fileExists(at: destination) else { throw Self.posix(EEXIST) }
-        try move(source, to: destination)
-        finish()
+        try lock.withLock {
+            let target = Self.key(destination)
+            try step(.renameExclusively, Self.key(source), target)
+            guard live.directories[target] == nil, live.inodeID(at: target) == nil else { throw Self.posix(EEXIST) }
+            try move(Self.key(source), to: target)
+            finish()
+        }
     }
 
-    func synchronizeDirectory(at url: URL) throws {
-        try step(.synchronizeDirectory, url)
-        let key = Self.key(url)
-        guard directories[key] != nil else { throw Self.posix(ENOENT) }
-        directories[key]!.durableEntries = directories[key]!.entries
-        for child in directories.keys where Self.parent(of: child) == key && child != key {
-            directories[child]!.isDurable = true
+    @discardableResult
+    func synchronizeDirectory(at url: URL, _ level: VaultSyncLevel) throws -> Bool {
+        try lock.withLock {
+            let key = Self.key(url)
+            try step(.synchronizeDirectory, key, flushesDirectory: true)
+            guard live.directories[key] != nil else { throw Self.posix(ENOENT) }
+            switch level {
+            case .barrier:
+                pending.append(.barrier)
+            case .full:
+                for operation in pending { durable.apply(operation) }
+                pending = []
+            }
+            finish()
+            return true
         }
-        finish()
     }
 
     func removeItem(at url: URL) throws {
-        try step(.remove, url)
-        let key = Self.key(url)
-        if directories[key] != nil {
-            for path in directories.keys where path == key || path.hasPrefix(key + "/") {
-                directories[path] = nil
-            }
-        } else {
-            let parent = Self.key(url.deletingLastPathComponent())
-            guard directories[parent]?.entries[url.lastPathComponent] != nil else { throw Self.posix(ENOENT) }
-            directories[parent]!.entries[url.lastPathComponent] = nil
+        try lock.withLock {
+            let key = Self.key(url)
+            try step(.remove, key)
+            guard live.directories[key] != nil || live.inodeID(at: key) != nil else { throw Self.posix(ENOENT) }
+            record(.remove(key))
+            finish()
         }
-        finish()
     }
 
     // MARK: - Internals
 
     /// A deterministic clock: one second per step.
-    private var clock: Date { Date(timeIntervalSince1970: TimeInterval(1_000_000 + steps.count)) }
+    private var clock: Date { Date(timeIntervalSince1970: TimeInterval(1_000_000 + stepsTaken.count)) }
 
     private func requireAlive() throws {
-        if hasCrashed { throw Fault.processGone }
+        if crashed { throw Fault.processGone }
     }
 
-    private func step(_ kind: StepKind, _ url: URL, _ destination: URL? = nil) throws {
+    private func record(_ operation: Operation) {
+        live.apply(operation)
+        pending.append(operation)
+    }
+
+    private func step(
+        _ kind: StepKind,
+        _ path: String,
+        _ destination: String? = nil,
+        allocates: Bool = false,
+        flushesDirectory: Bool = false
+    ) throws {
         try requireAlive()
-        let index = steps.count
-        steps.append(Step(index: index, kind: kind, path: Self.key(url), destination: destination.map(Self.key)))
-        if interruption == .failure(atStep: index) {
+        let index = stepsTaken.count
+        stepsTaken.append(Step(index: index, kind: kind, path: path, destination: destination))
+        switch interruption {
+        case .failure(atStep: index):
             throw Fault.injected
+        case let .diskFull(fromStep) where index >= fromStep && allocates:
+            throw Self.posix(ENOSPC)
+        case let .ioError(fromStep) where index >= fromStep:
+            throw Self.posix(EIO)
+        case let .directoryFlushFailure(fromStep) where index >= fromStep && flushesDirectory:
+            throw Self.posix(EIO)
+        default:
+            break
         }
     }
 
     /// Called once a step has taken effect. Stops the simulated process if this was the step a
     /// crash targets.
     private func finish() {
-        let index = steps.count - 1
+        let index = stepsTaken.count - 1
         switch interruption {
         case let .processDeath(afterStep) where afterStep == index,
              let .powerLoss(afterStep) where afterStep == index:
-            hasCrashed = true
+            crashed = true
         default:
             break
         }
     }
 
-    private func move(_ source: URL, to destination: URL) throws {
-        let sourceParent = Self.key(source.deletingLastPathComponent())
-        let destinationParent = Self.key(destination.deletingLastPathComponent())
-        guard let inode = directories[sourceParent]?.entries[source.lastPathComponent] else {
-            throw Self.posix(ENOENT)
-        }
-        guard directories[destinationParent] != nil else { throw Self.posix(ENOENT) }
-        if directories[Self.key(destination)] != nil { throw Self.posix(EISDIR) }
-        directories[sourceParent]!.entries[source.lastPathComponent] = nil
-        directories[destinationParent]!.entries[destination.lastPathComponent] = inode
+    private func move(_ source: String, to destination: String) throws {
+        guard live.inodeID(at: source) != nil else { throw Self.posix(ENOENT) }
+        guard live.directories[parent(of: destination)] != nil else { throw Self.posix(ENOENT) }
+        if live.directories[destination] != nil { throw Self.posix(EISDIR) }
+        record(.rename(source, destination))
     }
 
-    private func inode(at url: URL) -> Inode? {
-        directories[Self.key(url.deletingLastPathComponent())]?.entries[url.lastPathComponent]
-    }
-
-    private func makeDirectories(_ key: String, permissions: mode_t, durable: Bool) {
-        var missing: [String] = []
-        var cursor = key
-        while directories[cursor] == nil {
-            missing.append(cursor)
-            cursor = Self.parent(of: cursor)
-        }
-        for path in missing.reversed() {
-            directories[path] = Directory(permissions: permissions, isDurable: durable)
-        }
-    }
-
-    private static func copy(_ source: [String: Directory], losingUnsyncedState: Bool) -> [String: Directory] {
-        var copies: [ObjectIdentifier: Inode] = [:]
-        func copied(_ inode: Inode) -> Inode {
-            if let existing = copies[ObjectIdentifier(inode)] { return existing }
-            let contents = losingUnsyncedState ? (inode.durableContents ?? Data()) : inode.contents
-            let copy = Inode(
-                contents: contents,
-                durableContents: losingUnsyncedState ? contents : inode.durableContents,
-                permissions: inode.permissions,
-                modified: inode.modified
-            )
-            copies[ObjectIdentifier(inode)] = copy
-            return copy
-        }
-        var result: [String: Directory] = [:]
-        for (path, directory) in source {
-            if losingUnsyncedState, !isDurable(path, in: source) { continue }
-            let entries = losingUnsyncedState ? directory.durableEntries : directory.entries
-            var copy = Directory(permissions: directory.permissions, isDurable: true)
-            copy.entries = entries.mapValues(copied)
-            copy.durableEntries = directory.durableEntries.mapValues(copied)
-            copy.isDurable = losingUnsyncedState ? true : directory.isDurable
-            result[path] = copy
-        }
-        return result
-    }
-
-    /// A directory survives a power cut only if it and every directory above it had been made
-    /// durable.
-    private static func isDurable(_ path: String, in directories: [String: Directory]) -> Bool {
-        var cursor = path
-        while cursor != "/" {
-            guard let directory = directories[cursor], directory.isDurable else { return false }
-            cursor = parent(of: cursor)
-        }
-        return true
+    private func status(ofInode id: Int) -> VaultFileStatus {
+        let inode = live.inodes[id]!
+        return VaultFileStatus(
+            kind: .regularFile,
+            permissions: inode.permissions,
+            linkCount: live.linkCount(of: id),
+            size: inode.contents.count,
+            modified: inode.modified
+        )
     }
 
     private static func key(_ url: URL) -> String {
@@ -380,16 +513,16 @@ final class SimulatedVaultFileSystem: VaultFileSystem {
         return path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
     }
 
-    private static func parent(of path: String) -> String {
-        let parent = (path as NSString).deletingLastPathComponent
-        return parent.isEmpty ? "/" : parent
-    }
-
-    private static func name(of path: String) -> String {
-        (path as NSString).lastPathComponent
-    }
-
     private static func posix(_ code: Int32) -> NSError {
         NSError(domain: NSPOSIXErrorDomain, code: Int(code))
     }
+}
+
+private func parent(of path: String) -> String {
+    let parent = (path as NSString).deletingLastPathComponent
+    return parent.isEmpty ? "/" : parent
+}
+
+private func name(of path: String) -> String {
+    (path as NSString).lastPathComponent
 }

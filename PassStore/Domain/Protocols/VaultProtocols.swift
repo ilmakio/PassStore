@@ -7,6 +7,13 @@ nonisolated enum RollbackSettingsPayload: Sendable {
     case legacyPlaintext(ExportedSettingsPayload)
 }
 
+/// The rollback copy as stored: still encrypted, not yet written anywhere.
+nonisolated struct RollbackCopy: Sendable {
+    let metadata: VaultMetadata
+    let envelope: VaultEnvelope
+    let settings: RollbackSettingsPayload?
+}
+
 nonisolated protocol VaultKeyStore: AnyObject, Sendable {
     var isBiometricHardwareAvailable: Bool { get }
     func saveVaultKey(_ key: Data, requireBiometrics: Bool) throws
@@ -34,18 +41,25 @@ protocol EncryptedVaultStore: AnyObject {
     func writeRollbackCopy(settingsEnvelope: VaultEnvelope) throws
     /// When the rollback copy was taken, or nil if there isn't one.
     func rollbackCopyDate() -> Date?
-    /// Puts the rollback copy back in place. Throws if there is none.
-    @discardableResult func restoreRollbackCopy() throws -> RollbackSettingsPayload?
+    /// Reads the rollback copy without writing anything. Throws if there is none. Restoring is
+    /// the session's job: it decrypts the copy first, and only then writes it as the vault.
+    func loadRollbackCopy() throws -> RollbackCopy
     func discardRollbackCopy() throws
     /// Replaces the wrapped vault key inside the rollback copy, after the master password changed,
     /// so the copy no longer opens with the previous password. The vault key itself is unchanged,
     /// so the copy's encrypted contents stay as they are. A copy in a format that cannot be
-    /// rewritten safely is discarded instead; no copy at all is a no-op. Throws if the copy could
-    /// be neither rewritten nor discarded — it is then still whole under the previous password.
+    /// rewritten safely is discarded instead (the file store converts pre-release formats rather
+    /// than discard them); no copy at all is a no-op. Throws if the copy could be neither
+    /// rewritten nor discarded — it is then still whole under the previous password.
     func rewrapRollbackCopy(with wrappedVaultKey: WrappedVaultKey) throws
+    /// Housekeeping after the vault has been opened successfully — never before, so nothing an
+    /// unopened vault might still need is touched.
+    func tidyAfterOpening()
 }
 
 extension EncryptedVaultStore {
+    func tidyAfterOpening() {}
+
     /// A store that caches nothing reads the same either way, so only the file-backed store —
     /// the one that does cache — has to say anything different.
     func loadMetadataFromStorage() throws -> VaultMetadata {

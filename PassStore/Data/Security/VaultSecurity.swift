@@ -1001,43 +1001,54 @@ final class VaultSessionManager {
 
     /// Restores the pre-operation vault and locks, so the next unlock reads the restored
     /// files rather than whatever is still in memory.
+    ///
+    /// The copy is read and decrypted before anything is written. A copy that is damaged, or
+    /// belongs to another vault, throws `rollbackCopyUnusable` and leaves the vault on disk — and
+    /// this session — exactly as they are.
     func restoreRollbackCopy() throws {
         guard let activeVaultKey else { throw VaultCryptoError.vaultLocked }
+        let copy = try vaultStore.loadRollbackCopy()
+        guard copy.metadata.version == 1, copy.envelope.version == 1 else {
+            throw VaultCryptoError.unsupportedVaultVersion
+        }
+        var restoredSnapshot: VaultSnapshot
+        let restoredSettings: ExportedSettingsPayload?
+        do {
+            restoredSnapshot = try cryptoService.decryptVault(copy.envelope, using: activeVaultKey)
+            switch copy.settings {
+            case let .encrypted(envelope):
+                var data = try cryptoService.decryptEnvelopePayload(envelope, using: activeVaultKey)
+                defer { Self.overwrite(&data) }
+                restoredSettings = try JSONDecoder().decode(ExportedSettingsPayload.self, from: data)
+            case let .legacyPlaintext(legacyPayload):
+                restoredSettings = legacyPayload
+            case nil:
+                restoredSettings = nil
+            }
+        } catch {
+            throw VaultCryptoError.rollbackCopyUnusable
+        }
+
         defer {
             // The live graph still represents the imported vault. It must never be flushed
             // over the restored package while the deferred lock tears plaintext down.
             memoryStore.discardPendingPersist()
             lock()
         }
-        let restoredSettings = try vaultStore.restoreRollbackCopy()
-
         // Import can change the biometric preference and therefore the Keychain. Reconcile
         // it against the restored metadata without persisting the still-imported memory store.
         if let restoredSettings {
-            let payload: ExportedSettingsPayload
-            switch restoredSettings {
-            case let .encrypted(envelope):
-                var data = try cryptoService.decryptEnvelopePayload(envelope, using: activeVaultKey)
-                defer { Self.overwrite(&data) }
-                payload = try JSONDecoder().decode(ExportedSettingsPayload.self, from: data)
-            case let .legacyPlaintext(legacyPayload):
-                payload = legacyPayload
-            }
-            settings.applySettings(from: payload)
+            settings.applySettings(from: restoredSettings)
         }
-        var restoredMetadata = try vaultStore.loadMetadata()
-        guard restoredMetadata.version == 1 else { throw VaultCryptoError.unsupportedVaultVersion }
         // The copy is undone content, not an undone password. A copy taken before a master
         // password change (by a build that did not rewrap it) still carries the key wrapped under
-        // the old password; the session's wrapper opens the same vault key, and the restored
-        // envelope is only written back after it has been decrypted with that key below.
+        // the old password; the session's wrapper opens the same vault key, which has just
+        // decrypted the copy above.
+        var restoredMetadata = copy.metadata
         if let currentWrappedKey = metadata?.wrappedVaultKey {
             restoredMetadata.wrappedVaultKey = currentWrappedKey
         }
         let biometricWarning = syncBiometricState(using: activeVaultKey, metadata: &restoredMetadata)
-        let restoredEnvelope = try vaultStore.loadEnvelope()
-        guard restoredEnvelope.version == 1 else { throw VaultCryptoError.unsupportedVaultVersion }
-        var restoredSnapshot = try cryptoService.decryptVault(restoredEnvelope, using: activeVaultKey)
         restoredSnapshot.privateSidebarTagsOrder = settings.sidebarTagsOrder
         restoredSnapshot.privateSidebarEnvironmentsOrder = settings.sidebarEnvironmentsOrder
         let securedEnvelope = try cryptoService.encryptVault(restoredSnapshot, using: activeVaultKey)
@@ -1247,7 +1258,10 @@ final class VaultSessionManager {
             memoryStore.masterPasswordHistory = previousHistory
             self.metadata = previousMetadata
             var recoveryFailures: [String] = []
-            if let previousMetadata {
+            // That error is raised before anything is written, so there is nothing to repair —
+            // and on a full disk the repair write would fail and lock the vault for nothing.
+            let changedNothing = (operationError as? VaultCryptoError) == .rollbackCopyBlocksPasswordChange
+            if let previousMetadata, !changedNothing {
                 do {
                     let previousEnvelope = try cryptoService.encryptVault(
                         currentSnapshotIncludingPrivateSettings(),
@@ -1382,10 +1396,11 @@ final class VaultSessionManager {
             textView.undoManager?.removeAllActions()
             window.makeFirstResponder(nil)
         }
-        // Persist coalesced last-access timestamps while the encryption key and metadata are
-        // still available. Clearing them first made every immediate lock silently lose this
-        // final write.
-        memoryStore.flushPendingPersist()
+        // Coalesced last-access timestamps are still owed a write. Encrypt it while the key is
+        // here (clearing first made every immediate lock silently lose it), but write it only once
+        // the key and the plaintext are gone: on a slow volume the write can take a long time, and
+        // a lock — on sleep or screen lock as well — must not keep the key in memory meanwhile.
+        let pendingWrite = memoryStore.takePendingPersist() ? try? prepareSave() : nil
         // Overwrite key bytes before releasing the reference so the material
         // doesn't linger in freed memory pages.
         if activeVaultKey != nil {
@@ -1396,12 +1411,16 @@ final class VaultSessionManager {
         }
         activeVaultKey = nil
         metadata = nil
+        memoryStore.clear()
+        settings.securelyClearPrivateSidebarOrders()
+        // Only ciphertext and the wrapped key are left for this write.
+        if let pendingWrite, (try? writeVault(metadata: pendingWrite.metadata, envelope: pendingWrite.envelope)) != nil {
+            settings.removePersistedPrivateSidebarOrders()
+        }
         // Forget which version was held. The next unlock adopts whatever is on disk then — without
         // this, unlocking a vault a sync client had rolled back would look like a conflict.
         loadedWriteCounter = 0
         hasForeignChange = false
-        memoryStore.clear()
-        settings.securelyClearPrivateSidebarOrders()
         // The failed-attempt penalty is deliberately left alone: a successful unlock clears
         // it, and locking must not become a way to shrug one off.
         // Do not immediately offer to undo what was just asked for.
@@ -1539,18 +1558,21 @@ final class VaultSessionManager {
     }
 
     func saveCurrentVault(metadataOverride: VaultMetadata? = nil) throws {
-        guard let activeVaultKey else { throw VaultCryptoError.vaultLocked }
-        let metadata = metadataOverride ?? self.metadata
-        guard var metadata else { throw VaultCryptoError.metadataMissing }
-        metadata.updatedAt = .now
-        let snapshot = currentSnapshotIncludingPrivateSettings()
-        let envelope = try cryptoService.encryptVault(snapshot, using: activeVaultKey)
-        metadata = try writeVault(metadata: metadata, envelope: envelope)
-        self.metadata = metadata
+        let prepared = try prepareSave(metadataOverride: metadataOverride)
+        self.metadata = try writeVault(metadata: prepared.metadata, envelope: prepared.envelope)
         // Early 1.2 builds wrote user-defined tag/environment labels to UserDefaults. Once
         // any encrypted save succeeds, the migrated values are durable and the plaintext
         // compatibility copy should not remain until a later lock/unlock cycle.
         settings.removePersistedPrivateSidebarOrders()
+    }
+
+    /// The metadata and ciphertext a save would write: everything that needs the key.
+    private func prepareSave(metadataOverride: VaultMetadata? = nil) throws -> (metadata: VaultMetadata, envelope: VaultEnvelope) {
+        guard let activeVaultKey else { throw VaultCryptoError.vaultLocked }
+        guard var metadata = metadataOverride ?? self.metadata else { throw VaultCryptoError.metadataMissing }
+        metadata.updatedAt = .now
+        let envelope = try cryptoService.encryptVault(currentSnapshotIncludingPrivateSettings(), using: activeVaultKey)
+        return (metadata, envelope)
     }
 
     private func currentSnapshotIncludingPrivateSettings() -> VaultSnapshot {
@@ -1581,6 +1603,7 @@ final class VaultSessionManager {
         lockState = .unlocked
         touchInteraction()
         refreshBiometricAvailability()
+        vaultStore.tidyAfterOpening()
         guard needsPrivateMetadataMigration else {
             settings.removePersistedPrivateSidebarOrders()
             return nil

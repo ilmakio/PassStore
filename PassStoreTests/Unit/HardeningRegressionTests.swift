@@ -1423,7 +1423,7 @@ private final class RejectingRollbackStore: EncryptedVaultStore {
     func resetLegacyArtifacts() throws { try base.resetLegacyArtifacts() }
     func writeRollbackCopy(settingsEnvelope: VaultEnvelope) throws { throw HardeningTestFailure.rollbackUnavailable }
     func rollbackCopyDate() -> Date? { nil }
-    func restoreRollbackCopy() throws -> RollbackSettingsPayload? { throw HardeningTestFailure.rollbackUnavailable }
+    func loadRollbackCopy() throws -> RollbackCopy { throw HardeningTestFailure.rollbackUnavailable }
     func discardRollbackCopy() throws { throw HardeningTestFailure.rollbackUnavailable }
     func rewrapRollbackCopy(with wrappedVaultKey: WrappedVaultKey) throws {}
 }
@@ -1446,7 +1446,7 @@ private final class ToggleSaveStore: EncryptedVaultStore {
         try base.writeRollbackCopy(settingsEnvelope: settingsEnvelope)
     }
     func rollbackCopyDate() -> Date? { base.rollbackCopyDate() }
-    func restoreRollbackCopy() throws -> RollbackSettingsPayload? { try base.restoreRollbackCopy() }
+    func loadRollbackCopy() throws -> RollbackCopy { try base.loadRollbackCopy() }
     func discardRollbackCopy() throws { try base.discardRollbackCopy() }
     func rewrapRollbackCopy(with wrappedVaultKey: WrappedVaultKey) throws {
         try base.rewrapRollbackCopy(with: wrappedVaultKey)
@@ -1482,7 +1482,7 @@ private final class OneShotSaveFailureStore: EncryptedVaultStore {
         try base.writeRollbackCopy(settingsEnvelope: settingsEnvelope)
     }
     func rollbackCopyDate() -> Date? { base.rollbackCopyDate() }
-    func restoreRollbackCopy() throws -> RollbackSettingsPayload? { try base.restoreRollbackCopy() }
+    func loadRollbackCopy() throws -> RollbackCopy { try base.loadRollbackCopy() }
     func discardRollbackCopy() throws { try base.discardRollbackCopy() }
     func rewrapRollbackCopy(with wrappedVaultKey: WrappedVaultKey) throws {
         try base.rewrapRollbackCopy(with: wrappedVaultKey)

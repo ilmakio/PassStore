@@ -16,46 +16,65 @@ struct SimulatedVaultFileSystemTests {
         return fileSystem.snapshot
     }
 
+    private static func packages(after fileSystem: SimulatedVaultFileSystem) -> Set<Data?> {
+        Set(fileSystem.restartedStates.map { SimulatedVaultFileSystem($0).files(in: folder)["vault.package"] })
+    }
+
     /// Writes without flushing the file before its rename — the bug the model has to catch.
     private static func unflushedReplace(_ fileSystem: SimulatedVaultFileSystem) throws {
-        try fileSystem.createFile(at: temporary, permissions: 0o600)
-        try fileSystem.write(Data("new".utf8), toFileAt: temporary)
+        let file = try fileSystem.createFile(at: temporary, permissions: 0o600)
+        try fileSystem.write(Data("new".utf8), to: file)
+        fileSystem.close(file)
         try fileSystem.rename(temporary, to: target)
-        try fileSystem.synchronizeDirectory(at: folder)
+        try fileSystem.synchronizeDirectory(at: folder, .full)
     }
 
     @Test func aPowerCutLosesContentsThatWereNeverFlushed() throws {
         let fileSystem = SimulatedVaultFileSystem(Self.seeded(), interruption: .powerLoss(afterStep: 3))
         try Self.unflushedReplace(fileSystem)
-        let restarted = SimulatedVaultFileSystem(fileSystem.restartedState)
         // The name made it to disk, the contents did not.
-        #expect(restarted.files(in: Self.folder)["vault.package"] == Data())
+        #expect(Self.packages(after: fileSystem) == [Data()])
     }
 
-    @Test func aPowerCutUndoesARenameThatWasNeverFlushed() throws {
+    @Test func aPowerCutCanUndoARenameThatWasNeverFlushed() throws {
         let fileSystem = SimulatedVaultFileSystem(Self.seeded(), interruption: .powerLoss(afterStep: 3))
-        try fileSystem.createFile(at: Self.temporary, permissions: 0o600)
-        try fileSystem.write(Data("new".utf8), toFileAt: Self.temporary)
-        try fileSystem.synchronizeFile(at: Self.temporary)
-        try fileSystem.rename(Self.temporary, to: Self.target)
-        let restarted = SimulatedVaultFileSystem(fileSystem.restartedState)
-        #expect(restarted.files(in: Self.folder) == ["vault.package": Data("old".utf8)])
+        try fileSystem.writeDurably(Data("new".utf8), to: Self.target, synchronizingDirectory: false)
+        // Contents flushed with a barrier, rename not yet flushed: either file, never a broken one.
+        #expect(Self.packages(after: fileSystem) == [Data("old".utf8), Data("new".utf8)])
+    }
+
+    @Test func operationsAfterABarrierNeverReachTheDiskWithoutThoseBeforeIt() throws {
+        let fileSystem = SimulatedVaultFileSystem(Self.seeded(), interruption: .powerLoss(afterStep: 6))
+        let first = try fileSystem.createFile(at: Self.folder.appendingPathComponent("first"), permissions: 0o600)
+        try fileSystem.write(Data("1".utf8), to: first)
+        try fileSystem.synchronize(first, .barrier)
+        let second = try fileSystem.createFile(at: Self.folder.appendingPathComponent("second"), permissions: 0o600)
+        try fileSystem.write(Data("2".utf8), to: second)
+        try fileSystem.synchronize(second, .barrier)
+        try fileSystem.removeItem(at: Self.target)
+        for state in fileSystem.restartedStates {
+            let files = SimulatedVaultFileSystem(state).files(in: Self.folder)
+            if files["second"] == Data("2".utf8) { #expect(files["first"] == Data("1".utf8)) }
+            if files["vault.package"] == nil { #expect(files["second"] == Data("2".utf8)) }
+        }
+        // And the model does produce the in-between states, not only the extremes.
+        #expect(fileSystem.restartedStates.count > 2)
     }
 
     @Test func aProcessDeathKeepsWhatTheKernelAlreadyHad() throws {
         let fileSystem = SimulatedVaultFileSystem(Self.seeded(), interruption: .processDeath(afterStep: 2))
         #expect(throws: SimulatedVaultFileSystem.Fault.processGone) { try Self.unflushedReplace(fileSystem) }
-        let restarted = SimulatedVaultFileSystem(fileSystem.restartedState)
-        #expect(restarted.files(in: Self.folder) == ["vault.package": Data("new".utf8)])
-        // Still unflushed after the restart: a later power cut puts the old file back.
-        let later = SimulatedVaultFileSystem(fileSystem.restartedState, interruption: .powerLoss(afterStep: 0))
+        let restarted = try #require(fileSystem.restartedStates.first)
+        #expect(SimulatedVaultFileSystem(restarted).files(in: Self.folder) == ["vault.package": Data("new".utf8)])
+        // Still not on the medium after the restart: a later power cut can take it back.
+        let later = SimulatedVaultFileSystem(restarted, interruption: .powerLoss(afterStep: 0))
         try later.setPermissions(0o600, at: Self.target)
-        #expect(SimulatedVaultFileSystem(later.restartedState).files(in: Self.folder) == ["vault.package": Data("old".utf8)])
+        #expect(Self.packages(after: later).contains(Data("old".utf8)))
     }
 
     @Test func nothingHappensAfterTheProcessDies() throws {
         let fileSystem = SimulatedVaultFileSystem(Self.seeded(), interruption: .processDeath(afterStep: 0))
-        try fileSystem.createFile(at: Self.temporary, permissions: 0o600)
+        _ = try fileSystem.createFile(at: Self.temporary, permissions: 0o600)
         #expect(throws: SimulatedVaultFileSystem.Fault.processGone) {
             try fileSystem.removeItem(at: Self.target)
         }
@@ -65,20 +84,28 @@ struct SimulatedVaultFileSystemTests {
     @Test func anInjectedFailureSkipsOnlyItsStep() throws {
         let fileSystem = SimulatedVaultFileSystem(Self.seeded(), interruption: .failure(atStep: 0))
         #expect(throws: SimulatedVaultFileSystem.Fault.injected) {
-            try fileSystem.createFile(at: Self.temporary, permissions: 0o600)
+            _ = try fileSystem.createFile(at: Self.temporary, permissions: 0o600)
         }
         #expect(!fileSystem.fileExists(at: Self.temporary))
-        try fileSystem.createFile(at: Self.temporary, permissions: 0o600)
+        _ = try fileSystem.createFile(at: Self.temporary, permissions: 0o600)
         #expect(fileSystem.fileExists(at: Self.temporary))
     }
 
-    @Test func aDirectoryCreatedButNeverFlushedIntoItsParentVanishes() throws {
-        let fileSystem = SimulatedVaultFileSystem(nil, interruption: .powerLoss(afterStep: 5))
+    @Test func aFullDiskRefusesNewDataButStillRenamesAndRemoves() throws {
+        let fileSystem = SimulatedVaultFileSystem(Self.seeded(), interruption: .diskFull(fromStep: 0))
+        #expect(throws: (any Error).self) {
+            _ = try fileSystem.createFile(at: Self.temporary, permissions: 0o600)
+        }
+        try fileSystem.removeItem(at: Self.target)
+        #expect(fileSystem.files(in: Self.folder).isEmpty)
+    }
+
+    @Test func aDirectoryCreatedButNeverFlushedIntoItsParentCanVanish() throws {
+        let fileSystem = SimulatedVaultFileSystem(nil, interruption: .powerLoss(afterStep: 4))
         let moved = URL(fileURLWithPath: "/passstore-simulated-volume/moved", isDirectory: true)
         try fileSystem.createDirectory(at: moved, permissions: 0o700)
-        try fileSystem.writeDurably(Data("copy".utf8), to: moved.appendingPathComponent("vault.package"))
-        let restarted = SimulatedVaultFileSystem(fileSystem.restartedState)
-        #expect(!restarted.isDirectory(at: moved))
+        try fileSystem.writeDurably(Data("copy".utf8), to: moved.appendingPathComponent("vault.package"), synchronizingDirectory: false)
+        #expect(fileSystem.restartedStates.contains { !SimulatedVaultFileSystem($0).isDirectory(at: moved) })
     }
 
     @Test func theSameOperationRecordsTheSameStepsEveryTime() throws {

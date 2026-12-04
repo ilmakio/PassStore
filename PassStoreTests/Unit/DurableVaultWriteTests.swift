@@ -6,7 +6,8 @@ import Testing
 private enum DurableWriteTestFailure: Error { case expected }
 
 /// The real file system under the durable write: modes, atomic replacement, what happens when a
-/// flush fails, and the order of the calls. Every test works in its own temporary folder.
+/// flush fails, which flush errors fall back, the order of the calls, and temporary files that
+/// someone else links or swaps. Every test works in its own temporary folder.
 @MainActor
 struct DurableVaultWriteTests {
 
@@ -86,7 +87,7 @@ struct DurableVaultWriteTests {
     }
 
     /// The rename has already happened, so the write has succeeded; a folder that cannot be
-    /// flushed (some network volumes) must not turn that into a reported failure.
+    /// flushed must not turn that into a reported failure.
     @Test func aFailedFlushOfTheFolderDoesNotFailTheWrite() throws {
         let directory = try Self.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -97,10 +98,10 @@ struct DurableVaultWriteTests {
         try fileSystem.writeDurably(Data("new".utf8), to: target)
 
         #expect(try Data(contentsOf: target) == Data("new".utf8))
-        #expect(fileSystem.calls.last == "synchronizeDirectory \(directory.lastPathComponent)")
+        #expect(fileSystem.calls.last == "synchronizeDirectory \(directory.lastPathComponent) full")
     }
 
-    @Test func flushesTheFileBeforeTheRenameAndTheFolderAfterIt() throws {
+    @Test func flushesTheFileWithABarrierBeforeTheRenameAndTheFolderFullyAfterIt() throws {
         let directory = try Self.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let fileSystem = RecordingFileSystem()
@@ -110,9 +111,9 @@ struct DurableVaultWriteTests {
         #expect(fileSystem.calls == [
             "createFile .vault.package.*.tmp",
             "write .vault.package.*.tmp",
-            "synchronizeFile .vault.package.*.tmp",
+            "synchronizeFile .vault.package.*.tmp barrier",
             "rename .vault.package.*.tmp → vault.package",
-            "synchronizeDirectory \(directory.lastPathComponent)",
+            "synchronizeDirectory \(directory.lastPathComponent) full",
         ])
     }
 
@@ -133,7 +134,61 @@ struct DurableVaultWriteTests {
             try fileSystem.removeDurably([stuck, directory.appendingPathComponent("vault.enc"), directory.appendingPathComponent("absent")])
         }
         #expect(try Self.contents(directory) == ["vault.meta"])
-        #expect(fileSystem.calls.last == "synchronizeDirectory \(directory.lastPathComponent)")
+        #expect(fileSystem.calls.last == "synchronizeDirectory \(directory.lastPathComponent) full")
+    }
+
+    // MARK: - Someone else in the folder
+
+    /// A second link added to the temporary file between its creation and its rename: whoever
+    /// made it could reach the vault through it, so the file is not used.
+    @Test func aTemporaryFileThatGainedASecondLinkIsNotRenamedIntoPlace() throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let target = directory.appendingPathComponent("vault.package")
+        try Data("previous".utf8).write(to: target)
+        let fileSystem = LinkingFileSystem(attack: .addLink(directory.appendingPathComponent("watcher")))
+
+        #expect(throws: VaultFileSystemError.temporaryFileChanged) {
+            try fileSystem.writeDurably(Data("new".utf8), to: target)
+        }
+        #expect(try Data(contentsOf: target) == Data("previous".utf8))
+        #expect(!(try Self.contents(directory)).contains { $0.hasSuffix(".tmp") })
+    }
+
+    /// The temporary file's name swapped for a hard link to another file of the owner's between
+    /// creation and write. The write goes to the file this process created, never to that one,
+    /// and the swapped name is not renamed over the vault.
+    @Test func aTemporaryFileSwappedForALinkToAnotherFileWritesNeitherTheOtherFileNorTheVault() throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let target = directory.appendingPathComponent("vault.package")
+        try Data("previous".utf8).write(to: target)
+        let victim = directory.appendingPathComponent("someone-elses-file")
+        try Data("untouched".utf8).write(to: victim)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: victim.path)
+        let fileSystem = LinkingFileSystem(attack: .replaceWithLink(to: victim))
+
+        #expect(throws: VaultFileSystemError.temporaryFileChanged) {
+            try fileSystem.writeDurably(Data("new".utf8), to: target)
+        }
+        #expect(try Data(contentsOf: victim) == Data("untouched".utf8))
+        #expect(try Self.mode(victim) == 0o644)
+        #expect(try Data(contentsOf: target) == Data("previous".utf8))
+        let info = try #require(PosixVaultFileSystem().linkStatus(at: target))
+        #expect(info.linkCount == 1)
+    }
+
+    /// exFAT, FAT and many network shares keep no Unix permissions and report a fixed mode
+    /// (0700 on an exFAT volume here) whatever the file was created with. That must not be
+    /// mistaken for a tampered file, or a vault on such a volume could never be saved.
+    @Test func aVolumeWithoutPermissionsCanStillBeWrittenTo() throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let target = directory.appendingPathComponent("vault.package")
+
+        try FixedModeFileSystem().writeDurably(Data("new".utf8), to: target)
+
+        #expect(try Data(contentsOf: target) == Data("new".utf8))
     }
 
     // MARK: - The primitives
@@ -144,9 +199,22 @@ struct DurableVaultWriteTests {
         let url = directory.appendingPathComponent("file")
         let fileSystem = PosixVaultFileSystem()
 
-        try fileSystem.createFile(at: url, permissions: 0o600)
+        let file = try fileSystem.createFile(at: url, permissions: 0o600)
+        fileSystem.close(file)
         #expect(try Self.mode(url) == 0o600)
-        #expect(throws: (any Error).self) { try fileSystem.createFile(at: url, permissions: 0o600) }
+        #expect(throws: (any Error).self) { _ = try fileSystem.createFile(at: url, permissions: 0o600) }
+    }
+
+    @Test func createFileRefusesASymbolicLink() throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let victim = directory.appendingPathComponent("victim")
+        let link = directory.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: victim)
+
+        #expect(throws: (any Error).self) { _ = try PosixVaultFileSystem().createFile(at: link, permissions: 0o600) }
+        #expect(!FileManager.default.fileExists(atPath: victim.path))
+        #expect(PosixVaultFileSystem().linkStatus(at: link)?.kind == .symbolicLink)
     }
 
     @Test func exclusiveRenameRefusesAnExistingDestination() throws {
@@ -172,15 +240,45 @@ struct DurableVaultWriteTests {
         #expect(!FileManager.default.fileExists(atPath: source.path))
     }
 
-    @Test func filesAndFoldersCanBeFlushed() throws {
+    @Test func filesAndFoldersCanBeFlushedAtEitherLevel() throws {
         let directory = try Self.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let url = directory.appendingPathComponent("file")
-        try Data("x".utf8).write(to: url)
         let fileSystem = PosixVaultFileSystem()
+        let file = try fileSystem.createFile(at: directory.appendingPathComponent("file"), permissions: 0o600)
+        defer { fileSystem.close(file) }
+        try fileSystem.write(Data("x".utf8), to: file)
 
-        try fileSystem.synchronizeFile(at: url)
-        try fileSystem.synchronizeDirectory(at: directory)
+        try fileSystem.synchronize(file, .barrier)
+        try fileSystem.synchronize(file, .full)
+        #expect(try fileSystem.synchronizeDirectory(at: directory, .barrier))
+        #expect(try fileSystem.synchronizeDirectory(at: directory, .full))
+    }
+
+    // MARK: - Which flush errors fall back
+
+    @Test func onlyAnUnsupportedFlushFallsBackToAWeakerOne() throws {
+        for unsupported in [ENOTSUP, EINVAL, ENOTTY] {
+            var tried: [Int32] = []
+            let flushed = try PosixVaultFileSystem.flush(.barrier, control: { tried.append($0); return unsupported }, fsync: { 0 })
+            #expect(flushed)
+            #expect(tried == [F_BARRIERFSYNC, F_FULLFSYNC])
+        }
+        #expect(try !PosixVaultFileSystem.flush(.full, control: { _ in ENOTSUP }, fsync: { EINVAL }))
+    }
+
+    /// An I/O error or a full disk is the answer. `fsync` succeeding afterwards must not turn it
+    /// into one — the file would then be renamed over the vault.
+    @Test func aRealFlushErrorIsReportedAndNeverRetriedWithFsync() {
+        for failure in [EIO, ENOSPC, EDQUOT, EROFS] {
+            var fsyncCalled = false
+            do {
+                _ = try PosixVaultFileSystem.flush(.full, control: { _ in failure }, fsync: { fsyncCalled = true; return 0 })
+                Issue.record("errno \(failure) was swallowed")
+            } catch let error as NSError {
+                #expect(error.domain == NSPOSIXErrorDomain && error.code == Int(failure))
+            }
+            #expect(!fsyncCalled)
+        }
     }
 
     // MARK: - Through the store
@@ -221,22 +319,23 @@ struct DurableVaultWriteTests {
         #expect(try Self.contents(directory) == ["vault.enc", "vault.meta", "vault.package"])
         for name in try Self.contents(directory) {
             #expect(try Self.mode(directory.appendingPathComponent(name)) == 0o600)
-            #expect(fileSystem.calls.contains("synchronizeFile .\(name).*.tmp"))
+            #expect(fileSystem.calls.contains("synchronizeFile .\(name).*.tmp barrier"))
             #expect(fileSystem.calls.contains("rename .\(name).*.tmp → \(name)"))
         }
         // The new folder's own entry is flushed into its parent, so it survives a power cut too.
-        #expect(fileSystem.calls.contains("synchronizeDirectory \(parent.lastPathComponent)"))
-        #expect(fileSystem.calls.last == "synchronizeDirectory vault")
+        #expect(fileSystem.calls.contains("synchronizeDirectory \(parent.lastPathComponent) full"))
+        #expect(fileSystem.calls.last == "synchronizeDirectory vault full")
+        #expect(fileSystem.calls.filter { $0.hasSuffix(" full") && $0.hasPrefix("synchronizeDirectory vault") }.count == 1)
     }
 }
 
 /// The real file system, recording the steps of a write and optionally failing a flush.
-private final class RecordingFileSystem: PosixVaultFileSystem {
+private class RecordingFileSystem: PosixVaultFileSystem, @unchecked Sendable {
     var calls: [String] = []
     var failFileFlush = false
     var failDirectoryFlush = false
 
-    private static func display(_ url: URL) -> String {
+    static func display(_ url: URL) -> String {
         let name = url.lastPathComponent
         guard name.hasSuffix(".tmp"), let range = name.range(
             of: #"\.[0-9A-F-]{36}\.tmp$"#,
@@ -245,20 +344,20 @@ private final class RecordingFileSystem: PosixVaultFileSystem {
         return name.replacingCharacters(in: range, with: ".*.tmp")
     }
 
-    override func createFile(at url: URL, permissions: mode_t) throws {
+    override func createFile(at url: URL, permissions: mode_t) throws -> VaultFileHandle {
         calls.append("createFile \(Self.display(url))")
-        try super.createFile(at: url, permissions: permissions)
+        return try super.createFile(at: url, permissions: permissions)
     }
 
-    override func write(_ data: Data, toFileAt url: URL) throws {
-        calls.append("write \(Self.display(url))")
-        try super.write(data, toFileAt: url)
+    override func write(_ data: Data, to file: VaultFileHandle) throws {
+        calls.append("write \(Self.display(file.url))")
+        try super.write(data, to: file)
     }
 
-    override func synchronizeFile(at url: URL) throws {
-        calls.append("synchronizeFile \(Self.display(url))")
+    override func synchronize(_ file: VaultFileHandle, _ level: VaultSyncLevel) throws {
+        calls.append("synchronizeFile \(Self.display(file.url)) \(level)")
         if failFileFlush { throw DurableWriteTestFailure.expected }
-        try super.synchronizeFile(at: url)
+        try super.synchronize(file, level)
     }
 
     override func rename(_ source: URL, to destination: URL) throws {
@@ -266,14 +365,45 @@ private final class RecordingFileSystem: PosixVaultFileSystem {
         try super.rename(source, to: destination)
     }
 
-    override func synchronizeDirectory(at url: URL) throws {
-        calls.append("synchronizeDirectory \(Self.display(url))")
+    override func synchronizeDirectory(at url: URL, _ level: VaultSyncLevel) throws -> Bool {
+        calls.append("synchronizeDirectory \(Self.display(url)) \(level)")
         if failDirectoryFlush { throw DurableWriteTestFailure.expected }
-        try super.synchronizeDirectory(at: url)
+        return try super.synchronizeDirectory(at: url, level)
     }
 
     override func removeItem(at url: URL) throws {
         calls.append("remove \(Self.display(url))")
         try super.removeItem(at: url)
+    }
+}
+
+/// Plays someone else with write access to the folder, acting between the temporary file's
+/// creation and the first write to it.
+private final class LinkingFileSystem: PosixVaultFileSystem, @unchecked Sendable {
+    enum Attack {
+        case addLink(URL)
+        case replaceWithLink(to: URL)
+    }
+
+    let attack: Attack
+    init(attack: Attack) { self.attack = attack }
+
+    override func write(_ data: Data, to file: VaultFileHandle) throws {
+        switch attack {
+        case let .addLink(other):
+            _ = link(file.url.path, other.path)
+        case let .replaceWithLink(victim):
+            unlink(file.url.path)
+            _ = link(victim.path, file.url.path)
+        }
+        try super.write(data, to: file)
+    }
+}
+
+/// Reports every file as mode 0700, the way an exFAT volume does.
+private final class FixedModeFileSystem: PosixVaultFileSystem, @unchecked Sendable {
+    override func status(of file: VaultFileHandle) throws -> VaultFileStatus {
+        let real = try super.status(of: file)
+        return VaultFileStatus(kind: real.kind, permissions: 0o700, linkCount: real.linkCount, size: real.size, modified: real.modified)
     }
 }
