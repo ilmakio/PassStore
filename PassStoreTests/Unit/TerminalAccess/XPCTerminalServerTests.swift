@@ -31,6 +31,7 @@ struct XPCTerminalServerTests {
         configure: (inout XPCTerminalServer.Configuration) -> Void = { _ in }
     ) throws -> XPCTerminalServer {
         var configuration = XPCTerminalServer.Configuration(app: app, peerRequirement: try requirement ?? Self.ownPin())
+        configuration.tolerateStalledTestRunner()
         configure(&configuration)
         let server = XPCTerminalServer(configuration: configuration, describer: describer, handler: handler)
         server.start()
@@ -608,6 +609,17 @@ struct XPCTerminalServerTests {
     }
 }
 
+extension XPCTerminalServer.Configuration {
+    /// Wall-clock limits far above any stall. On a loaded CI runner another test has held the
+    /// main actor (where the handler runs) for a full minute, so the default request timeout
+    /// fell due before a plain request was answered. Tests of the timeouts set their own.
+    mutating func tolerateStalledTestRunner() {
+        idleTimeout = 600
+        requestTimeout = 600
+        maximumLifetime = 1200
+    }
+}
+
 extension XPCTerminalServerTests {
     /// Waits for `condition` without leaving the main actor, so main-actor work (the handler)
     /// cannot run meanwhile.
@@ -748,9 +760,10 @@ struct XPCTerminalAccessIntegrationTests {
 
         init() throws {
             service = try VaultAccessServiceTests.Fixture()
-            let configuration = XPCTerminalServer.Configuration(
+            var configuration = XPCTerminalServer.Configuration(
                 app: BuildIdentity(version: "2.0.0", build: "1"), peerRequirement: try XPCTerminalServerTests.ownPin()
             )
+            configuration.tolerateStalledTestRunner()
             server = XPCTerminalServer(configuration: configuration, describer: FixedDescriber(), handler: service.service)
             server.start()
         }
