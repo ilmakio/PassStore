@@ -14,8 +14,8 @@ import XPC
 /// The checks go through `com.apple.CodeSigningHelper`: inside a command sandbox that blocks
 /// it every message is dropped, so these tests need an unrestricted process, as on CI.
 @MainActor
-// The limit only catches hangs. A loaded CI runner has stalled the first test of a
-// suite for a full minute before it ran a line, so it leaves room for that.
+// The limit only catches hangs. It leaves room for a main actor held by other suites: a
+// host name lookup in one of them once held it for a full minute on CI.
 @Suite(.serialized, .timeLimit(.minutes(3)))
 struct XPCTerminalServerTests {
     private let app = BuildIdentity(version: "2.0.0", build: "1")
@@ -610,9 +610,9 @@ struct XPCTerminalServerTests {
 }
 
 extension XPCTerminalServer.Configuration {
-    /// Wall-clock limits far above any stall. On a loaded CI runner another test has held the
-    /// main actor (where the handler runs) for a full minute, so the default request timeout
-    /// fell due before a plain request was answered. Tests of the timeouts set their own.
+    /// Wall-clock limits far above any stall. Another test has held the main actor (where the
+    /// handler runs) for a full minute on CI, so the default request timeout fell due before a
+    /// plain request was answered. Tests of the timeouts set their own.
     mutating func tolerateStalledTestRunner() {
         idleTimeout = 600
         requestTimeout = 600
@@ -749,8 +749,8 @@ private extension ServerMessage {
 /// The real `VaultAccessService` behind the XPC server. Only the approval panel, Touch ID and
 /// the requester description are stand-ins.
 @MainActor
-// The limit only catches hangs. A loaded CI runner has stalled the first test of a
-// suite for a full minute before it ran a line, so it leaves room for that.
+// The limit only catches hangs. It leaves room for a main actor held by other suites: a
+// host name lookup in one of them once held it for a full minute on CI.
 @Suite(.serialized, .timeLimit(.minutes(3)))
 struct XPCTerminalAccessIntegrationTests {
     @MainActor
