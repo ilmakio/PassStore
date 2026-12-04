@@ -165,9 +165,10 @@ struct IPCServerTests {
         defer { server.stop() }
 
         let client = try TestIPCClient(path: try directory.socketPath)
+        try client.readChallenge()
         try client.send(.status(StatusRequest()))
         let messages = await client.receiveAll()
-        guard case let .error(error)? = messages.first else {
+        guard case let .error(error)? = messages.last else {
             Issue.record("expected an error: \(messages)")
             return
         }
@@ -250,8 +251,6 @@ struct IPCServerTests {
         defer { server.stop() }
 
         let client = try TestIPCClient(path: try directory.socketPath)
-        try client.hello()
-        try client.send(.status(StatusRequest()))
         let messages = await client.receiveAll()
         guard case let .error(error)? = messages.first else {
             Issue.record("expected a refusal: \(messages)")
@@ -328,8 +327,8 @@ struct IPCServerTests {
 
         let client = try TestIPCClient(path: try directory.socketPath)
         let messages = await client.receiveAll()
-        guard case let .error(error)? = messages.first else {
-            Issue.record("expected an error: \(messages)")
+        guard case .challenge? = messages.first, case let .error(error)? = messages.last else {
+            Issue.record("expected the challenge, then an error: \(messages)")
             return
         }
         #expect(error.code == .malformedRequest)

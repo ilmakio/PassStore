@@ -30,6 +30,8 @@ public enum WindowKind: String, Hashable, Codable, CaseIterable, Sendable {
     case run
     /// `list` and completions.
     case metadata
+    /// Kept so access-log entries and settings from earlier builds decode. The engine never
+    /// opens one: staged scans are approved per request.
     case stagedScan
     /// SSH authentication and SSHSIG signatures.
     case sshSign
@@ -53,6 +55,9 @@ public struct RateLimits: Hashable, Sendable {
     public var denialInterval: TimeInterval = 60
     /// ...deny everything from that session for this long, without a prompt.
     public var sessionBlockDuration: TimeInterval = 5 * 60
+    /// Denials within `denialInterval` across every session of one running app (all the tabs
+    /// of a terminal, every pty a job opens under it) that block the whole app as long.
+    public var applicationDenialThreshold: Int = 6
     /// At most this many requests (all sessions together) are evaluated per
     /// `globalInterval`; the rest are denied.
     public var globalRequestCap: Int = 30
@@ -124,8 +129,10 @@ public enum PolicyEvent: String, Hashable, Sendable, CaseIterable {
 /// What a window is bound to. A request is covered only by a window with an equal scope.
 public enum WindowScope: Hashable, Sendable {
     /// Exact argv (by digest), resolved executable, cwd and variable set.
+    /// The exact command: arguments, program path and file identity, working directory,
+    /// inherited environment, variables.
     case run(session: SessionAnchor, argumentsDigest: String, executablePath: String, workingDirectory: String,
-             variables: Set<VariableBinding>, allowReserved: Bool)
+             variables: Set<VariableBinding>, allowReserved: Bool, environmentDigest: String, executable: ExecutableIdentity)
     case metadata(session: SessionAnchor, filter: ListFilter)
     case stagedScan(session: SessionAnchor, repositoryPath: String)
     case sshAuthentication(session: SessionAnchor, keyFingerprint: String, hostKeyFingerprint: String)
@@ -142,7 +149,7 @@ public enum WindowScope: Hashable, Sendable {
 
     public var session: SessionAnchor {
         switch self {
-        case let .run(session, _, _, _, _, _), let .metadata(session, _), let .stagedScan(session, _),
+        case let .run(session, _, _, _, _, _, _, _), let .metadata(session, _), let .stagedScan(session, _),
              let .sshAuthentication(session, _, _), let .sshSignature(session, _, _):
             session
         }
