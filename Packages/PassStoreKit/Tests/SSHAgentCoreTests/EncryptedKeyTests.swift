@@ -178,12 +178,13 @@ struct EncryptedKeyFixtureTests {
     func cancellationStopsAnExpensiveDerivation() async throws {
         let encrypted = try encryptedKey(EncryptedKeyFixture.named("ed25519-aes256-ctr").armored)
         let expensive = changing(encrypted, kdf: .bcrypt(salt: encrypted.kdf.salt, rounds: OpenSSHPrivateKeyDecryptor.maximumRounds))
-        let started = ContinuousClock.now
         let task = Task { try await decrypt(expensive, EncryptedKeyFixture.standardPassphrase) }
         try await Task.sleep(for: .milliseconds(50))
         task.cancel()
+        // No wall-clock bound here: on a loaded CI runner a debug build can take seconds to
+        // reach its next poll. A derivation that ran to the end would return a key instead of
+        // throwing, and the exact stopping point is pinned deterministically below.
         await #expect(throws: SSHKeyDecryptionError.cancelled) { try await task.value }
-        #expect(ContinuousClock.now - started < .seconds(5))
 
         // Through the internal entry point: the range check passes and the first poll stops it.
         var polls = 0
