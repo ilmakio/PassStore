@@ -187,7 +187,13 @@ nonisolated final class IPCServer: @unchecked Sendable {
         /// the connection waited in the listen queue — the timing an attacker can choose.
         var beforeCapture: (@Sendable (Int32) -> Void)?
         /// Time from `connect()` to a complete `hello`.
-        var handshakeTimeout: TimeInterval = 10
+        /// The app speaks first, so a tool answers its challenge at once: a silent client is
+        /// refused (and counted) after this.
+        var handshakeTimeout: TimeInterval = 2
+        /// Refusals reported to the app (logged, counted) per second at most; the rest are
+        /// counted in `droppedRefusalReports` and reported as one, so a flood of connections
+        /// cannot keep the main thread busy.
+        var maximumRefusalReportsPerSecond = 20
         /// The longest gap between two frames of a request (the request itself, scan chunks).
         var idleTimeout: TimeInterval = 30
         /// Time from `hello` to the complete request, scan upload included.
@@ -214,6 +220,10 @@ nonisolated final class IPCServer: @unchecked Sendable {
     private var nextConnectionID: UInt64 = 1
     private var connectionsPerSession: [SessionAnchor: Int] = [:]
     private var connectionsPerApplication: [ApplicationProcess: Int] = [:]
+    private var refusalReportSecond = 0
+    private var refusalReportsThisSecond = 0
+    private var droppedRefusalReports = 0
+    private var pendingDroppedReports = 0
     private var scanBytesInFlight = 0
 
     init(
@@ -392,7 +402,13 @@ nonisolated final class IPCServer: @unchecked Sendable {
                 return connection
             }
             guard let connection else {
+                // Over the cap: closed at once, and reported (who, as far as the token says).
+                let token = try? PeerAuditToken.ofPeer(socket: descriptor)
                 Darwin.close(descriptor)
+                if let token {
+                    let observed = describer.describe(token)
+                    Task { [self] in await reportRefusal(IPCConnectionID(rawValue: 0), observed: observed, reason: "overConnectionCap") }
+                }
                 continue
             }
             Task.detached { [self] in
@@ -427,59 +443,9 @@ nonisolated final class IPCServer: @unchecked Sendable {
             return
         }
 
-        // 2. The app speaks first (protocol 2). Bytes already waiting were written before the
-        // check above could see who wrote them — the kernel credits bytes written before an
-        // `exec` to the new image — so such a connection is refused. A tool of protocol 1
-        // (which spoke first) is told it is out of date instead.
-        if connection.hasPendingInput() {
-            if let first = try? await connection.readFrame(timeout: configuration.handshakeTimeout),
-               case let .hello(hello)? = try? MessageCodec.decodeClientMessage(first),
-               case let .reject(reply, error) = Handshake.respond(to: hello, app: configuration.app) {
-                await connection.send(.hello(reply))
-                await connection.send(.error(error))
-                return
-            }
-            await reportRefusal(id, observed: describer.describe(token), reason: "wroteBeforeChallenge")
-            await connection.send(.error(ErrorResponse(code: .malformedRequest, message: "PassStore speaks first; wait for its challenge.")))
-            return
-        }
-        guard let challenge = ServerChallenge.random(), await connection.send(.challenge(challenge)) else { return }
-
-        // 3. Version handshake. The hello must echo the challenge and come from the process
-        // that was checked.
-        guard let helloPayload = try? await connection.readFrame(timeout: configuration.handshakeTimeout),
-              let decoded = try? MessageCodec.decodeClientMessageWithChallenge(helloPayload),
-              case let .hello(hello) = decoded.message,
-              (try? MessageValidator.validate(.hello(hello))) != nil
-        else {
-            await connection.send(.error(ErrorResponse(code: .malformedRequest, message: "Expected a hello message.")))
-            return
-        }
-        let reply: ServerHello
-        switch Handshake.respond(to: hello, app: configuration.app) {
-        case let .reject(rejection, error):
-            await connection.send(.hello(rejection))
-            await connection.send(.error(error))
-            return
-        case let .accept(accepted):
-            reply = accepted
-        }
-        guard challenge.matches(decoded.challenge) else {
-            await reportRefusal(id, observed: describer.describe(token), reason: "challengeMismatch")
-            await connection.send(.error(ErrorResponse(code: .malformedRequest, message: "The hello did not carry this connection's challenge.")))
-            return
-        }
-        switch checkBinding(binding, on: connection) {
-        case .intact: break
-        case .peerGone: return
-        case let .broken(current):
-            await reportBrokenBinding(id, inspected: nil, current: current, verb: nil)
-            return
-        }
-        guard await connection.send(.hello(reply)) else { return }
-
-        // 4. Describe the requester, and hold it to its session's and its app's share of the
-        // connections (a new pty is a new session, not a new app).
+        // 2. Describe the requester now, at capture, and hold it to its session's and its app's
+        // share of the connections (a new pty is a new session, not a new app) before it is
+        // sent anything.
         let peer = describer.describe(token)
         let session = OriginClassifier.classify(peer).sessionAnchor
         let application = session?.application
@@ -494,6 +460,7 @@ nonisolated final class IPCServer: @unchecked Sendable {
                 return true
             }
             guard admitted else {
+                await reportRefusal(id, observed: peer, reason: "overConnectionCap")
                 await connection.send(.error(ErrorResponse(
                     code: .denied,
                     message: "Too many passstore requests from this terminal are already waiting.",
@@ -516,6 +483,66 @@ nonisolated final class IPCServer: @unchecked Sendable {
                 scanBytesInFlight -= heldScanBytes
             }
         }
+        // 3. The app speaks first (protocol 2). Bytes already waiting were written before the
+        // check above could see who wrote them — the kernel credits bytes written before an
+        // `exec` to the new image — so such a connection is refused. A tool of protocol 1
+        // (which spoke first) is told it is out of date instead.
+        if connection.hasPendingInput() {
+            if let first = try? await connection.readFrame(timeout: configuration.handshakeTimeout),
+               case let .hello(hello)? = try? MessageCodec.decodeClientMessage(first),
+               case let .reject(reply, error) = Handshake.respond(to: hello, app: configuration.app) {
+                await connection.send(.hello(reply))
+                await connection.send(.error(error))
+                return
+            }
+            await reportRefusal(id, observed: peer, reason: "wroteBeforeChallenge")
+            await connection.send(.error(ErrorResponse(code: .malformedRequest, message: "PassStore speaks first; wait for its challenge.")))
+            return
+        }
+        guard let challenge = ServerChallenge.random(), await connection.send(.challenge(challenge)) else { return }
+
+        // 4. Version handshake. The hello must arrive at once, echo the challenge and come from
+        // the process that was checked.
+        let helloPayload: [UInt8]
+        do {
+            helloPayload = try await connection.readFrame(timeout: configuration.handshakeTimeout)
+        } catch {
+            if let error = error as? IPCConnectionError, error == .timedOut {
+                await reportRefusal(id, observed: peer, reason: "handshakeTimeout")
+            }
+            await connection.send(.error(ErrorResponse(code: .malformedRequest, message: "Expected a hello message.")))
+            return
+        }
+        guard let decoded = try? MessageCodec.decodeClientMessageWithChallenge(helloPayload),
+              case let .hello(hello) = decoded.message,
+              (try? MessageValidator.validate(.hello(hello))) != nil
+        else {
+            await connection.send(.error(ErrorResponse(code: .malformedRequest, message: "Expected a hello message.")))
+            return
+        }
+        let reply: ServerHello
+        switch Handshake.respond(to: hello, app: configuration.app, capabilities: [ServerCapability.helloNonce]) {
+        case let .reject(rejection, error):
+            await connection.send(.hello(rejection))
+            await connection.send(.error(error))
+            return
+        case let .accept(accepted):
+            reply = accepted
+        }
+        guard challenge.matches(decoded.challenge) else {
+            await reportRefusal(id, observed: peer, reason: "challengeMismatch")
+            await connection.send(.error(ErrorResponse(code: .malformedRequest, message: "The hello did not carry this connection's challenge.")))
+            return
+        }
+        switch checkBinding(binding, on: connection) {
+        case .intact: break
+        case .peerGone: return
+        case let .broken(current):
+            await reportBrokenBinding(id, inspected: nil, current: current, verb: nil)
+            return
+        }
+        guard await connection.send(.hello(reply)) else { return }
+
         guard let handler else { return }
         let context = IPCRequestContext(
             connection: id,
@@ -572,10 +599,33 @@ nonisolated final class IPCServer: @unchecked Sendable {
         }
     }
 
+    /// Reports a refusal to the app, at most `maximumRefusalReportsPerSecond` a second; the
+    /// rest are dropped and reported later as one summary.
     private func reportRefusal(_ id: IPCConnectionID, observed: PeerDescription?, reason: String) async {
-        guard let handler else { return }
+        let now = Int(Date().timeIntervalSince1970)
+        let (allowed, dropped) = lock.withLock { () -> (Bool, Int) in
+            if now != refusalReportSecond {
+                refusalReportSecond = now
+                refusalReportsThisSecond = 0
+            }
+            guard refusalReportsThisSecond < configuration.maximumRefusalReportsPerSecond else {
+                droppedRefusalReports += 1
+                pendingDroppedReports += 1
+                return (false, 0)
+            }
+            refusalReportsThisSecond += 1
+            defer { pendingDroppedReports = 0 }
+            return (true, pendingDroppedReports)
+        }
+        guard allowed, let handler else { return }
         await handler.connectionRefused(id, observed: observed, reason: reason)
+        if dropped > 0 {
+            await handler.connectionRefused(id, observed: nil, reason: "\(dropped) more refusals, not described")
+        }
     }
+
+    /// Refusals not reported individually (over `maximumRefusalReportsPerSecond`).
+    var droppedRefusalReportCount: Int { lock.withLock { droppedRefusalReports } }
 
     /// Re-reads the peer token and holds it to the captured one and to the code requirement.
     private func checkBinding(_ binding: PeerBinding, on connection: IPCConnection) -> PeerBindingCheck {

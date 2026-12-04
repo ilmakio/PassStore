@@ -218,11 +218,17 @@ public struct ClientHello: Codable, Hashable, Sendable {
     public var proto: Int
     public var cliVersion: String
     public var cliBuild: String
+    /// Fresh random bytes the app must echo in its `hello` (`ServerHello.nonce`). Optional and
+    /// additive: an app that does not know the field ignores it. A reply that does not echo it
+    /// was not written in answer to this connection's `hello` (for example, written in advance
+    /// by a listener that then `exec`'d a signed program), and the tool refuses it.
+    public var nonce: Data?
 
-    public init(proto: Int = ProtocolVersion.current, cliVersion: String, cliBuild: String) {
+    public init(proto: Int = ProtocolVersion.current, cliVersion: String, cliBuild: String, nonce: Data? = nil) {
         self.proto = proto
         self.cliVersion = cliVersion
         self.cliBuild = cliBuild
+        self.nonce = nonce
     }
 }
 
@@ -273,6 +279,13 @@ public struct RunRequest: Codable, Hashable, Sendable {
     public var includeArchived: Bool?
     /// `--allow-reserved`.
     public var allowReserved: Bool?
+    /// `EnvironmentDigest.digest(of:)` of the environment the child inherits, before the
+    /// vault's variables are added. Optional; without it the request never gets or uses an
+    /// approval window.
+    public var environmentDigest: String?
+    /// The resolved executable file as the tool found it just before asking. Optional; without
+    /// it the request never gets or uses an approval window.
+    public var executable: ExecutableIdentity?
 
     public init(
         workspace: String? = nil,
@@ -284,8 +297,12 @@ public struct RunRequest: Codable, Hashable, Sendable {
         arguments: [String],
         workingDirectory: String,
         includeArchived: Bool? = nil,
-        allowReserved: Bool? = nil
+        allowReserved: Bool? = nil,
+        environmentDigest: String? = nil,
+        executable: ExecutableIdentity? = nil
     ) {
+        self.environmentDigest = environmentDigest
+        self.executable = executable
         self.workspace = workspace
         self.noWorkspace = noWorkspace
         self.environment = environment
@@ -296,6 +313,37 @@ public struct RunRequest: Codable, Hashable, Sendable {
         self.workingDirectory = workingDirectory
         self.includeArchived = includeArchived
         self.allowReserved = allowReserved
+    }
+}
+
+/// The identity of the program file `run` will exec: which file (device, inode), and which
+/// contents as far as the file system and the code signature can tell (size, modification
+/// time, cdhash). An approval window binds to it, so a program edited or replaced on disk is
+/// asked about again.
+public struct ExecutableIdentity: Codable, Hashable, Sendable {
+    /// `st_dev`.
+    public var device: UInt64
+    /// `st_ino`.
+    public var inode: UInt64
+    /// `st_size`.
+    public var size: Int64
+    /// `st_mtimespec`.
+    public var modifiedSeconds: Int64
+    public var modifiedNanoseconds: Int64
+    /// The code directory hash of a signed Mach-O (`kSecCodeInfoUnique`); absent otherwise.
+    public var cdhash: Data?
+    /// The file starts with `#!`: it is a script, run by an interpreter whose code (and the
+    /// code it loads) the identity above does not cover.
+    public var isScript: Bool
+
+    public init(device: UInt64, inode: UInt64, size: Int64, modifiedSeconds: Int64, modifiedNanoseconds: Int64, cdhash: Data? = nil, isScript: Bool) {
+        self.device = device
+        self.inode = inode
+        self.size = size
+        self.modifiedSeconds = modifiedSeconds
+        self.modifiedNanoseconds = modifiedNanoseconds
+        self.cdhash = cdhash
+        self.isScript = isScript
     }
 }
 
@@ -364,9 +412,9 @@ public enum ClientMessage: Hashable, Sendable {
 /// reader must then be the very image the app captured, or the re-verification after `hello`
 /// fails.
 ///
-/// What remains: a process that shares the descriptor and only *waits* (`poll`/`select`) does
-/// not change what the kernel reports, and can read an answer once it arrives. Only the tool's
-/// own descriptor hygiene prevents that.
+/// What remains: a process that shares the descriptor and waits in `select()` does not change
+/// what the kernel reports (waiting in `poll` or `kqueue` does), and can read an answer once
+/// it arrives. Only the tool's own descriptor hygiene prevents that.
 public struct ServerChallenge: Codable, Hashable, Sendable {
     /// Random bytes from the system's CSPRNG, base64 on the wire.
     public var nonce: Data
@@ -405,14 +453,17 @@ public struct ServerHello: Codable, Hashable, Sendable {
     public var maxProto: Int
     /// Optional features this app serves within the negotiated version. Empty in version 1.
     public var capabilities: [String]
+    /// `ClientHello.nonce`, echoed. Absent when the tool sent none.
+    public var nonce: Data?
 
-    public init(proto: Int, appVersion: String, appBuild: String, minProto: Int, maxProto: Int, capabilities: [String] = []) {
+    public init(proto: Int, appVersion: String, appBuild: String, minProto: Int, maxProto: Int, capabilities: [String] = [], nonce: Data? = nil) {
         self.proto = proto
         self.appVersion = appVersion
         self.appBuild = appBuild
         self.minProto = minProto
         self.maxProto = maxProto
         self.capabilities = capabilities
+        self.nonce = nonce
     }
 
     public init(from decoder: Decoder) throws {
@@ -423,6 +474,7 @@ public struct ServerHello: Codable, Hashable, Sendable {
         minProto = try container.decode(Int.self, forKey: .minProto)
         maxProto = try container.decode(Int.self, forKey: .maxProto)
         capabilities = try container.decodeIfPresent([String].self, forKey: .capabilities) ?? []
+        nonce = try container.decodeIfPresent(Data.self, forKey: .nonce)
     }
 }
 

@@ -227,7 +227,11 @@ final class RecordingPresenter: ApprovalPresenting {
         presented.append(content)
         onPresent?(content)
         if case let .approval(model)? = content, let autoAnswer {
-            Task { @MainActor in model.choose(autoAnswer) }
+            Task { @MainActor in
+                // As a person would: scroll to the end of a long command, then answer.
+                model.hasSeenEndOfCommand = true
+                model.choose(autoAnswer)
+            }
         }
     }
 }

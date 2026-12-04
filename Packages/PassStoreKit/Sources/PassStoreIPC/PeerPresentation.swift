@@ -2,20 +2,69 @@ import Darwin
 import Foundation
 
 /// The requester as the approval prompt shows it. Every line is either a kernel fact or says
-/// plainly that it is a claim or unknown.
+/// plainly that it is a claim or unknown, and every name the requester controls (file names,
+/// paths, the working directory) goes through `VisibleText.render`, so a binary named
+/// `zsh ← login ← Terminal` reads as one quoted name, not as a chain.
 public struct PeerPresentation: Hashable, Sendable {
-    /// `ssh ← git ← zsh ← iTerm2 · ttys003 · ~/code/api`: the requester first, then its
-    /// ancestors up to the nearest app, then the terminal and the working directory.
+    /// `passstore ← zsh ← login ← Terminal · ttys003 · ~/code/api`: the requester first, then
+    /// its ancestors up to the app, then the terminal and the working directory. Long chains
+    /// show "… N more processes …" in the middle (`collapsedProcesses`), never cut between the
+    /// requester and the app.
     public var requesterLine: String
-    /// What the code signature says, worded by how far it can be believed.
+    /// What the requester's code signature says, worded by how far it can be believed.
     public var identityLine: String
     /// Full paths and every fact that could not be determined, one statement per line.
     public var details: [String]
+    /// The processes between the requester and the app, requester first, as shown.
+    public var processes: [ProcessLine]
+    /// The middle of a long chain, folded away in `requesterLine` and `processes`; for a
+    /// disclosure.
+    public var collapsedProcesses: [ProcessLine]
+    /// The running GUI app the request is attributed to: shown apart from anything the
+    /// requester named.
+    public var application: ApplicationLine?
 
-    public init(requesterLine: String, identityLine: String, details: [String]) {
+    public init(
+        requesterLine: String, identityLine: String, details: [String],
+        processes: [ProcessLine] = [], collapsedProcesses: [ProcessLine] = [], application: ApplicationLine? = nil
+    ) {
         self.requesterLine = requesterLine
         self.identityLine = identityLine
         self.details = details
+        self.processes = processes
+        self.collapsedProcesses = collapsedProcesses
+        self.application = application
+    }
+
+    public struct ProcessLine: Hashable, Sendable {
+        /// The file name, rendered.
+        public var name: String
+        /// The full path, rendered (`~` for the home folder), or why it is unknown.
+        public var path: String
+        public var pid: pid_t
+
+        public init(name: String, path: String, pid: pid_t) {
+            self.name = name
+            self.path = path
+            self.pid = pid
+        }
+    }
+
+    public struct ApplicationLine: Hashable, Sendable {
+        /// The bundle's name without `.app`, rendered.
+        public var name: String
+        /// The bundle path, rendered.
+        public var bundlePath: String
+        /// Who signed it (`identityLine` of its code identity).
+        public var signer: String
+        public var pid: pid_t
+
+        public init(name: String, bundlePath: String, signer: String, pid: pid_t) {
+            self.name = name
+            self.bundlePath = bundlePath
+            self.signer = signer
+            self.pid = pid
+        }
     }
 }
 
@@ -25,63 +74,77 @@ public struct PeerPresentation: Hashable, Sendable {
 public struct PeerDescriptionFormatter: Sendable {
     /// Abbreviated to `~` in paths. Pass the user's real home, not the container's.
     public var homeDirectory: String?
-    /// Processes shown in the requester chain before it is cut with `…`.
+    /// Processes shown in the requester chain before its middle is folded.
     public var maximumChainLength: Int
 
     public init(homeDirectory: String? = nil, maximumChainLength: Int = 6) {
         self.homeDirectory = homeDirectory
-        self.maximumChainLength = max(2, maximumChainLength)
+        self.maximumChainLength = max(3, maximumChainLength)
     }
 
     public func present(_ peer: PeerDescription) -> PeerPresentation {
         var details: [String] = []
 
-        // Requester chain.
-        var chain: [String] = [displayName(peer.executablePath, pid: peer.pid)]
-        var reachedApp = false
-        var appDetail: String?
-        var cut = false
+        // The chain from the requester up to (not including) the app it is attributed to.
+        var chain: [PeerPresentation.ProcessLine] = [processLine(peer.executablePath, pid: peer.pid)]
+        var application: PeerPresentation.ApplicationLine?
+        var stopNote: String?
+        var reachedEnd = false
         for ancestor in peer.ancestors {
-            if ancestor.pid == 1 { break }
-            if chain.count == maximumChainLength {
-                cut = true
+            if ancestor.pid == 1 {
+                reachedEnd = true
                 break
             }
             if let path = ancestor.executablePath.value, let bundle = OriginClassifier.applicationBundle(ofMainExecutable: path) {
                 if !ancestor.isVerifiedApplication || OriginClassifier.isInterpreter(path) {
-                    // Not an app the request can be attributed to: say what it is and stop.
-                    chain.append("unverified app at \(abbreviate(bundle))")
-                    appDetail = "Not a verified app: \(abbreviate(bundle)) (pid \(ancestor.pid)). \(identityLine(ancestor.codeIdentity))"
-                    reachedApp = true
+                    var line = processLine(ancestor.executablePath, pid: ancestor.pid)
+                    line.name = "unverified app " + render(OriginClassifier.fileName(bundle))
+                    chain.append(line)
+                    stopNote = "Not a verified app: \(render(abbreviate(bundle))) (pid \(ancestor.pid)). \(identityLine(ancestor.codeIdentity))"
+                    reachedEnd = true
                     break
                 }
                 if ancestor.isRunningGUIApplication {
-                    // The app the request is attributed to: its full path and who signed it, and
-                    // its friendly name only because the signature and the running app back it.
-                    chain.append(displayName(ancestor.executablePath, pid: ancestor.pid))
-                    appDetail = "App: \(abbreviate(bundle)) (pid \(ancestor.pid)). \(identityLine(ancestor.codeIdentity))"
-                    reachedApp = true
+                    let name = String(OriginClassifier.fileName(bundle).dropLast(4))
+                    application = PeerPresentation.ApplicationLine(
+                        name: render(name), bundlePath: render(abbreviate(bundle)),
+                        signer: identityLine(ancestor.codeIdentity), pid: ancestor.pid
+                    )
+                    reachedEnd = true
                     break
                 }
-                // A helper inside an app, or an app's binary not running as the app: by file name.
-                chain.append(OriginClassifier.fileName(path))
-                continue
             }
-            chain.append(displayName(ancestor.executablePath, pid: ancestor.pid))
+            // Helpers inside an app, an app's binary not running as the app, ordinary
+            // processes: by their own file name and path.
+            chain.append(processLine(ancestor.executablePath, pid: ancestor.pid))
         }
-        if !reachedApp, !cut {
+        if !reachedEnd {
             switch peer.ancestryEnd {
             case .reachedLaunchd: break
-            case .parentExited: chain.append("(parent exited)")
-            case .depthLimit: cut = true
-            case let .failed(failure): chain.append("(parent could not be determined: \(failure.explanation))")
+            case .parentExited: stopNote = "(parent exited)"
+            case .depthLimit: stopNote = "(more ancestors not read)"
+            case let .failed(failure): stopNote = "(parent could not be determined: \(failure.explanation))"
             }
         }
-        if cut { chain.append("…") }
 
-        var parts = [chain.joined(separator: " ← ")]
+        // Fold the middle of a long chain; keep the requester and the process next to the app.
+        var shown = chain
+        var collapsed: [PeerPresentation.ProcessLine] = []
+        if chain.count > maximumChainLength {
+            let head = maximumChainLength - 2
+            shown = Array(chain.prefix(head)) + [chain[chain.count - 1]]
+            collapsed = Array(chain[head..<(chain.count - 1)])
+        }
+        var names = shown.map(\.name)
+        if !collapsed.isEmpty {
+            names.insert("… \(collapsed.count) more process\(collapsed.count == 1 ? "" : "es") …", at: names.count - 1)
+        }
+        if let application { names.append(application.name) }
+        if let stopNote, application == nil, stopNote.hasPrefix("(") { names.append(stopNote) }
+
+        var parts = [names.joined(separator: " ← ")]
         switch peer.terminal {
-        case let .observed(.device(_, name?)): parts.append(name)
+        case let .observed(.device(_, name?)): parts.append(render(name))
         case .observed(.device(_, nil)): parts.append("unnamed terminal")
         case .observed(.none): parts.append("no terminal")
         case let .notDetermined(failure):
@@ -89,25 +152,50 @@ public struct PeerDescriptionFormatter: Sendable {
             details.append("The terminal could not be determined (\(failure.explanation)).")
         }
         switch peer.workingDirectory {
-        case let .observed(path): parts.append(abbreviate(path))
+        case let .observed(path): parts.append(render(abbreviate(path)))
         case let .notDetermined(failure):
             details.append("The working directory could not be determined (\(failure.explanation)).")
         }
 
-        // Paths.
+        // Every process with its full path, the folded ones included.
+        var processDetails: [String] = []
         switch peer.executablePath {
-        case let .observed(path): details.insert("Requester: \(abbreviate(path)) (pid \(peer.pid))", at: 0)
+        case .observed: processDetails.append("Requester: \(chain[0].path) (pid \(peer.pid))")
         case let .notDetermined(failure):
-            details.insert("The requester's executable could not be determined (\(failure.explanation)); pid \(peer.pid).", at: 0)
+            processDetails.append("The requester's executable could not be determined (\(failure.explanation)); pid \(peer.pid).")
         }
-
-        details.insert(appDetail ?? "No running, signed app was found above the requester.", at: 1)
+        for line in chain.dropFirst() {
+            processDetails.append("Parent: \(line.path) (pid \(line.pid))")
+        }
+        if let application {
+            processDetails.append("App: \(application.bundlePath) (pid \(application.pid)). \(application.signer)")
+        } else if let stopNote, !stopNote.hasPrefix("(") {
+            processDetails.append(stopNote)
+        } else {
+            processDetails.append("No running, signed app was found above the requester.")
+        }
 
         return PeerPresentation(
             requesterLine: parts.joined(separator: " · "),
             identityLine: identityLine(peer.codeIdentity),
-            details: details
+            details: processDetails + details,
+            processes: shown,
+            collapsedProcesses: collapsed,
+            application: application
         )
+    }
+
+    private func processLine(_ path: Observed<String>, pid: pid_t) -> PeerPresentation.ProcessLine {
+        guard case let .observed(value) = path else {
+            return PeerPresentation.ProcessLine(name: "unknown process (pid \(pid))", path: "unknown path", pid: pid)
+        }
+        return PeerPresentation.ProcessLine(
+            name: render(OriginClassifier.fileName(value)), path: render(abbreviate(value)), pid: pid
+        )
+    }
+
+    private func render(_ text: String) -> String {
+        VisibleText.render(text).text
     }
 
     public func identityLine(_ identity: Observed<CodeIdentity>) -> String {

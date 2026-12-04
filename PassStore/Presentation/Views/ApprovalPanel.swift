@@ -98,12 +98,46 @@ private struct ApprovalRequestView: View {
                     Text(prompt.headline)
                         .font(.vaultRowTitle)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text(ApprovalText.clean(prompt.requester.requesterLine))
-                        .font(.vaultRowSubtitle)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
+
+            // The app the request is attributed to, verified by its signature and as a running
+            // app: apart from, and above, anything the requester named.
+            if let app = prompt.requester.application {
+                HStack(alignment: .top, spacing: VaultSpacing.s) {
+                    Image(nsImage: ApprovalText.icon(forBundleAt: app.bundlePath))
+                        .resizable()
+                        .frame(width: 20, height: 20)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: VaultSpacing.hair) {
+                        Text("From \(app.name)").font(.vaultRowTitle)
+                        Text(app.bundlePath).font(.vaultValueSmall).foregroundStyle(.secondary)
+                        Text(app.signer).font(.vaultFootnote).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(VaultSpacing.s)
+                .background(VaultChrome.mutedFill, in: RoundedRectangle(cornerRadius: VaultRadius.control, style: .continuous))
+            } else {
+                VaultNote(text: "No verified app is above this request.", tone: .warning)
+            }
+
+            // Every process, full path, requester first; a long middle folded behind a
+            // disclosure, never cut.
+            VStack(alignment: .leading, spacing: VaultSpacing.hair) {
+                ForEach(Array(prompt.requester.processes.enumerated()), id: \.offset) { index, process in
+                    if index == prompt.requester.processes.count - 1, !prompt.requester.collapsedProcesses.isEmpty {
+                        DisclosureGroup("\(prompt.requester.collapsedProcesses.count) more processes") {
+                            ForEach(Array(prompt.requester.collapsedProcesses.enumerated()), id: \.offset) { _, hidden in
+                                ApprovalText.isolatedLine("\(hidden.path) (pid \(hidden.pid))")
+                            }
+                        }
+                        .font(.vaultFootnote)
+                    }
+                    ApprovalText.isolatedLine("\(index == 0 ? "Requester" : "Parent"): \(process.path) (pid \(process.pid))")
+                }
+            }
+            .font(.vaultValueSmall)
+            .foregroundStyle(.secondary)
 
             let lines = ApprovalText.subjectLines(prompt.subject) + model.extraLines.map(ApprovalText.clean)
             if !lines.isEmpty {
@@ -124,15 +158,25 @@ private struct ApprovalRequestView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: VaultSpacing.hair) {
                         ForEach(Array(command.lines.enumerated()), id: \.offset) { _, line in
-                            Text(line)
+                            ApprovalText.isolatedLine(line)
                                 .font(.vaultValueSmall)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
+                        // Allow is enabled once this has been scrolled into view.
+                        Color.clear
+                            .frame(height: 1)
+                            .onScrollVisibilityChange { visible in
+                                if visible { model.hasSeenEndOfCommand = true }
+                            }
                     }
                 }
-                .frame(maxHeight: 180)
+                .frame(maxHeight: ApprovalText.commandViewportHeight)
+                .environment(\.layoutDirection, .leftToRight)
+                if model.requiresScrollingToEnd {
+                    VaultNote(text: "Scroll to see the whole command. It can only be allowed once, after its end has been on screen.", tone: .warning)
+                }
                 if command.withholdsWindow {
                     VaultNote(
                         text: command.isTruncated
@@ -144,8 +188,8 @@ private struct ApprovalRequestView: View {
             }
 
             VStack(alignment: .leading, spacing: VaultSpacing.hair) {
-                Text(ApprovalText.clean(prompt.requester.identityLine))
-                ForEach(Array(prompt.requester.details.enumerated()), id: \.offset) { _, line in
+                Text("Requester's signature: " + ApprovalText.clean(prompt.requester.identityLine))
+                ForEach(Array(prompt.requester.details.filter { !$0.hasPrefix("Requester:") && !$0.hasPrefix("Parent:") && !$0.hasPrefix("App:") }.enumerated()), id: \.offset) { _, line in
                     Text(ApprovalText.clean(line))
                 }
             }
@@ -177,12 +221,20 @@ private struct ApprovalRequestView: View {
                 if let offer = model.windowOffer {
                     Button(offer.label) { model.choose(.allowForWindow) }
                         .buttonStyle(VaultButtonStyle(.secondary))
+                        .help(ApprovalText.windowScopeNote(prompt.subject))
+                        .disabled(!model.canAllow)
                 }
                 Button("Allow Once") { model.choose(.allowOnce) }
                     .buttonStyle(VaultButtonStyle(.primary))
                     .keyboardShortcut(.defaultAction)
+                    .disabled(!model.canAllow)
             }
             .disabled(isAuthenticating)
+            if model.windowOffer != nil, case .run = prompt.subject {
+                Text(ApprovalText.windowScopeNote(prompt.subject))
+                    .font(.vaultFootnote)
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(VaultSpacing.xl)
         .padding(.top, VaultSpacing.s)
@@ -275,17 +327,6 @@ nonisolated enum ApprovalText {
     static let maximumShownArguments = 100
     /// Characters of one argument's visible form shown before it is cut.
     static let maximumShownArgumentLength = 1_000
-    /// A run of one character longer than this is shown counted (`⟨900 × U+2800⟩`).
-    static let collapsedRunLength = 4
-    /// A collapsed run at least this long is suspicious: no window.
-    static let suspiciousRunLength = 16
-    /// Combining marks shown on one base character; more are spelled out.
-    static let maximumCombiningMarks = 2
-
-    /// Characters that draw nothing although their category is "printable": braille blank,
-    /// Hangul fillers, and the like. Spelled out, and suspicious.
-    static let blankLookingScalars: Set<UInt32> = [0x2800, 0x3164, 0x115F, 0x1160, 0xFFA0, 0x1D159, 0x17B4, 0x17B5]
-
     /// The command as the panel shows it: every argument on its own line (`[0] npm`), each as
     /// `visibleArgument` renders it.
     struct CommandLines: Equatable {
@@ -323,6 +364,48 @@ nonisolated enum ApprovalText {
     }
 
     /// Whether the prompt for `subject` must not offer a window.
+    // MARK: The scroll rule
+
+    /// The height of the command list in the panel.
+    static let commandViewportHeight: CGFloat = 180
+    /// Lines of `vaultValueSmall` that fit in it, and characters per line at the panel's width
+    /// (monospaced caption, ~7 pt a character, ~14 pt a line, 400 pt of text).
+    static let visibleCommandLines = 12
+    static let charactersPerCommandLine = 56
+
+    /// Whether `lines` fit the command list without scrolling, counting wrapped lines. A pure
+    /// layout estimate on the conservative side: what does not fit gets no window, a warning,
+    /// and Allow only after its end has been on screen.
+    static func commandFits(_ lines: [String]) -> Bool {
+        var used = 0
+        for line in lines {
+            used += max(1, (line.count + charactersPerCommandLine - 1) / charactersPerCommandLine)
+            if used > visibleCommandLines { return false }
+        }
+        return true
+    }
+
+    /// What an "Allow for N min" window covers for `run`.
+    static func windowScopeNote(_ subject: PromptSubject) -> String {
+        guard case .run = subject else { return "" }
+        return "The window covers only this exact command, environment and program file, in this terminal. Files the program reads (a Makefile, package.json, sources) are not covered."
+    }
+
+    /// A line forced left to right and isolated, so text inside it cannot reorder what is
+    /// around it (right-to-left letters are spelled out anyway: `VisibleText`).
+    static func isolatedLine(_ text: String) -> some View {
+        Text("\u{2066}" + text + "\u{2069}")
+            .environment(\.layoutDirection, .leftToRight)
+    }
+
+    /// The app's icon, from the workspace (cheap; a blank image if it cannot be read).
+    @MainActor
+    static func icon(forBundleAt path: String) -> NSImage {
+        let unquoted = path.hasPrefix("'") && path.hasSuffix("'") ? String(path.dropFirst().dropLast()) : path
+        let expanded = (unquoted as NSString).expandingTildeInPath
+        return NSWorkspace.shared.icon(forFile: expanded)
+    }
+
     static func withholdsWindow(_ subject: PromptSubject) -> Bool {
         guard case let .run(run) = subject else { return false }
         return commandLines(run).withholdsWindow
@@ -332,117 +415,15 @@ nonisolated enum ApprovalText {
         visibleArgument(argument).text
     }
 
-    /// One argument as it can be read unambiguously, nothing drawing blank. A pure function.
-    ///
-    /// - Bare when it is only ASCII letters, digits and `-_./:=@%+,`; otherwise in single
-    ///   quotes (`'\''` for a quote).
-    /// - Default-deny: a character outside printable ASCII is shown as itself only if it is a
-    ///   letter, digit, punctuation or symbol (Unicode general categories L, N, P, S), is not a
-    ///   default-ignorable code point and is not known to draw blank (`blankLookingScalars`).
-    ///   Anything else — control, format (bidirectional), non-ASCII space, private use,
-    ///   unassigned, default-ignorable, blank-looking — reads `⟨U+XXXX⟩`. Combining marks are
-    ///   shown up to `maximumCombiningMarks` per base, then spelled out.
-    /// - A tab reads `⟨tab⟩`, a line break `⟨newline⟩`, a run of spaces `⟨N spaces⟩`, and any
-    ///   other run of one character longer than `collapsedRunLength` `⟨N × c⟩`.
-    /// - `⟨`, `⟩` and `×` are themselves spelled out, so the notation cannot be forged.
-    ///
-    /// `isSuspicious` is set by anything spelled out as a code point and by any run of
-    /// `suspiciousRunLength` or more. Look-alike letters from other scripts cannot be caught
-    /// this way and are not: they draw as themselves, never as blank.
+    /// The shared default-deny rendering (`VisibleText` in PassStoreIPC), used for argv,
+    /// paths and every process name in the requester chain.
     static func visibleArgument(_ argument: String) -> (text: String, isSuspicious: Bool) {
-        let plain = !argument.isEmpty && argument.unicodeScalars.allSatisfy { scalar in
-            scalar.isASCII && (CharacterSet.alphanumerics.contains(scalar) || "-_./:=@%+,".unicodeScalars.contains(scalar))
-        }
-        var suspicious = false
-        // Tokens: each scalar's rendering, with runs of one scalar counted.
-        var runs: [(scalar: Unicode.Scalar, count: Int)] = []
-        for scalar in argument.unicodeScalars {
-            if let last = runs.last, last.scalar == scalar {
-                runs[runs.count - 1].count += 1
-            } else {
-                runs.append((scalar, 1))
-            }
-        }
-        if plain, runs.allSatisfy({ $0.count <= collapsedRunLength }) { return (argument, false) }
-
-        var body = ""
-        var marksOnBase = 0
-        for run in runs {
-            let scalar = run.scalar
-            let category = scalar.properties.generalCategory
-            let isMark = category == .nonspacingMark || category == .enclosingMark || category == .spacingMark
-            let token: String
-            var tokenIsSuspicious = false
-            switch scalar {
-            case " ": token = " "
-            case "\t": token = "⟨tab⟩"
-            case "\n": token = "⟨newline⟩"
-            case "'": token = "'\\''"
-            case "⟨", "⟩", "×": token = codePoint(scalar)
-            default:
-                if scalar.isASCII {
-                    if scalar.value < 0x20 || scalar.value == 0x7F {
-                        token = codePoint(scalar)
-                        tokenIsSuspicious = true
-                    } else {
-                        token = String(Character(scalar))
-                    }
-                } else if isShownAsItself(scalar) {
-                    token = String(Character(scalar))
-                } else {
-                    token = codePoint(scalar)
-                    tokenIsSuspicious = true
-                }
-            }
-
-            if isMark, !tokenIsSuspicious {
-                // Marks stack on the base before them: cap them.
-                let allowed = max(0, maximumCombiningMarks - marksOnBase)
-                let shown = min(allowed, run.count)
-                body += String(repeating: token, count: shown)
-                marksOnBase += shown
-                if run.count > shown {
-                    body += "⟨\(run.count - shown) × \(codePoint(scalar))⟩"
-                    suspicious = true
-                }
-                continue
-            }
-            marksOnBase = 0
-            if tokenIsSuspicious { suspicious = true }
-
-            if scalar == " " {
-                body += run.count == 1 ? " " : "⟨\(run.count) spaces⟩"
-            } else if run.count > collapsedRunLength {
-                body += "⟨\(run.count) × \(token)⟩"
-            } else {
-                body += String(repeating: token, count: run.count)
-            }
-            if run.count >= suspiciousRunLength { suspicious = true }
-        }
-        return ("'" + body + "'", suspicious)
+        let rendering = VisibleText.render(argument)
+        return (rendering.text, rendering.isSuspicious)
     }
 
-    /// Default-deny allow-list for non-ASCII characters.
     static func isShownAsItself(_ scalar: Unicode.Scalar) -> Bool {
-        let properties = scalar.properties
-        guard !properties.isDefaultIgnorableCodePoint, !blankLookingScalars.contains(scalar.value),
-              !properties.isWhitespace
-        else { return false }
-        switch properties.generalCategory {
-        case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter,
-             .decimalNumber, .letterNumber, .otherNumber,
-             .connectorPunctuation, .dashPunctuation, .openPunctuation, .closePunctuation,
-             .initialPunctuation, .finalPunctuation, .otherPunctuation,
-             .mathSymbol, .currencySymbol, .modifierSymbol, .otherSymbol,
-             .nonspacingMark, .enclosingMark, .spacingMark:
-            return true
-        default:
-            return false
-        }
-    }
-
-    private static func codePoint(_ scalar: Unicode.Scalar) -> String {
-        "⟨U+" + String(format: "%04X", scalar.value) + "⟩"
+        VisibleText.isShownAsItself(scalar)
     }
 
     static func clean(_ text: String) -> String {

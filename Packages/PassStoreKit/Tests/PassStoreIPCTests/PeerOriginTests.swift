@@ -212,8 +212,12 @@ struct PeerPresentationTests {
         #expect(text.requesterLine == "passstore ← zsh ← login ← Terminal · ttys003 · ~/code/api")
         #expect(text.details == [
             "Requester: /Applications/PassStore.app/Contents/Helpers/passstore (pid 900)",
+            "Parent: /bin/zsh (pid 800)",
+            "Parent: /usr/bin/login (pid 700)",
             "App: /System/Applications/Utilities/Terminal.app (pid 500). Apple-signed, part of macOS (com.apple.Terminal).",
         ])
+        #expect(text.application?.name == "Terminal")
+        #expect(text.application?.bundlePath == "/System/Applications/Utilities/Terminal.app")
         #expect(text.identityLine == "Code signature could not be checked (not inspected).")
     }
 
@@ -229,6 +233,7 @@ struct PeerPresentationTests {
         #expect(text.requesterLine == "unknown process (pid 900) ← unknown process (pid 800) ← (parent exited) · terminal unknown")
         #expect(text.details == [
             "The requester's executable could not be determined (permission denied); pid 900.",
+            "Parent: unknown path (pid 800)",
             "No running, signed app was found above the requester.",
             "The terminal could not be determined (permission denied).",
             "The working directory could not be determined (the process changed while being inspected).",
@@ -243,14 +248,46 @@ struct PeerPresentationTests {
             F.launchd,
         ], workingDirectory: .observed("/tmp"))
         let text = formatter.present(peer)
-        #expect(text.requesterLine == "passstore ← sh ← unverified app at ~/Library/Caches/x/Visual Studio Code.app · no terminal · /tmp")
-        #expect(text.details[1] == "Not a verified app: ~/Library/Caches/x/Visual Studio Code.app (pid 530). Ad-hoc signed (no developer identity); claims to be “com.example.app”.")
+        #expect(text.requesterLine == "passstore ← sh ← unverified app 'Visual Studio Code.app' · no terminal · /tmp")
+        #expect(text.details.contains("Not a verified app: '~/Library/Caches/x/Visual Studio Code.app' (pid 530). Ad-hoc signed (no developer identity); claims to be “com.example.app”."))
+        #expect(text.application == nil)
+    }
+
+    /// A file named like a chain is one quoted name; the real chain is in the details.
+    @Test func aForgedChainNameIsOneQuotedName() {
+        let peer = F.peer(path: "/tmp/zsh ← login ← Terminal", ancestors: [
+            F.ancestor(800, "/bin/sh", terminal: F.tty, offset: 1),
+            F.ancestor(600, "/Applications/Visual Studio Code.app/Contents/MacOS/Code", offset: 100),
+            F.launchd,
+        ])
+        let text = formatter.present(peer)
+        #expect(text.requesterLine.hasPrefix("'zsh ← login ← Terminal' ← sh ← 'Visual Studio Code'"))
+        #expect(text.processes.first?.path == "'/tmp/zsh ← login ← Terminal'")
+        #expect(text.application?.name == "'Visual Studio Code'")
+
+        let rtl = F.peer(path: "/tmp/\u{202E}gnp.exe", ancestors: [F.terminalApp, F.launchd])
+        #expect(formatter.present(rtl).requesterLine.contains("⟨U+202E⟩"))
+        let hebrew = F.peer(path: "/tmp/a/\u{05D0}\u{05D1}/b", ancestors: [F.terminalApp, F.launchd])
+        #expect(formatter.present(hebrew).details.first?.contains("⟨U+05D0⟩") == true)
+    }
+
+    /// Filler processes cannot push the app out of the prompt: the middle folds, the app stays.
+    @Test func fillerNeverHidesTheApp() {
+        let filler = (0..<40).map { F.ancestor(pid_t(800 - $0), "/bin/sh", terminal: F.tty, offset: UInt64($0 + 1)) }
+        let peer = F.peer(ancestors: filler + [F.terminalApp, F.launchd])
+        let text = formatter.present(peer)
+        #expect(text.application?.name == "Terminal")
+        #expect(text.requesterLine.contains("… 36 more processes … ← sh ← Terminal"))
+        #expect(text.processes.count + text.collapsedProcesses.count == 41)
     }
 
     @Test func longChainsAreCut() {
         let ancestors = (0..<10).map { F.ancestor(pid_t(800 - $0), "/bin/sh", offset: UInt64($0 + 1)) } + [F.launchd]
         let text = PeerDescriptionFormatter(maximumChainLength: 4).present(F.peer(terminal: .observed(.none), ancestors: ancestors, workingDirectory: .observed("/tmp")))
-        #expect(text.requesterLine == "passstore ← sh ← sh ← sh ← … · no terminal · /tmp")
+        // The middle is folded, never the ends; every process is still listed with its path.
+        #expect(text.requesterLine == "passstore ← sh ← … 8 more processes … ← sh · no terminal · /tmp")
+        #expect(text.collapsedProcesses.count == 8)
+        #expect(text.details.filter { $0.hasPrefix("Parent: /bin/sh") }.count == 10)
     }
 
     @Test func homeIsOnlyAbbreviatedAtAComponentBoundary() {

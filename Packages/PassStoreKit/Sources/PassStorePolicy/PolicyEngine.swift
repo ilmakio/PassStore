@@ -34,6 +34,7 @@ public struct PolicyEngine: Sendable {
     private var admitted: [Date] = []
     private var recentDenials: [RateLimitKey: [Date]] = [:]
     private var blocked: [RateLimitKey: Date] = [:]
+    private var blockCauses: [RateLimitKey: String] = [:]
 
     /// Denials count per terminal session and, separately, per running app: a new pty
     /// (`script`) makes a new session, but not a new app.
@@ -113,10 +114,10 @@ public struct PolicyEngine: Sendable {
         let now = clock.now()
         switch outcome {
         case .denied:
-            recordDenial(for: prompt.session, at: now)
+            recordDenial(for: RateLimitKey.keys(for: prompt.session), at: now, cause: prompt.requester.details.first)
             return .refused(.user)
         case .timedOut:
-            recordDenial(for: prompt.session, at: now)
+            recordDenial(for: RateLimitKey.keys(for: prompt.session), at: now, cause: prompt.requester.details.first)
             return .refused(.timeout)
         case .cancelled:
             return .refused(.cancelled)
@@ -140,12 +141,32 @@ public struct PolicyEngine: Sendable {
         }
     }
 
-    /// A refusal that was not an answered prompt, such as a connection caught with another
-    /// process talking than the one inspected (`PeerBinding`): it counts toward the requester's
-    /// session denial budget like a denial. A peer with no local session counts nowhere.
+    /// A refusal that was not an answered prompt (refused at connect, or caught with another
+    /// process talking than the one inspected): it counts toward the requester's *session*
+    /// only, never its app, so one process cannot lock the person out of a whole terminal app;
+    /// and not while that session is already blocked, so it cannot extend a block either. A
+    /// peer with no local session counts nowhere.
     public mutating func recordRefusal(from peer: PeerDescription) {
         guard let session = OriginClassifier.classify(peer).sessionAnchor else { return }
-        recordDenial(for: session, at: clock.now())
+        let cause = peer.executablePath.value.map { "\($0) (pid \(peer.pid))" } ?? "pid \(peer.pid)"
+        recordDenial(for: [.session(session)], at: clock.now(), cause: cause)
+    }
+
+    /// What caused the block that applies to `peer`'s session or app, if one does: the
+    /// requester of the denial that completed it.
+    public func blockCause(for peer: PeerDescription) -> String? {
+        guard let session = OriginClassifier.classify(peer).sessionAnchor else { return nil }
+        let now = clock.now()
+        return RateLimitKey.keys(for: session).first { (blocked[$0] ?? .distantPast) > now }.flatMap { blockCauses[$0] }
+    }
+
+    /// Clears every rate-limit block and the denial history (the person asked, or unlocked
+    /// the vault). Windows are untouched.
+    public mutating func resetRateLimits() {
+        blocked.removeAll()
+        blockCauses.removeAll()
+        recentDenials.removeAll()
+        admitted.removeAll()
     }
 
     // MARK: - Events, revocation, settings
@@ -189,13 +210,22 @@ public struct PolicyEngine: Sendable {
         case let .list(filter), let .completions(filter):
             return .metadata(session: session, filter: filter)
         case let .run(run):
+            // A window covers only this exact command, environment and program file. Without
+            // the environment digest or the file's identity there is nothing to bind, and a
+            // program that runs other code (a script, an interpreter, a launcher such as `env`)
+            // is not covered by its own file's identity: per request only.
+            guard let environmentDigest = run.environmentDigest, let executable = run.executable,
+                  !executable.isScript, !runsOtherCode(run.executablePath)
+            else { return nil }
             return .run(
                 session: session,
                 argumentsDigest: run.argumentsDigest,
                 executablePath: run.executablePath,
                 workingDirectory: run.workingDirectory,
                 variables: Set(run.variables.map { VariableBinding(name: $0.name, source: $0.source) }),
-                allowReserved: run.allowReserved
+                allowReserved: run.allowReserved,
+                environmentDigest: environmentDigest,
+                executable: executable
             )
         case .scanStaged:
             // No window: the repository path is only what the client claims, and each scan is
@@ -237,12 +267,25 @@ public struct PolicyEngine: Sendable {
     }
 
     /// A reserved name among the variables a `.env` item provides, for the caller to refuse
-    /// after the approval (see `requestRuleViolation`).
+    /// after the approval (see `requestRuleViolation`). Refused whatever `--allow-reserved`
+    /// says: what an item defines is not the person's choice of name (the tool agrees).
     public static func reservedEnvItemVariable(in run: RunAccess) -> PolicyDenial? {
-        guard !run.allowReserved,
-              let variable = run.variables.first(where: { $0.origin == .envItem && ReservedVariableNames.isReserved($0.name) })
+        guard let variable = run.variables.first(where: { $0.origin == .envItem && ReservedVariableNames.isReserved($0.name) })
         else { return nil }
         return .reservedVariableName(variable.name)
+    }
+
+    /// Programs whose own file says nothing about the code they run: interpreters, and
+    /// launchers that run a program named in their arguments.
+    public static let launcherNames: Set<String> = [
+        "env", "xargs", "nohup", "nice", "time", "timeout", "caffeinate", "sudo", "doas", "open", "script", "arch",
+        "exec", "command", "npx", "bunx", "pnpx", "uvx", "pipx", "make", "gmake", "just", "task",
+    ]
+
+    /// An interpreter (`OriginClassifier.isInterpreter`) or a launcher (`launcherNames`).
+    public static func runsOtherCode(_ executablePath: String) -> Bool {
+        let name = executablePath.split(separator: "/").last.map(String.init)?.lowercased() ?? ""
+        return OriginClassifier.isInterpreter(executablePath) || launcherNames.contains(name)
     }
 
     // MARK: - Helpers
@@ -306,15 +349,18 @@ public struct PolicyEngine: Sendable {
     private mutating func pruneRateLimitHistory(at now: Date) {
         let interval = settings.rateLimits.denialInterval
         blocked = blocked.filter { now < $0.value }
+        blockCauses = blockCauses.filter { blocked[$0.key] != nil }
         recentDenials = recentDenials.compactMapValues { times in
             let recent = times.filter { $0 > now - interval && $0 <= now }
             return recent.isEmpty ? nil : recent
         }
     }
 
-    private mutating func recordDenial(for session: SessionAnchor, at now: Date) {
+    /// Counts a denial against each key, except keys already blocked: a block runs its
+    /// course and is never extended by what happens during it.
+    private mutating func recordDenial(for keys: [RateLimitKey], at now: Date, cause: String?) {
         let limits = settings.rateLimits
-        for key in RateLimitKey.keys(for: session) {
+        for key in keys where (blocked[key] ?? .distantPast) <= now {
             let threshold: Int
             switch key {
             case .session: threshold = limits.denialThreshold
@@ -324,6 +370,7 @@ public struct PolicyEngine: Sendable {
             times.append(now)
             if times.count >= threshold {
                 blocked[key] = now.addingTimeInterval(limits.sessionBlockDuration)
+                blockCauses[key] = cause
                 recentDenials[key] = nil
             } else {
                 recentDenials[key] = times

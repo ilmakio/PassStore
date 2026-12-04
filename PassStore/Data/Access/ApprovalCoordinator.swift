@@ -38,10 +38,23 @@ final class ApprovalRequestModel: Identifiable {
 
     var id: PromptID { prompt.id }
 
-    /// The "Allow for N min" option, when there is one to show.
+    /// The "Allow for N min" option, when there is one to show: never for a command the panel
+    /// cannot show whole without scrolling, cut, or with characters spelled out.
     var windowOffer: WindowOffer? {
-        allowsWindow && !ApprovalText.withholdsWindow(prompt.subject) ? prompt.windowOffer : nil
+        allowsWindow && !ApprovalText.withholdsWindow(prompt.subject) && !requiresScrollingToEnd ? prompt.windowOffer : nil
     }
+
+    /// The command does not fit the panel without scrolling (`ApprovalText.commandFits`).
+    var requiresScrollingToEnd: Bool {
+        guard case let .run(run) = prompt.subject else { return false }
+        return !ApprovalText.commandFits(ApprovalText.commandLines(run).lines)
+    }
+
+    /// Set by the panel once the end of the command has been scrolled into view.
+    var hasSeenEndOfCommand = false
+
+    /// Allow is enabled only once the whole command has been on screen.
+    var canAllow: Bool { !requiresScrollingToEnd || hasSeenEndOfCommand }
 
     init(prompt: ApprovalPrompt, extraLines: [String] = [], allowsWindow: Bool = true) {
         self.prompt = prompt
@@ -126,7 +139,8 @@ enum UnlockWaitResult: Equatable {
     case expired
 }
 
-/// One prompt at a time, first in first out, identical requests coalesced (`ApprovalQueue`);
+/// One prompt at a time, first in first out, one prompt per request — identical requests are
+/// never combined, so an approval serves only the requester its prompt names (`ApprovalQueue`);
 /// a timeout per prompt; user presence before every approval; everything voided at once on
 /// lock, sleep, screen lock or a session switch.
 ///
@@ -284,6 +298,8 @@ final class ApprovalCoordinator {
             finishCurrent(.denied)
             return
         }
+        // The whole command must have been on screen before anything is allowed.
+        guard model.canAllow else { return }
         let window = choice == .allowForWindow ? model.windowOffer : nil
         let outcome: ApprovalOutcome = window != nil ? .approvedForWindow : .approvedOnce
         model.phase = .authenticating
@@ -328,27 +344,35 @@ final class ApprovalCoordinator {
         }
     }
 
-    /// The longest requester text the system sheet gets.
-    static let maximumReasonRequesterLength = 80
+    /// The longest item or program text the system sheet gets.
+    static let maximumReasonSubjectLength = 60
 
-    /// "give a value to passstore ← zsh ← Terminal", and "for 10 min in this terminal" when a
-    /// window was chosen, so the sheet says what the finger approves even if the click that led
-    /// to it was not the person's. LocalAuthentication prefixes it with "PassStore is trying to".
-    /// Requester text is cleaned like the panel's and capped.
+    /// What the Touch ID sheet says (LocalAuthentication prefixes it with "PassStore is trying
+    /// to"): the verb and the item or program, rendered like the panel and capped, never the
+    /// requester chain (whose names the requester controls), and "for 10 min in this
+    /// terminal" when a window was chosen — so the finger approves what the sheet says even if
+    /// the click that led to it was not the person's.
     static func authenticationReason(for prompt: ApprovalPrompt, window: WindowOffer?) -> String {
-        var chain = ApprovalText.clean(prompt.requester.requesterLine.components(separatedBy: " · ").first ?? "")
-        if chain.count > maximumReasonRequesterLength {
-            chain = String(chain.prefix(maximumReasonRequesterLength - 1)) + "…"
+        func capped(_ text: String) -> String {
+            let rendered = VisibleText.render(text).text
+            return rendered.count > maximumReasonSubjectLength ? String(rendered.prefix(maximumReasonSubjectLength - 1)) + "…" : rendered
         }
-        let verb: String = switch prompt.verb {
-        case .get: "give a value to"
-        case .copy: "copy a value for"
-        case .run: "give variables to"
-        case .list, .completions: "list item names for"
-        case .scanStaged, .scanPaths: "check files for"
-        default: "answer"
+        var reason: String
+        switch prompt.subject {
+        case let .value(access, .requester):
+            reason = "give \(capped(access.fieldLabel)) of \(capped(access.itemTitle)) to a terminal command"
+        case let .value(access, .clipboard):
+            reason = "copy \(capped(access.fieldLabel)) of \(capped(access.itemTitle)) to the clipboard"
+        case let .run(run):
+            let count = run.variables.count
+            reason = "give \(count) variable\(count == 1 ? "" : "s") to \(capped(run.programName))"
+        case .metadata:
+            reason = "list item names for a terminal command"
+        case .stagedScan, .pathScan:
+            reason = "check files for stored secrets"
+        case .sshSign:
+            reason = "sign with an SSH key"
         }
-        var reason = "\(verb) \(chain.isEmpty ? "a terminal request" : chain)"
         if let window {
             // "Allow for 10 min in this terminal" → "for 10 min in this terminal".
             reason += ", " + window.label.replacingOccurrences(of: "Allow ", with: "")

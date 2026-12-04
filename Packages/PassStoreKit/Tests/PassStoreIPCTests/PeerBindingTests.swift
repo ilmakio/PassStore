@@ -48,7 +48,7 @@ struct PeerBindingTests {
             # make the child the peer the kernel reports.
             my $go = <STDIN>;
             print $s "x";
-            select(undef, undef, undef, 20);
+            for (1..400) { last if getppid() == 1; select(undef, undef, undef, 0.05); }
             """, socket.path])
         defer {
             // The helpers sleep; nothing to wait for.
@@ -128,9 +128,9 @@ struct PeerBindingTests {
         let child = try Child("/usr/bin/perl", ["-MIO::Socket::UNIX", "-e", """
             my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; $s->autoflush(1);
             print $s "q";
-            if (fork()) { select(undef, undef, undef, 20); exit 0; }
+            if (fork()) { for (1..400) { last if getppid() == 1; select(undef, undef, undef, 0.05); } exit 0; }
             my $answer; sysread($s, $answer, 1);
-            select(undef, undef, undef, 20);
+            for (1..400) { last if getppid() == 1; select(undef, undef, undef, 0.05); }
             """, socket.path])
         defer {
             // The helpers sleep; nothing to wait for.
@@ -184,4 +184,77 @@ private func waitUntil(_ condition: () -> Bool) -> Bool {
         usleep(10_000)
     }
     return condition()
+}
+
+
+/// M5: which calls on a shared socket make `LOCAL_PEERTOKEN` name the caller. Measured with a
+/// forked `perl` child (the parent connected and then stays idle); the same table is in
+/// `PeerBinding`'s documentation. Waits that block are read 0.3 s after the child entered them.
+/// `poll(2)` and `kqueue` waits (which do name the waiter) were measured with a C program only:
+/// Perl's `IO::Poll` does not reach `poll(2)` the same way, and Perl has no `kqueue`.
+@Suite("Who the peer token names", .serialized, .timeLimit(.minutes(2)))
+struct PeerTokenTableTests {
+    enum Credit { case child, connector }
+
+    static let table: [(String, String, Credit, Bool)] = [
+        // (name, perl operation on $s in the child, who the token names, does the test write first)
+        ("nothing", "1;", .connector, false),
+        ("write", "syswrite($s, 'x');", .child, false),
+        ("send", "send($s, 'x', 0);", .child, false),
+        ("read with data waiting", "sysread($s, my $b, 1);", .child, true),
+        ("recv MSG_PEEK with data", "recv($s, my $b, 1, MSG_PEEK);", .child, true),
+        ("ioctl FIONREAD", "my $n = pack('L', 0); ioctl($s, 0x4004667f, $n);", .connector, false),
+        ("getsockopt", "getsockopt($s, SOL_SOCKET, SO_TYPE);", .connector, false),
+        ("setsockopt", "setsockopt($s, SOL_SOCKET, SO_RCVBUF, 65536);", .connector, false),
+        ("shutdown(SHUT_WR)", "shutdown($s, 1);", .connector, false),
+        ("blocked in select", "WAIT; my $r = ''; vec($r, fileno($s), 1) = 1; select(my $o = $r, undef, undef, 5);", .connector, false),
+        ("blocked in read", "WAIT; sysread($s, my $b, 1);", .child, false),
+    ]
+
+    @Test(arguments: table.indices)
+    func whoTheTokenNames(_ index: Int) throws {
+        let (name, operation, expected, writeFirst) = Self.table[index]
+        let socket = try TemporarySocket()
+        defer { socket.close() }
+        let childFile = socket.directory + "/child"
+        let doneFile = socket.directory + "/done"
+        // `WAIT;` marks a blocking wait: the child says it is about to enter it.
+        let marked = operation.hasPrefix("WAIT;")
+            ? "open(my $d, '>', $ARGV[2]); close($d);" + operation.dropFirst(5)
+            : operation + " open(my $d, '>', $ARGV[2]); close($d);"
+        let script = """
+            use Socket qw(SOL_SOCKET SO_TYPE SO_RCVBUF MSG_PEEK);
+            my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; $s->autoflush(1);
+            my $pid = fork();
+            if ($pid) { open(my $f, '>', $ARGV[1]); print $f $pid; close($f); for (1..400) { select(undef, undef, undef, 0.05); } exit 0; }
+            for (1..100) { last if -e $ARGV[1]; select(undef, undef, undef, 0.01); }
+            \(marked)
+            for (1..400) { last if getppid() == 1; select(undef, undef, undef, 0.05); }
+            """
+        let parent = try Child("/usr/bin/perl", ["-MIO::Socket::UNIX", "-e", script, socket.path, childFile, doneFile])
+        defer {
+            kill(parent.pid, SIGKILL)
+            parent.stop()
+        }
+        let connection = try socket.accept()
+        defer { close(connection) }
+        if writeFirst { #expect(write(connection, "y", 1) == 1) }
+
+        #expect(Self.waitForFile(doneFile), "\(name): the child never got there")
+        if operation.hasPrefix("WAIT;") { usleep(300_000) }
+        let childPID = pid_t((try? String(contentsOfFile: childFile, encoding: .utf8)).flatMap { Int32($0) } ?? -1)
+        let token = try PeerAuditToken.ofPeer(socket: connection)
+        switch expected {
+        case .child: #expect(token.pid == childPID, "\(name): expected the child")
+        case .connector: #expect(token.pid == parent.pid, "\(name): expected the connecting parent")
+        }
+    }
+
+    static func waitForFile(_ path: String) -> Bool {
+        for _ in 0..<500 {
+            if FileManager.default.fileExists(atPath: path) { return true }
+            usleep(10_000)
+        }
+        return false
+    }
 }

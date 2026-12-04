@@ -49,6 +49,9 @@ final class VaultAccessService: IPCRequestHandling {
     /// 7.7 billion on short lines, so this is about two seconds of work at most, off the main
     /// actor and cancellable.
     var scanWorkLimit = 4_000_000_000
+    /// Lines one approved scan may check: generous for a real staged diff, small enough that
+    /// one approval cannot test millions of candidate strings against the vault.
+    var scanLineLimit = 100_000
 
     private let vault: any VaultAccessReading
     private var policy: PolicyEngine
@@ -111,6 +114,8 @@ final class VaultAccessService: IPCRequestHandling {
     }
 
     func vaultDidUnlock() {
+        // Whoever unlocked is the person: a lockout set by a local process ends here.
+        policy.resetRateLimits()
         approvals.vaultDidUnlock()
     }
 
@@ -151,19 +156,49 @@ final class VaultAccessService: IPCRequestHandling {
             policy.recordRefusal(from: peer)
         }
         guard let requester = current ?? inspected else { return }
-        auditLog.record(AccessLogEntry(
+        auditLog.recordRefusal(AccessLogEntry(
             time: clock.now(), verb: verb ?? AccessVerb(rawValue: "handshake"), outcome: .denied, reason: Self.peerChangedReason,
             targets: AccessLogEntry.Targets(), requester: AccessLogEntry.Requester(requester)
         ))
     }
 
+    /// Refused at connect (code requirement, bytes before the challenge, no challenge, a
+    /// silent client, too many connections). Counted against the requester's *session* only
+    /// and never while it is already blocked (`PolicyEngine.recordRefusal`), and logged as an
+    /// aggregate. `observed` is nil when the server could not afford to describe the peer.
     func connectionRefused(_ connection: IPCConnectionID, observed: PeerDescription?, reason: String) {
-        guard let observed else { return }
-        policy.recordRefusal(from: observed)
-        auditLog.record(AccessLogEntry(
+        if let observed { policy.recordRefusal(from: observed) }
+        let requester = observed.map(AccessLogEntry.Requester.init)
+            ?? AccessLogEntry.Requester(pid: 0, path: nil, ancestors: [], ancestryEnd: "unknown", terminal: nil, workingDirectory: nil,
+                                        signingIdentifier: nil, teamIdentifier: nil, signature: "unknown", origin: "undetermined")
+        auditLog.recordRefusal(AccessLogEntry(
             time: clock.now(), verb: AccessVerb(rawValue: "handshake"), outcome: .denied, reason: reason,
-            targets: AccessLogEntry.Targets(), requester: AccessLogEntry.Requester(observed)
+            targets: AccessLogEntry.Targets(), requester: requester
         ))
+    }
+
+    /// Clears every rate-limit block (the person asked: Settings, later). Also done on unlock.
+    func resetRateLimits() {
+        policy.resetRateLimits()
+    }
+
+    /// Logs a decision: refusals no person saw go to the aggregate, so they cannot evict the
+    /// decisions that matter.
+    private func log(_ entry: AccessLogEntry) {
+        switch entry.outcome {
+        case .remoteDenied, .rateLimited: auditLog.recordRefusal(entry)
+        case .denied where entry.reason != "user" && entry.reason != "timeout": auditLog.recordRefusal(entry)
+        default: auditLog.record(entry)
+        }
+    }
+
+    /// The error for a decision, naming what caused a rate-limit block.
+    private func errorResponse(for decision: PolicyDecision, peer: PeerDescription) -> ErrorResponse {
+        var response = Self.errorResponse(for: decision)
+        if case .deny(.sessionRateLimited) = decision, let cause = policy.blockCause(for: peer) {
+            response.message = "Too many denied requests from this terminal, the last from \(VisibleText.render(cause).text); try again in a few minutes, or reset the limits in PassStore."
+        }
+        return response
     }
 
     /// The access-log reason for a connection whose peer changed.
@@ -191,10 +226,10 @@ final class VaultAccessService: IPCRequestHandling {
         let decision = policy.evaluate(placeholder, from: context.peer, environment: environment())
         switch decision {
         case .deny:
-            auditLog.record(lockedEntry(placeholder, peer: context.peer, decision: decision))
-            return .error(Self.errorResponse(for: decision))
+            log(lockedEntry(placeholder, peer: context.peer, decision: decision))
+            return .error(errorResponse(for: decision, peer: context.peer))
         case .failOpen:
-            auditLog.record(lockedEntry(placeholder, peer: context.peer, decision: decision))
+            log(lockedEntry(placeholder, peer: context.peer, decision: decision))
             return Self.stagedScanSkipped
         case let .needsApproval(prompt):
             _ = policy.resolve(prompt, outcome: .cancelled)
@@ -209,7 +244,7 @@ final class VaultAccessService: IPCRequestHandling {
         if case .status = request {
             let decision = policy.evaluate(.status, from: peer, environment: environment())
             auditLog.record(AccessLogEntry(time: clock.now(), request: .status, peer: peer, decision: decision))
-            guard case .allow = decision else { return .error(Self.errorResponse(for: decision)) }
+            guard case .allow = decision else { return .error(errorResponse(for: decision, peer: context.peer)) }
             return .status(StatusResult(isLocked: !vault.isUnlocked))
         }
         guard !cancelledConnections.contains(context.connection) else { return Self.cancelledResponse }
@@ -229,9 +264,9 @@ final class VaultAccessService: IPCRequestHandling {
         let decision = policy.evaluate(placeholder, from: peer, environment: environment())
         switch decision {
         case .deny, .failOpen:
-            auditLog.record(lockedEntry(placeholder, peer: peer, decision: decision))
+            log(lockedEntry(placeholder, peer: peer, decision: decision))
             if case .failOpen = decision { return Self.stagedScanSkipped }
-            return .error(Self.errorResponse(for: decision))
+            return .error(errorResponse(for: decision, peer: context.peer))
         case let .needsApproval(prompt):
             // The real prompt is built once the vault can say what the request is about.
             _ = policy.resolve(prompt, outcome: .cancelled)
@@ -301,7 +336,9 @@ final class VaultAccessService: IPCRequestHandling {
                 variables: (run.variables ?? []).map {
                     RunVariable(name: $0.name, source: ItemFieldReference(itemID: unknownItem), origin: .explicitVariable)
                 },
-                allowReserved: run.allowReserved ?? false
+                allowReserved: run.allowReserved ?? false,
+                environmentDigest: run.environmentDigest,
+                executable: run.executable
             ))
         case let .scan(begin, _):
             if begin.mode == .staged, let repository = begin.repositoryPath {
@@ -365,10 +402,10 @@ final class VaultAccessService: IPCRequestHandling {
             let decision = policy.evaluate(placeholder, from: peer, environment: environment())
             switch decision {
             case .deny, .failOpen, .needsUnlock:
-                auditLog.record(lockedEntry(placeholder, peer: peer, decision: decision))
-                return .error(Self.errorResponse(for: decision))
+                log(lockedEntry(placeholder, peer: peer, decision: decision))
+                return .error(errorResponse(for: decision, peer: context.peer))
             case .allow:
-                auditLog.record(lockedEntry(placeholder, peer: peer, decision: decision))
+                log(lockedEntry(placeholder, peer: peer, decision: decision))
                 return rejection.message
             case let .needsApproval(prompt):
                 let lines = Self.requestedLines(request) + ["PassStore says whether this matches anything only if you allow it."]
@@ -387,8 +424,8 @@ final class VaultAccessService: IPCRequestHandling {
             auditLog.record(AccessLogEntry(time: clock.now(), request: accessRequest, peer: peer, decision: decision))
             return await serve(resolved, context: context, generation: eventGeneration)
         case .deny, .failOpen, .needsUnlock:
-            auditLog.record(AccessLogEntry(time: clock.now(), request: accessRequest, peer: peer, decision: decision))
-            return .error(Self.errorResponse(for: decision))
+            log(AccessLogEntry(time: clock.now(), request: accessRequest, peer: peer, decision: decision))
+            return .error(errorResponse(for: decision, peer: peer))
         case let .needsApproval(prompt):
             switch await approve(prompt, request: accessRequest, logTargets: AccessLogEntry.Targets(accessRequest),
                                  context: context, extraLines: Self.extraLines(for: resolved), allowsWindow: true) {
@@ -578,7 +615,9 @@ final class VaultAccessService: IPCRequestHandling {
             workingDirectory: run.workingDirectory,
             variables: variables,
             sourceTitles: sourceTitles,
-            allowReserved: run.allowReserved ?? false
+            allowReserved: run.allowReserved ?? false,
+            environmentDigest: run.environmentDigest,
+            executable: run.executable
         )
         return .run(access, oneTimeCodeSources: oneTimeCodeSources)
     }
@@ -616,6 +655,9 @@ final class VaultAccessService: IPCRequestHandling {
             case .requester:
                 return .value(ValueResult(itemID: access.target.itemID, fieldKey: fieldKey, value: value.string))
             case .clipboard:
+                // The clipboard is a release in itself: the requester is checked once more
+                // right before it, with no suspension point in between.
+                guard context.isConnected(), peerIsStillTheRequester(context, verb: .copy) else { return Self.cancelledResponse }
                 clipboard.copy(value.string, label: access.fieldLabel)
                 return .copied(CopyResult(itemID: access.target.itemID, fieldKey: fieldKey, clearAfterSeconds: Int(clipboardClearInterval())))
             }
@@ -665,11 +707,14 @@ final class VaultAccessService: IPCRequestHandling {
         let needles = SecretScanner.needles(from: candidates)
         let inputs = blobs.map { SecretScanBlob(path: $0.path, data: $0.data) }
         let limit = scanWorkLimit
+        let lineLimit = scanLineLimit
         let task = Task.detached(priority: .userInitiated) { () -> ScanOutcome in
             var work = 0
+            var lines = 0
             for input in inputs where input.data.count <= SecretScanner.maximumFileBytes {
                 work += SecretScanner.workUnits(of: input.data, needleCount: needles.count)
-                if work > limit { return .tooMuchWork }
+                lines += SecretScanner.lineCount(of: input.data)
+                if work > limit || lines > lineLimit { return .tooMuchWork }
             }
             let report = SecretScanner.scan(blobs: inputs, needles: needles, isCancelled: { Task.isCancelled })
             return Task.isCancelled ? .cancelled : .findings(report.findings)

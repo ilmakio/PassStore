@@ -344,6 +344,16 @@ nonisolated enum SecretScanner {
         return total
     }
 
+    /// Lines in `data` as the matching splits them (line feeds plus one).
+    static func lineCount(of data: Data) -> Int {
+        var count = 0
+        forEachLine(in: data) { _, _, _ in
+            count += 1
+            return true
+        }
+        return count
+    }
+
     private static func needleBytes(_ needles: [SecretScanNeedle]) -> [[UInt8]] {
         needles.map { Array($0.value.utf8) }
     }

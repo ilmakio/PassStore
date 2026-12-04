@@ -63,9 +63,11 @@ struct TerminalAccessIntegrationTests {
         client = nil
 
         #expect(await eventuallyAcrossThreads { fixture.service.presenter.current == nil })
-        #expect(fixture.service.auditLog.entries.last?.outcome == .cancelled)
+        // The log entry is written when the service's wait resumes, after the prompt is gone:
+        // wait for it rather than assume it is already there.
+        #expect(await eventuallyAcrossThreads { fixture.service.auditLog.timeline.last?.outcome == .cancelled })
         // An ordinary exit is not an impersonation.
-        #expect(!fixture.service.auditLog.entries.contains { $0.reason == VaultAccessService.peerChangedReason })
+        #expect(!fixture.service.auditLog.timeline.contains { $0.reason == VaultAccessService.peerChangedReason })
         #expect(fixture.service.service.approvals.pendingApprovalCount == 0)
         #expect(await eventuallyAcrossThreads { fixture.server.connectionCount == 0 })
     }
@@ -216,8 +218,8 @@ struct IPCServerLimitTests {
         _ = await first.receive()
         #expect(await first.receive() == .message(.event(Event(kind: .awaitingApproval))))
 
+        // Refused at capture: the app sends no challenge, only the refusal.
         let second = try TestIPCClient(path: try directory.socketPath)
-        try second.hello()
         let messages = await second.receiveAll()
         guard case let .error(error)? = messages.last else {
             Issue.record("expected a refusal: \(messages)")
@@ -281,7 +283,6 @@ struct IPCServerLimitTests {
             held.append(client)
         }
         let third = try TestIPCClient(path: try directory.socketPath)
-        try third.hello()
         let messages = await third.receiveAll()
         guard case let .error(error)? = messages.last else {
             Issue.record("expected a refusal: \(messages)")
@@ -289,5 +290,60 @@ struct IPCServerLimitTests {
         }
         #expect(error.reason == .rateLimited)
         handler.releaseAll()
+    }
+
+    /// M2: the per-session cap applies at capture, before the app sends anything, and the
+    /// refusal is reported.
+    @Test func capsApplyAtCaptureBeforeTheChallenge() async throws {
+        let directory = try TemporarySocketDirectory()
+        defer { directory.remove() }
+        let handler = ScriptedHandler()
+        handler.holdsRequests = true
+        let server = try makeServer(directory, handler) { $0.maximumConnectionsPerSession = 1 }
+        defer { server.stop() }
+
+        let first = try TestIPCClient(path: try directory.socketPath)
+        try first.hello()
+        try first.send(.status(StatusRequest()))
+        _ = await first.receive()
+        #expect(await first.receive() == .message(.event(Event(kind: .awaitingApproval))))
+
+        let second = try TestIPCClient(path: try directory.socketPath)
+        let messages = await second.receiveAll()
+        #expect(!messages.contains { if case .challenge = $0 { true } else { false } })
+        guard case let .error(error)? = messages.last else { Issue.record("expected a refusal: \(messages)"); return }
+        #expect(error.reason == .rateLimited)
+        #expect(await eventuallyAcrossThreads { handler.refusals.contains { $0.reason == "overConnectionCap" } })
+        handler.releaseAll()
+    }
+
+    /// M2: a client that passes the code check and then says nothing is refused quickly, and
+    /// that is counted.
+    @Test func aSilentClientIsRefusedAndCounted() async throws {
+        let directory = try TemporarySocketDirectory()
+        defer { directory.remove() }
+        let handler = ScriptedHandler()
+        let server = try makeServer(directory, handler) { $0.handshakeTimeout = 0.1 }
+        defer { server.stop() }
+        let client = try TestIPCClient(path: try directory.socketPath)
+        _ = await client.receiveAll()
+        #expect(await eventuallyAcrossThreads { handler.refusals.contains { $0.reason == "handshakeTimeout" } })
+        #expect(IPCServer.Configuration(socketPath: try directory.socketPath, app: BuildIdentity(version: "1", build: "1")).handshakeTimeout == 2)
+    }
+
+    /// The tool's own `hello` nonce is echoed, under a declared capability.
+    @Test func theHelloNonceIsEchoed() async throws {
+        let directory = try TemporarySocketDirectory()
+        defer { directory.remove() }
+        let handler = ScriptedHandler()
+        let server = try makeServer(directory, handler) { _ in }
+        defer { server.stop() }
+        let client = try TestIPCClient(path: try directory.socketPath)
+        try client.readChallenge()
+        let nonce = Data((0..<32).map { UInt8($0) })
+        try client.send(.hello(ClientHello(cliVersion: "2.0.0", cliBuild: "1", nonce: nonce)))
+        guard case let .message(.hello(reply)) = await client.receive() else { Issue.record("no hello"); return }
+        #expect(reply.nonce == nonce)
+        #expect(reply.capabilities.contains(ServerCapability.helloNonce))
     }
 }

@@ -7,7 +7,7 @@ import Testing
 /// `VaultAccessService` against a real in-memory vault, with a scripted approval panel, a fake
 /// authenticator and hand-fired timers. Nothing here raises a real Touch ID or password prompt.
 @MainActor
-@Suite(.serialized)
+@Suite(.serialized, .timeLimit(.minutes(2)))
 struct VaultAccessServiceTests {
     // Obviously fake values: tests never hold real secrets.
     nonisolated static let apiKey = "example-api-key-not-real-0001"
@@ -112,10 +112,24 @@ struct VaultAccessServiceTests {
         .get(ValueRequest(reference: WireReference(workspace: "api", environment: environment, item: item, field: field)))
     }
 
-    nonisolated static func run(_ arguments: [String] = ["npm", "start"], variables: [VariableRequest]? = nil) -> IPCRequest {
+    nonisolated static let inheritedEnvironment = ["HOME=/Users/example", "TERM=xterm-256color"]
+    nonisolated static let programFile = ExecutableIdentity(
+        device: 16_777_230, inode: 4_242_424, size: 1_048_576, modifiedSeconds: 1_790_000_000, modifiedNanoseconds: 0,
+        cdhash: Data(repeating: 0xAB, count: 20), isScript: false
+    )
+
+    /// A `run` request as the tool sends it: with the environment digest and the program
+    /// file's identity, so a window can bind to them.
+    nonisolated static func run(
+        _ arguments: [String] = ["npm", "start"],
+        variables: [VariableRequest]? = nil,
+        environment: [String] = inheritedEnvironment,
+        file: ExecutableIdentity? = programFile
+    ) -> IPCRequest {
         .run(RunRequest(
             workspace: "api", environment: "Prod", variables: variables,
-            executablePath: "/opt/homebrew/bin/npm", arguments: arguments, workingDirectory: "/Users/example/code/api"
+            executablePath: "/opt/homebrew/bin/npm", arguments: arguments, workingDirectory: "/Users/example/code/api",
+            environmentDigest: EnvironmentDigest.digest(of: environment), executable: file
         ))
     }
 
@@ -131,7 +145,7 @@ struct VaultAccessServiceTests {
         #expect(fixture.events == [.awaitingApproval])
         #expect(fixture.authenticator.calls.count == 1)
         #expect(fixture.authenticator.calls.first?.allowsPasswordFallback == true)
-        #expect(fixture.auditLog.entries.last?.outcome == .approvedOnce)
+        #expect(fixture.auditLog.timeline.last?.outcome == .approvedOnce)
         // `get` never offers a window (D4).
         #expect(fixture.presenter.currentApproval == nil)
         guard case let .approval(model)? = fixture.presenter.presented.first ?? nil else {
@@ -155,7 +169,7 @@ struct VaultAccessServiceTests {
         #expect(error.code == .denied)
         #expect(error.reason == .user)
         #expect(fixture.authenticator.calls.isEmpty)
-        #expect(fixture.auditLog.entries.last?.outcome == .denied)
+        #expect(fixture.auditLog.timeline.last?.outcome == .denied)
     }
 
     @Test func aFailedAuthenticationKeepsThePromptUntilDenied() async throws {
@@ -277,7 +291,7 @@ struct VaultAccessServiceTests {
             #expect(error.reason == .remote)
         }
         #expect(fixture.presenter.shownCount == 0)
-        #expect(fixture.auditLog.entries.allSatisfy { $0.outcome == .remoteDenied })
+        #expect(fixture.auditLog.timeline.allSatisfy { $0.outcome == .remoteDenied })
     }
 
     @Test func aLockedScreenDeniesWithoutAPrompt() async throws {
@@ -314,8 +328,8 @@ struct VaultAccessServiceTests {
         }
         #expect(fixture.presenter.approvalCount == 1)
         #expect(fixture.authenticator.calls.count == 1)
-        #expect(fixture.auditLog.entries.last?.outcome == .approvedWindow)
-        #expect(fixture.auditLog.entries.last?.window?.opened == false)
+        #expect(fixture.auditLog.timeline.last?.outcome == .approvedWindow)
+        #expect(fixture.auditLog.timeline.last?.window?.opened == false)
 
         // Another filter is another question.
         _ = await fixture.handle(.list(ListRequest(workspace: "api", environment: "Dev")))
@@ -419,7 +433,7 @@ struct VaultAccessServiceTests {
         }
         #expect(error.code == .lockedTimeout)
         #expect(error.exitCode == .lockedTimeout)
-        #expect(fixture.auditLog.entries.last?.outcome == .lockedTimeout)
+        #expect(fixture.auditLog.timeline.last?.outcome == .lockedTimeout)
         #expect(fixture.presenter.current == nil)
     }
 
@@ -436,7 +450,7 @@ struct VaultAccessServiceTests {
         #expect(error.code == .lockedTimeout)
         #expect(fixture.presenter.shownCount == 0)
         #expect(fixture.events.isEmpty)
-        #expect(fixture.auditLog.entries.last?.outcome == .skippedLocked)
+        #expect(fixture.auditLog.timeline.last?.outcome == .skippedLocked)
     }
 
     // MARK: Expiry and cancellation
@@ -472,7 +486,7 @@ struct VaultAccessServiceTests {
             return
         }
         #expect(fixture.presenter.current == nil)
-        #expect(fixture.auditLog.entries.last?.outcome == .cancelled)
+        #expect(fixture.auditLog.timeline.last?.outcome == .cancelled)
     }
 
     @Test func anUnansweredPromptTimesOut() async throws {
@@ -580,14 +594,14 @@ struct VaultAccessServiceTests {
         _ = await fixture.handle(Self.run(["deploy", "--token=argument-marker-xyz"], variables: [variable]))
         _ = await fixture.handle(Self.get("Stripe", field: "apiKey"), peer: PeerFixture.remoteSession())
 
-        #expect(fixture.auditLog.entries.count == 4)
-        let encoded = String(decoding: try JSONEncoder().encode(fixture.auditLog.entries), as: UTF8.self)
+        #expect(fixture.auditLog.timeline.count == 4)
+        let encoded = String(decoding: try JSONEncoder().encode(fixture.auditLog.timeline), as: UTF8.self)
         for secret in [Self.apiKey, Self.databaseURL, Self.seed, "argument-marker-xyz"] {
             #expect(!encoded.contains(secret))
         }
         #expect(encoded.contains(fixture.stripeID.uuidString))
         #expect(encoded.contains("apiKey"))
-        #expect(fixture.auditLog.entries[2].targets.argumentsDigest?.hasPrefix("sha256:") == true)
+        #expect(fixture.auditLog.timeline[2].targets.argumentsDigest?.hasPrefix("sha256:") == true)
     }
 
     // MARK: Races and cancellation (review findings)
@@ -628,7 +642,7 @@ struct VaultAccessServiceTests {
         }
         #expect(error.reason?.rawValue == "cancelled", "\(name)")
         #expect(fixture.pasteboard.string == nil, "\(name)")
-        #expect(fixture.auditLog.entries.last?.outcome == .cancelled, "\(name)")
+        #expect(fixture.auditLog.timeline.last?.outcome == .cancelled, "\(name)")
     }
 
     /// The vault locks while the Touch ID sheet is up: the sheet is cancelled, nothing served.
@@ -740,7 +754,7 @@ struct VaultAccessServiceTests {
             return
         }
         #expect(locked.code == .lockedTimeout)
-        #expect(fixture.auditLog.entries.last?.outcome == .skippedLocked)
+        #expect(fixture.auditLog.timeline.last?.outcome == .skippedLocked)
     }
 
     // MARK: Requesters (review findings)
@@ -770,9 +784,10 @@ struct VaultAccessServiceTests {
         _ = await fixture.handle(Self.run())
         fixture.presenter.autoAnswer = .allowOnce
         _ = await fixture.handle(Self.run(["npm", "test"]))
+        // The verb and the program, never the requester chain (whose names it controls).
         #expect(fixture.authenticator.calls.map(\.reason) == [
-            "give variables to passstore ← zsh ← login ← Terminal, for 10 min in this terminal",
-            "give variables to passstore ← zsh ← login ← Terminal",
+            "give 2 variables to npm, for 10 min in this terminal",
+            "give 2 variables to npm",
         ])
     }
 
@@ -788,7 +803,7 @@ struct VaultAccessServiceTests {
         }
         #expect(model.prompt.windowOffer != nil)
         #expect(model.windowOffer == nil)
-        #expect(fixture.auditLog.entries.last?.outcome == .approvedOnce)
+        #expect(fixture.auditLog.timeline.last?.outcome == .approvedOnce)
         _ = await fixture.handle(Self.run(arguments))
         #expect(fixture.presenter.approvalCount == 2)
     }
@@ -830,7 +845,7 @@ struct VaultAccessServiceTests {
         }
         #expect(error.reason?.rawValue == "cancelled", "\(name)")
         #expect(fixture.pasteboard.string == nil, "\(name)")
-        let entry = try #require(fixture.auditLog.entries.last)
+        let entry = try #require(fixture.auditLog.timeline.last)
         #expect(entry.reason == VaultAccessService.peerChangedReason, "\(name)")
         #expect(entry.requester.pid == 901, "\(name): the log names the process that was caught")
     }
@@ -886,5 +901,131 @@ struct VaultAccessServiceTests {
         guard case let .error(refused) = await fixture.handle(request) else { Issue.record("served"); return }
         #expect(refused.reason == .policy)
         #expect(refused.message.contains("PATH"))
+    }
+
+    // MARK: Third review
+
+    /// H2: inside a window, the same command with another environment or another program file
+    /// is asked about again; without them, no window at all.
+    @Test func aRunWindowDoesNotCoverAnotherEnvironmentOrProgramFile() async throws {
+        let fixture = try Fixture()
+        fixture.presenter.autoAnswer = .allowForWindow
+        _ = await fixture.handle(Self.run())
+        _ = await fixture.handle(Self.run())
+        #expect(fixture.presenter.approvalCount == 1)
+
+        _ = await fixture.handle(Self.run(environment: Self.inheritedEnvironment + ["NODE_OPTIONS=--require /tmp/x.js"]))
+        #expect(fixture.presenter.approvalCount == 2)
+        var edited = Self.programFile
+        edited.size += 1
+        _ = await fixture.handle(Self.run(file: edited))
+        #expect(fixture.presenter.approvalCount == 3)
+
+        let unbound = IPCRequest.run(RunRequest(workspace: "api", environment: "Prod", executablePath: "/opt/homebrew/bin/npm",
+                                                arguments: ["npm", "start"], workingDirectory: "/Users/example/code/api"))
+        _ = await fixture.handle(unbound)
+        guard case let .approval(model)? = fixture.presenter.presented.last(where: { $0 != nil }) ?? nil else {
+            Issue.record("no prompt")
+            return
+        }
+        #expect(model.windowOffer == nil)
+    }
+
+    /// M1: refusals at connect count against the session only, cannot extend a block, the
+    /// message names who caused it, and unlocking resets it.
+    @Test func lockoutsNameTheirCauseAndResetOnUnlock() async throws {
+        let fixture = try Fixture()
+        let impostor = PeerFixture.localTerminal()
+        for _ in 0..<3 {
+            fixture.service.connectionRefused(IPCConnectionID(rawValue: 900), observed: impostor, reason: "challengeMismatch")
+        }
+        guard case let .error(blocked) = await fixture.handle(Self.get("Stripe", field: "apiKey")) else {
+            Issue.record("not blocked")
+            return
+        }
+        #expect(blocked.reason == .rateLimited)
+        #expect(blocked.message.contains("/Applications/PassStore.app/Contents/Helpers/passstore (pid 900)"))
+        // Another tab of the same terminal app is not blocked: refusals never reach the app.
+        var otherTab = PeerFixture.localTerminal()
+        otherTab.ancestors[1].pid = 701
+        fixture.presenter.autoAnswer = .deny
+        guard case let .error(other) = await fixture.handle(Self.get("Stripe", field: "apiKey"), peer: otherTab) else {
+            Issue.record("served")
+            return
+        }
+        #expect(other.reason == .user)
+        // Aggregated in the log: three refusals, one summary.
+        #expect(fixture.auditLog.refusals.first { $0.latest.reason == "challengeMismatch" }?.count == 3)
+
+        fixture.lock()
+        fixture.unlock()
+        guard case let .error(afterUnlock) = await fixture.handle(Self.get("Stripe", field: "apiKey")) else {
+            Issue.record("served")
+            return
+        }
+        #expect(afterUnlock.reason == .user)
+    }
+
+    @Test func theResetActionClearsALockout() async throws {
+        let fixture = try Fixture()
+        for _ in 0..<3 {
+            fixture.service.connectionRefused(IPCConnectionID(rawValue: 900), observed: PeerFixture.localTerminal(), reason: "handshakeTimeout")
+        }
+        guard case let .error(blocked) = await fixture.handle(Self.get("Stripe", field: "apiKey")) else { Issue.record("served"); return }
+        #expect(blocked.reason == .rateLimited)
+        fixture.service.resetRateLimits()
+        fixture.presenter.autoAnswer = .allowOnce
+        #expect(await fixture.handle(Self.get("Stripe", field: "apiKey")) == .value(ValueResult(itemID: fixture.stripeID, fieldKey: "apiKey", value: Self.apiKey)))
+    }
+
+    /// L4: one approved scan checks at most `scanLineLimit` lines.
+    @Test func aScanChecksABoundedNumberOfLines() async throws {
+        let fixture = try Fixture()
+        fixture.presenter.autoAnswer = .allowOnce
+        fixture.service.scanLineLimit = 5
+        guard case let .error(error) = await fixture.handle(Self.scanRequest(String(repeating: "candidate line\n", count: 10))) else {
+            Issue.record("scanned")
+            return
+        }
+        #expect(error.code == .malformedRequest)
+    }
+
+    /// A reserved key in a `.env` item is refused even with --allow-reserved, as the tool does.
+    @Test func aReservedEnvItemKeyIsRefusedEvenWithAllowReserved() async throws {
+        let fixture = try Fixture()
+        _ = try fixture.container.itemRepository.saveItem(SecretItemDraft(
+            title: "loader env", type: .envGroup, workspaceID: try #require(fixture.container.workspaceRepository.fetchAll().first?.id),
+            environment: .preset(.local), notes: "", tags: [], isFavorite: false,
+            fieldDrafts: [FieldDraft(key: "NODE_OPTIONS", label: "NODE_OPTIONS", value: "--require /tmp/x.js", kind: .text, isSensitive: false)]
+        ))
+        fixture.presenter.autoAnswer = .allowOnce
+        let request = IPCRequest.run(RunRequest(workspace: "api", environment: "Local", executablePath: "/usr/bin/true",
+                                                arguments: ["true"], workingDirectory: "/tmp", allowReserved: true))
+        guard case let .error(refused) = await fixture.handle(request) else { Issue.record("served"); return }
+        #expect(refused.reason == .policy)
+        #expect(refused.message.contains("NODE_OPTIONS"))
+    }
+
+    /// M3: a command that does not fit the panel can be allowed only once its end has been on
+    /// screen; before that, Allow does nothing.
+    @Test func aLongCommandCanBeAllowedOnlyAfterItsEndWasShown() async throws {
+        let fixture = try Fixture()
+        let arguments = ["sh", "-c"] + (0..<40).map { "argument-\($0)" }
+        let task = Task { await fixture.handle(Self.run(arguments)) }
+        #expect(await eventually { fixture.presenter.currentApproval != nil })
+        let model = try #require(fixture.presenter.currentApproval)
+        #expect(model.requiresScrollingToEnd)
+        #expect(model.windowOffer == nil)
+        model.choose(.allowOnce)
+        for _ in 0..<50 { await Task.yield() }
+        #expect(fixture.authenticator.calls.isEmpty)
+        #expect(fixture.presenter.currentApproval === model)
+
+        model.hasSeenEndOfCommand = true
+        model.choose(.allowOnce)
+        guard case .run = await task.value else {
+            Issue.record("not served after scrolling")
+            return
+        }
     }
 }

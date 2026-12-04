@@ -129,8 +129,10 @@ public enum PolicyEvent: String, Hashable, Sendable, CaseIterable {
 /// What a window is bound to. A request is covered only by a window with an equal scope.
 public enum WindowScope: Hashable, Sendable {
     /// Exact argv (by digest), resolved executable, cwd and variable set.
+    /// The exact command: arguments, program path and file identity, working directory,
+    /// inherited environment, variables.
     case run(session: SessionAnchor, argumentsDigest: String, executablePath: String, workingDirectory: String,
-             variables: Set<VariableBinding>, allowReserved: Bool)
+             variables: Set<VariableBinding>, allowReserved: Bool, environmentDigest: String, executable: ExecutableIdentity)
     case metadata(session: SessionAnchor, filter: ListFilter)
     case stagedScan(session: SessionAnchor, repositoryPath: String)
     case sshAuthentication(session: SessionAnchor, keyFingerprint: String, hostKeyFingerprint: String)
@@ -147,7 +149,7 @@ public enum WindowScope: Hashable, Sendable {
 
     public var session: SessionAnchor {
         switch self {
-        case let .run(session, _, _, _, _, _), let .metadata(session, _), let .stagedScan(session, _),
+        case let .run(session, _, _, _, _, _, _, _), let .metadata(session, _), let .stagedScan(session, _),
              let .sshAuthentication(session, _, _), let .sshSignature(session, _, _):
             session
         }

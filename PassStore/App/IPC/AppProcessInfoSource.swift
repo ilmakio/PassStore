@@ -31,11 +31,19 @@ nonisolated struct AppProcessInfoSource: ProcessInfoSource {
                 }
                 return ApplicationFacts(
                     isRegularApplication: app.activationPolicy == .regular,
-                    bundlePath: app.bundleURL?.standardizedFileURL.path,
+                    // The real path, as `proc_pidpath` reports it (`/private/var/…` for a
+                    // translocated app): `standardizedFileURL` would strip `/private`.
+                    bundlePath: app.bundleURL.map { realPath($0.path) },
                     launchTime: launch
                 )
             }
         }
         return .observed(Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read))
+    }
+
+    private func realPath(_ path: String) -> String {
+        guard let resolved = realpath(path, nil) else { return path }
+        defer { free(resolved) }
+        return String(cString: resolved)
     }
 }

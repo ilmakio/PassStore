@@ -12,6 +12,7 @@ let sampleID = UUID(uuidString: "3F2504E0-4F89-11D3-9A0C-0305E82C3301")!
 enum Samples {
     static let client: [(String, ClientMessage)] = [
         ("hello", .hello(ClientHello(proto: 2, cliVersion: "2.0.0", cliBuild: "200"))),
+        ("hello-nonce", .hello(ClientHello(proto: 2, cliVersion: "2.0.0", cliBuild: "200", nonce: Data((0..<32).map { UInt8($0 * 3) })))),
         ("status", .status(StatusRequest())),
         ("list", .list(ListRequest(workspace: "Work", environment: "Prod", includeArchived: true))),
         ("list-no-workspace", .list(ListRequest(noWorkspace: true))),
@@ -36,6 +37,8 @@ enum Samples {
     static let server: [(String, ServerMessage)] = [
         ("challenge", .challenge(ServerChallenge(nonce: Data((0..<32).map { UInt8($0) })))),
         ("hello", .hello(ServerHello(proto: 2, appVersion: "2.0.0", appBuild: "200", minProto: 2, maxProto: 2))),
+        ("hello-nonce", .hello(ServerHello(proto: 2, appVersion: "2.0.0", appBuild: "200", minProto: 2, maxProto: 2,
+                                           capabilities: [ServerCapability.helloNonce], nonce: Data((0..<32).map { UInt8($0 * 3) })))),
         ("event", .event(Event(kind: .awaitingApproval))),
         ("status", .status(StatusResult(isLocked: false))),
         ("list", .list(ListResult(items: [

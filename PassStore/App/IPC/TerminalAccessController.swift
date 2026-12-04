@@ -170,6 +170,12 @@ final class TerminalAccessController {
         service?.handle(.vaultLocked)
     }
 
+    /// Clears every rate-limit block terminal access has set (for Settings, which comes
+    /// later; unlocking the vault does it too).
+    func resetRateLimits() {
+        service?.resetRateLimits()
+    }
+
     /// The app is quitting.
     func shutdown() {
         service?.handle(.appWillTerminate)

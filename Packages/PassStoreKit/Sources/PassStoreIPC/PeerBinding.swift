@@ -22,6 +22,27 @@ import Foundation
 /// The audit token is the authoritative option: the pid options follow the writer too, but
 /// carry no pid version, so an `exec` in place is invisible to them.
 ///
+/// ## Which calls make the token name a process (measured, macOS 27.2)
+///
+/// A forked child shares a connected `AF_UNIX` socket with the connecting parent, does one
+/// call, and the other end reads `LOCAL_PEERTOKEN` (a C program for every row; Perl children
+/// in `PeerTokenTableTests` for every row Perl can reach):
+///
+/// | call by the child | token names |
+/// |---|---|
+/// | nothing (just `connect` by the parent) | the connector |
+/// | `write`, `send`, `write` of 0 bytes | the child |
+/// | `read`/`recv` with data waiting, `recv(MSG_PEEK)`, `read` of 0 bytes | the child |
+/// | `recv` with no data (`EAGAIN`) | the child |
+/// | blocked in `read` | the child |
+/// | blocked in `poll` or `kevent` (`kqueue`) | the child |
+/// | blocked in `select` | **the connector**: not detected |
+/// | `ioctl(FIONREAD)`, `getsockopt`, `setsockopt`, `shutdown` | the connector |
+/// | `exec` by the last user | that pid, **new pid version** |
+///
+/// So no call other than I/O and readiness waits re-credits the socket: the non-I/O calls
+/// above leave the token alone, and a `select()` waiter is the one way to wait unseen.
+
 /// ## What `reverify` proves
 ///
 /// That the last process to use the connection (or the connector, if nobody has since) is the
@@ -29,13 +50,14 @@ import Foundation
 /// `exec`'d nor a later process that reused the pid — and that this image satisfies the code
 /// requirement now. Call it after each message you act on (once it has been read) and
 /// immediately before releasing anything in answer: another process already blocked in
-/// `read`/`recv` on a shared descriptor is caught by the second call.
+/// `read`/`recv`, `poll` or `kevent` on a shared descriptor is caught by the second call.
 ///
 /// ## What it does not prove
 ///
-/// - **Who reads afterwards.** A process holding a copy of the descriptor that only *waits*
-///   (`poll`, `select`, `kqueue`) does not change what the kernel reports, and nor does one
-///   that starts reading after the check: either can read what is written. Only the inspected
+/// - **Who reads afterwards.** A process holding a copy of the descriptor that waits in
+///   `select` does not change what the kernel reports (one waiting in `poll` or `kqueue`
+///   does), and nor does one that starts reading only after the check: either can read what
+///   is written. Only the inspected
 ///   program's own discipline (never letting a child inherit the descriptor: `FD_CLOEXEC`,
 ///   `POSIX_SPAWN_CLOEXEC_DEFAULT`, no fork with it open) keeps responses to it.
 /// - **Bytes written before an `exec`.** The kernel credits them to the new image. A protocol

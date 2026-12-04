@@ -11,6 +11,14 @@ public enum ProtocolVersion {
     public static let supported: ClosedRange<Int> = 2...2
 }
 
+/// Optional features the app advertises in its `hello` (`ServerHello.capabilities`).
+public enum ServerCapability {
+    /// The app echoes `ClientHello.nonce` in `ServerHello.nonce`, so the tool can tell that the
+    /// reply was written in answer to its own `hello` (not prepared in advance by a listener
+    /// that then `exec`'d a signed program). The tool may require it.
+    public static let helloNonce = "helloNonce"
+}
+
 /// A build's version strings, as shown to the user.
 public struct BuildIdentity: Hashable, Sendable {
     /// Marketing version, e.g. `2.0.0`.
@@ -99,7 +107,8 @@ public enum Handshake {
             appBuild: app.build,
             minProto: supported.lowerBound,
             maxProto: supported.upperBound,
-            capabilities: accepted ? capabilities.sorted() : []
+            capabilities: accepted ? capabilities.sorted() : [],
+            nonce: hello.nonce
         )
         guard !accepted else { return .accept(reply) }
         let mismatch: VersionMismatch = hello.proto > supported.upperBound

@@ -144,11 +144,20 @@ enum Requests {
             RunVariable(name: "STRIPE_KEY", source: ItemFieldReference(itemID: itemA), origin: .envItem),
             RunVariable(name: "DATABASE_URL", source: ItemFieldReference(itemID: itemA), origin: .envItem),
         ],
-        allowReserved: Bool = false
+        allowReserved: Bool = false,
+        environment: [String] = ["HOME=/Users/example", "TERM=xterm-256color"],
+        file: ExecutableIdentity? = Requests.programFile
     ) -> RunAccess {
         RunAccess(executablePath: executable, arguments: arguments, workingDirectory: cwd, variables: variables,
-                  sourceTitles: ["api · Prod"], allowReserved: allowReserved)
+                  sourceTitles: ["api · Prod"], allowReserved: allowReserved,
+                  environmentDigest: EnvironmentDigest.digest(of: environment), executable: file)
     }
+
+    /// A compiled program (not a script), as the tool reports it.
+    static let programFile = ExecutableIdentity(
+        device: 16_777_230, inode: 4_242_424, size: 1_048_576, modifiedSeconds: 1_790_000_000, modifiedNanoseconds: 0,
+        cdhash: Data(repeating: 0xAB, count: 20), isScript: false
+    )
 
     static func run(
         arguments: [String] = ["npm", "start"],

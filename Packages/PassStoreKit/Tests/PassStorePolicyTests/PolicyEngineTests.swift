@@ -62,9 +62,10 @@ struct PolicyDecisionTests {
         #expect(policy.evaluate(run, from: Peers.terminal(), environment: .unlocked).prompt != nil)
         guard case let .run(access) = run else { return }
         #expect(PolicyEngine.reservedEnvItemVariable(in: access) == .reservedVariableName("PATH"))
+        // Whatever --allow-reserved says: an item's own key is not the person's choice of name.
         var allowed = access
         allowed.allowReserved = true
-        #expect(PolicyEngine.reservedEnvItemVariable(in: allowed) == nil)
+        #expect(PolicyEngine.reservedEnvItemVariable(in: allowed) == .reservedVariableName("PATH"))
     }
 
     @Test(arguments: denials.indices)
@@ -593,5 +594,90 @@ struct PolicyPropertyTests {
     @Test func decisionsAreDeterministic() {
         let steps = Self.randomSteps(seed: 4242, count: 500)
         #expect(Self.run(steps) == Self.run(steps))
+    }
+}
+
+
+/// H2 and M1 of the third review: what a run window is bound to, and lockouts that cannot be
+/// extended or aimed at a whole app.
+@Suite("Run windows and lockouts")
+struct RunWindowAndLockoutTests {
+    private func openWindow(_ policy: inout PolicyEngine, _ request: AccessRequest) throws -> WindowID {
+        let prompt = try #require(policy.evaluate(request, from: Peers.terminal(), environment: .unlocked).prompt)
+        guard case let .granted(id?) = policy.resolve(prompt, outcome: .approvedForWindow) else {
+            throw CancellationError()
+        }
+        return id
+    }
+
+    @Test func aRunWindowIsBoundToTheEnvironmentAndTheProgramFile() throws {
+        var policy = PolicyEngine(clock: ManualClock())
+        let id = try openWindow(&policy, .run(Requests.runAccess()))
+        #expect(policy.evaluate(.run(Requests.runAccess()), from: Peers.terminal(), environment: .unlocked) == .allow(.window(id)))
+
+        // NODE_OPTIONS (or anything else) in the inherited environment: asked again.
+        let changedEnvironment = Requests.runAccess(environment: ["HOME=/Users/example", "TERM=xterm-256color", "NODE_OPTIONS=--require /tmp/x.js"])
+        #expect(policy.evaluate(.run(changedEnvironment), from: Peers.terminal(), environment: .unlocked).prompt != nil)
+
+        // The program file edited (size, mtime) or replaced (inode): asked again.
+        var edited = Requests.programFile
+        edited.modifiedSeconds += 1
+        #expect(policy.evaluate(.run(Requests.runAccess(file: edited)), from: Peers.terminal(), environment: .unlocked).prompt != nil)
+        var replaced = Requests.programFile
+        replaced.inode += 1
+        #expect(policy.evaluate(.run(Requests.runAccess(file: replaced)), from: Peers.terminal(), environment: .unlocked).prompt != nil)
+        var resigned = Requests.programFile
+        resigned.cdhash = Data(repeating: 0xCD, count: 20)
+        #expect(policy.evaluate(.run(Requests.runAccess(file: resigned)), from: Peers.terminal(), environment: .unlocked).prompt != nil)
+    }
+
+    @Test(arguments: [
+        ("no environment digest", { var run = Requests.runAccess(); run.environmentDigest = nil; return run }()),
+        ("no file identity", Requests.runAccess(file: nil)),
+        ("a script (#!)", { var file = Requests.programFile; file.isScript = true; return Requests.runAccess(file: file) }()),
+        ("an interpreter", Requests.runAccess(arguments: ["python3", "manage.py"], executable: "/usr/bin/python3")),
+        ("a launcher", Requests.runAccess(arguments: ["env", "npm", "start"], executable: "/usr/bin/env")),
+        ("make", Requests.runAccess(arguments: ["make", "deploy"], executable: "/usr/bin/make")),
+    ] as [(String, RunAccess)])
+    func noWindowIsOfferedWithoutSomethingToBindTo(_ name: String, _ run: RunAccess) throws {
+        var policy = PolicyEngine(clock: ManualClock())
+        let prompt = try #require(policy.evaluate(.run(run), from: Peers.terminal(), environment: .unlocked).prompt)
+        #expect(prompt.windowOffer == nil, "\(name)")
+        #expect(policy.resolve(prompt, outcome: .approvedForWindow) == .granted(window: nil), "\(name)")
+    }
+
+    /// Refusals at connect count against the session only: six of them, from one process
+    /// opening a new pty each time, never block the app.
+    @Test func refusalsAtConnectNeverBlockTheApp() {
+        let clock = ManualClock()
+        var policy = PolicyEngine(clock: clock)
+        for attempt in 0..<12 {
+            policy.recordRefusal(from: Peers.terminal(device: 0x1000300 + UInt32(attempt), loginPID: 7300 + pid_t(attempt)))
+        }
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(device: 0x1000400, loginPID: 7400), environment: .unlocked).prompt != nil)
+    }
+
+    /// A block runs its course: refusals and denials during it do not extend it.
+    @Test func aBlockCannotBeExtended() {
+        let clock = ManualClock()
+        var policy = PolicyEngine(clock: clock)
+        for _ in 0..<3 { policy.recordRefusal(from: Peers.terminal()) }
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked).denial?.wireReason == .rateLimited)
+        #expect(policy.blockCause(for: Peers.terminal()) == "/Applications/PassStore.app/Contents/Helpers/passstore (pid 900)")
+        for _ in 0..<50 {
+            clock.advance(5)
+            policy.recordRefusal(from: Peers.terminal())
+        }
+        clock.advance(301 - 250)
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked).prompt != nil)
+    }
+
+    @Test func limitsCanBeReset() {
+        var policy = PolicyEngine(clock: ManualClock())
+        for _ in 0..<3 { policy.recordRefusal(from: Peers.terminal()) }
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked).denial != nil)
+        policy.resetRateLimits()
+        #expect(policy.blockCause(for: Peers.terminal()) == nil)
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked).prompt != nil)
     }
 }

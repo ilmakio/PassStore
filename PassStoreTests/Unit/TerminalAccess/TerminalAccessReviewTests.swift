@@ -100,21 +100,52 @@ struct TerminalAccessReviewTests {
 
     // MARK: L2: the Touch ID reason
 
-    @Test func theAuthenticationReasonIsCleanedAndCapped() throws {
+    /// H1: the Touch ID sheet names the verb and the item, rendered and capped, never the
+    /// requester chain.
+    @Test func theAuthenticationReasonNamesTheItemNotTheChain() throws {
         var policy = PolicyEngine(clock: ManualClock())
         var peer = PeerFixture.localTerminal()
-        peer.executablePath = .observed("/tmp/" + String(repeating: "x", count: 200) + "\u{202E}gnp")
-        guard case let .needsApproval(prompt) = policy.evaluate(
-            .list(ListFilter()), from: peer, environment: PolicyEnvironment(isVaultLocked: false)
-        ) else {
+        peer.executablePath = .observed("/tmp/zsh ← login ← Terminal")
+        let access = ValueAccess(target: ItemFieldReference(itemID: UUID()), itemTitle: "Stripe\u{202E}" + String(repeating: "x", count: 200), fieldLabel: "API Key")
+        guard case let .needsApproval(prompt) = policy.evaluate(.get(access), from: peer, environment: PolicyEnvironment(isVaultLocked: false)) else {
             Issue.record("no prompt")
             return
         }
-        let reason = ApprovalCoordinator.authenticationReason(for: prompt, window: prompt.windowOffer)
+        let reason = ApprovalCoordinator.authenticationReason(for: prompt, window: nil)
+        #expect(reason.hasPrefix("give 'API Key' of 'Stripe⟨U+202E⟩"))
+        #expect(!reason.contains("login"))
         #expect(!reason.unicodeScalars.contains("\u{202E}"))
-        #expect(reason.hasPrefix("list item names for "))
-        #expect(reason.hasSuffix(", for 15 min in this terminal"))
-        #expect(reason.count <= "list item names for ".count + ApprovalCoordinator.maximumReasonRequesterLength + ", for 15 min in this terminal".count)
+        #expect(reason.count < 160)
+    }
+
+    // MARK: M3: the scroll rule
+
+    @Test func aCommandThatDoesNotFitMustBeScrolledAndGetsNoWindow() {
+        #expect(ApprovalText.commandFits(["[0] npm", "[1] start"]))
+        #expect(ApprovalText.commandFits(Array(repeating: "[0] x", count: ApprovalText.visibleCommandLines)))
+        #expect(!ApprovalText.commandFits(Array(repeating: "[0] x", count: ApprovalText.visibleCommandLines + 1)))
+        // Few arguments, but long ones that wrap below the fold.
+        #expect(!ApprovalText.commandFits(["[0] sh", "[1] -c", "[2] '" + String(repeating: "a b ", count: 200) + "'"]))
+    }
+
+    // MARK: M4: refusals are aggregated
+
+    @Test func refusalsNeverEvictApprovals() {
+        let log = InMemoryAccessLog(capacity: 10, refusalCapacity: 5)
+        let approval = AccessLogEntry(time: Date(), verb: .get, outcome: .approvedOnce, targets: .init(), requester: Self.requester("/bin/ok"))
+        log.record(approval)
+        for index in 0..<10_000 {
+            log.recordRefusal(AccessLogEntry(time: Date(), verb: AccessVerb(rawValue: "handshake"), outcome: .denied, reason: "challengeMismatch",
+                                             targets: .init(), requester: Self.requester("/tmp/flood\(index % 5)")))
+        }
+        #expect(log.entries == [approval])
+        #expect(log.refusals.count == 5)
+        #expect(log.refusals.allSatisfy { $0.count == 2_000 })
+    }
+
+    private static func requester(_ path: String) -> AccessLogEntry.Requester {
+        AccessLogEntry.Requester(pid: 1, path: path, ancestors: [], ancestryEnd: "launchd", terminal: nil, workingDirectory: nil,
+                                 signingIdentifier: nil, teamIdentifier: nil, signature: "unknown", origin: "terminal")
     }
 
     // MARK: L3: session state from the window server

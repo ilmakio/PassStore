@@ -62,7 +62,7 @@ struct PeerBindingServerTests {
         #expect(!received.contains("\"type\":\"value\""))
         #expect(received.contains("PassStore speaks first"))
         #expect(service.presenter.shownCount == 0)
-        let entry = try #require(service.auditLog.entries.last)
+        let entry = try #require(service.auditLog.timeline.last)
         #expect(entry.reason == "wroteBeforeChallenge")
         #expect(entry.outcome == .denied)
         _ = client
@@ -118,8 +118,9 @@ struct PeerBindingServerTests {
                 messages: [Self.hello, Self.get],
                 output: output
             )
+            // Aggregated: one summary per requester and reason, counted.
             #expect(await eventuallyAcrossThreads {
-                service.auditLog.entries.filter { $0.reason == VaultAccessService.peerChangedReason }.count == attempt
+                service.auditLog.refusals.first { $0.latest.reason == VaultAccessService.peerChangedReason }?.count == attempt
             })
             #expect(await eventuallyAcrossThreads { FileManager.default.fileExists(atPath: output) })
             let received = (try? Data(contentsOf: URL(fileURLWithPath: output))) ?? Data()
@@ -128,7 +129,7 @@ struct PeerBindingServerTests {
             _ = client
         }
         #expect(service.presenter.shownCount == 0)
-        let entry = try #require(service.auditLog.entries.last)
+        let entry = try #require(service.auditLog.timeline.last)
         #expect(entry.verb == .get)
         #expect(entry.outcome == .denied)
 
@@ -158,7 +159,7 @@ struct PeerBindingServerTests {
                 continue
             }
             #expect(error.code == .malformedRequest, "\(label)")
-            #expect(fixture.service.auditLog.entries.last?.reason == "challengeMismatch", "\(label)")
+            #expect(fixture.service.auditLog.timeline.last?.reason == "challengeMismatch", "\(label)")
         }
     }
 
@@ -171,7 +172,7 @@ struct PeerBindingServerTests {
         let messages = await client.receiveAll()
         #expect(!messages.contains { if case .value = $0 { true } else { false } })
         #expect(fixture.service.presenter.shownCount == 0)
-        #expect(fixture.service.auditLog.entries.last?.reason == "challengeMismatch")
+        #expect(fixture.service.auditLog.timeline.last?.reason == "challengeMismatch")
     }
 
     /// A tool of protocol 1 spoke first. It gets the app's version range and a clear error,
@@ -193,7 +194,7 @@ struct PeerBindingServerTests {
             return
         }
         #expect(reply.minProto == 2)
-        #expect(!fixture.service.auditLog.entries.contains { $0.reason == "wroteBeforeChallenge" })
+        #expect(!fixture.service.auditLog.timeline.contains { $0.reason == "wroteBeforeChallenge" })
     }
 
     // MARK: N2
@@ -221,6 +222,6 @@ struct PeerBindingServerTests {
         try client.send(Self.get)
         let messages = await client.receiveAll()
         #expect(messages.last == .value(ValueResult(itemID: fixture.service.stripeID, fieldKey: "apiKey", value: VaultAccessServiceTests.apiKey)))
-        #expect(!fixture.service.auditLog.entries.contains { $0.reason == VaultAccessService.peerChangedReason })
+        #expect(!fixture.service.auditLog.timeline.contains { $0.reason == VaultAccessService.peerChangedReason })
     }
 }
