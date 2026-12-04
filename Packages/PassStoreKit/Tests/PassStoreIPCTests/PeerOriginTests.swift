@@ -1,0 +1,183 @@
+import Darwin
+import Foundation
+import PassStoreIPC
+import Testing
+
+private typealias F = PeerFixture
+
+@Suite("Origin classification")
+struct PeerOriginTests {
+    enum Expected: Equatable {
+        case terminal(anchorPID: pid_t, app: String?)
+        case application(pid: pid_t)
+        case remote(pid: pid_t)
+        case headless(pid: pid_t)
+        case undetermined
+    }
+
+    static let tty = F.tty
+    static let iTerm = F.ancestor(510, "/Applications/iTerm.app/Contents/MacOS/iTerm2", offset: 6000)
+    static let code = F.ancestor(520, "/Applications/Visual Studio Code.app/Contents/MacOS/Electron", offset: 6000)
+
+    static let cases: [(String, PeerDescription, Expected)] = [
+        ("Terminal.app → login → zsh", F.localTerminal(), .terminal(anchorPID: 700, app: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal")),
+        ("iTerm2 without login", F.peer(ancestors: [F.ancestor(800, "/bin/zsh", terminal: tty, offset: 1), iTerm, F.launchd]),
+         .terminal(anchorPID: 800, app: "/Applications/iTerm.app/Contents/MacOS/iTerm2")),
+        ("tmux server reparented to launchd", F.peer(ancestors: [
+            F.ancestor(800, "/bin/zsh", terminal: tty, offset: 1),
+            F.ancestor(600, "/opt/homebrew/bin/tmux", offset: 50),
+            F.launchd,
+        ]), .terminal(anchorPID: 800, app: nil)),
+        ("IDE without a terminal", F.peer(terminal: .observed(.none), ancestors: [F.ancestor(800, "/usr/bin/git", offset: 1), code, F.launchd]),
+         .application(pid: 520)),
+        ("ssh login session", F.peer(ancestors: [
+            F.ancestor(800, "/bin/zsh", terminal: tty, offset: 1),
+            F.ancestor(700, "/usr/libexec/sshd-session", offset: 2),
+            F.ancestor(690, "/usr/libexec/sshd-session", offset: 3),
+            F.ancestor(600, "/usr/sbin/sshd", offset: 4),
+            F.launchd,
+        ]), .remote(pid: 700)),
+        ("Homebrew sshd", F.peer(ancestors: [F.ancestor(800, "/bin/zsh", terminal: tty, offset: 1), F.ancestor(700, "/opt/homebrew/sbin/sshd", offset: 2), F.launchd]),
+         .remote(pid: 700)),
+        ("mosh", F.peer(ancestors: [F.ancestor(800, "/bin/zsh", terminal: tty, offset: 1), F.ancestor(700, "/opt/homebrew/bin/mosh-server", offset: 2), F.launchd]),
+         .remote(pid: 700)),
+        ("sshd beyond an unknown ancestor", F.peer(ancestors: [F.ancestor(800, nil, terminal: tty, offset: 1), F.ancestor(700, "/usr/libexec/sshd-session", offset: 2), F.launchd]),
+         .remote(pid: 700)),
+        ("sshd in an incomplete chain", F.peer(ancestors: [F.ancestor(700, "/usr/libexec/sshd-session", offset: 2)], end: .parentExited),
+         .remote(pid: 700)),
+        ("cron", F.peer(terminal: .observed(.none), ancestors: [F.ancestor(800, "/bin/sh", offset: 1), F.ancestor(700, "/usr/sbin/cron", offset: 2), F.launchd]),
+         .headless(pid: 700)),
+        ("at", F.peer(terminal: .observed(.none), ancestors: [F.ancestor(800, "/bin/sh", offset: 1), F.ancestor(700, "/usr/libexec/atrun", offset: 2), F.launchd]),
+         .headless(pid: 700)),
+        ("launchd agent", F.peer(terminal: .observed(.none), ancestors: [F.ancestor(800, "/bin/sh", offset: 1), F.launchd]), .headless(pid: 1)),
+        ("helper inside an app bundle, run by launchd", F.peer(terminal: .observed(.none), ancestors: [
+            F.ancestor(800, "/Applications/PassStore.app/Contents/Helpers/passstore", offset: 1), F.launchd,
+        ]), .headless(pid: 1)),
+        ("the requester's own bundle is not an app ancestor",
+         F.peer(path: "/Applications/Some.app/Contents/MacOS/Some", terminal: .observed(.none), ancestors: [F.launchd]), .headless(pid: 1)),
+        ("unknown ancestor path", F.peer(ancestors: [F.ancestor(800, nil, terminal: tty, offset: 1), F.terminalApp, F.launchd]), .undetermined),
+        ("unknown requester path", F.peer(path: nil, ancestors: [F.terminalApp, F.launchd]), .undetermined),
+        ("launchd's own path unknown is fine", F.peer(ancestors: [F.terminalApp, F.ancestor(1, nil, offset: 100_000)]),
+         .terminal(anchorPID: 900, app: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal")),
+        ("parent exited", F.peer(ancestors: [F.ancestor(800, "/bin/zsh", terminal: tty, offset: 1)], end: .parentExited), .undetermined),
+        ("depth limit", F.peer(ancestors: [F.ancestor(800, "/bin/zsh", terminal: tty, offset: 1)], end: .depthLimit), .undetermined),
+        ("parent unreadable", F.peer(ancestors: [], end: .failed(.permissionDenied)), .undetermined),
+        ("terminal unknown", F.peer(terminal: .notDetermined(.changedDuringInspection), ancestors: [F.terminalApp, F.launchd]), .undetermined),
+    ]
+
+    @Test(arguments: cases.indices)
+    func classify(_ index: Int) {
+        let (name, peer, expected) = Self.cases[index]
+        let actual: Expected
+        switch OriginClassifier.classify(peer) {
+        case let .terminal(anchor):
+            guard case .terminal = anchor.kind else { Issue.record("\(name): wrong anchor kind"); return }
+            actual = .terminal(anchorPID: anchor.pid, app: anchor.applicationPath)
+        case let .application(anchor):
+            actual = .application(pid: anchor.pid)
+            #expect(anchor.kind == .application(path: anchor.applicationPath ?? ""), "\(name)")
+        case let .remote(indicator): actual = .remote(pid: indicator.pid)
+        case let .headless(indicator): actual = .headless(pid: indicator.pid)
+        case .undetermined: actual = .undetermined
+        }
+        #expect(actual == expected, "\(name)")
+    }
+
+    @Test func onlyLocalOriginsHaveASession() {
+        for (name, peer, expected) in Self.cases {
+            let origin = OriginClassifier.classify(peer)
+            switch expected {
+            case .terminal, .application: #expect(origin.isLocalInteractive, "\(name)")
+            default: #expect(!origin.isLocalInteractive && origin.sessionAnchor == nil, "\(name)")
+            }
+        }
+    }
+
+    @Test func sessionAnchorsSeparateTerminalsAndTabs() {
+        let first = OriginClassifier.classify(F.localTerminal()).sessionAnchor
+        var otherTab = F.localTerminal()
+        otherTab.ancestors[1].pid = 701
+        #expect(first != OriginClassifier.classify(otherTab).sessionAnchor)
+        var reusedPid = F.localTerminal()
+        reusedPid.ancestors[1].startTime.seconds += 1
+        #expect(first != OriginClassifier.classify(reusedPid).sessionAnchor)
+        // Another command in the same tab is the same session.
+        var sameTab = F.localTerminal()
+        sameTab.executablePath = .observed("/opt/homebrew/bin/git")
+        #expect(first == OriginClassifier.classify(sameTab).sessionAnchor)
+    }
+
+    @Test(arguments: [
+        ("/Applications/iTerm.app/Contents/MacOS/iTerm2", "/Applications/iTerm.app"),
+        ("/Applications/Xcode.app/Contents/Developer/usr/bin/git", nil),
+        ("/Applications/PassStore.app/Contents/Helpers/passstore", nil),
+        ("/Applications/A.app/Contents/Library/B.app/Contents/MacOS/B", "/Applications/A.app/Contents/Library/B.app"),
+        ("/Contents/MacOS/x", nil),
+        ("/.app/Contents/MacOS/x", nil),
+        ("/usr/bin/ssh", nil),
+    ] as [(String, String?)])
+    func appMainExecutables(_ path: String, _ bundle: String?) {
+        #expect(OriginClassifier.applicationBundle(ofMainExecutable: path) == bundle)
+    }
+}
+
+@Suite("Requester formatting")
+struct PeerPresentationTests {
+    let formatter = PeerDescriptionFormatter(homeDirectory: "/Users/example")
+
+    @Test func localTerminal() {
+        let text = formatter.present(F.localTerminal())
+        #expect(text.requesterLine == "passstore ← zsh ← login ← Terminal · ttys003 · ~/code/api")
+        #expect(text.details == ["Requester: /Applications/PassStore.app/Contents/Helpers/passstore (pid 900)"])
+        #expect(text.identityLine == "Code signature could not be checked (not inspected).")
+    }
+
+    @Test func unknownFactsAreSaidToBeUnknown() {
+        let peer = F.peer(
+            path: nil,
+            terminal: .notDetermined(.permissionDenied),
+            ancestors: [F.ancestor(800, nil, offset: 1)],
+            end: .parentExited,
+            workingDirectory: .notDetermined(.changedDuringInspection)
+        )
+        let text = formatter.present(peer)
+        #expect(text.requesterLine == "unknown process (pid 900) ← unknown process (pid 800) ← (parent exited) · terminal unknown")
+        #expect(text.details == [
+            "The requester's executable could not be determined (permission denied); pid 900.",
+            "The terminal could not be determined (permission denied).",
+            "The working directory could not be determined (the process changed while being inspected).",
+        ])
+    }
+
+    @Test func longChainsAreCut() {
+        let ancestors = (0..<10).map { F.ancestor(pid_t(800 - $0), "/bin/sh", offset: UInt64($0 + 1)) } + [F.launchd]
+        let text = PeerDescriptionFormatter(maximumChainLength: 4).present(F.peer(terminal: .observed(.none), ancestors: ancestors, workingDirectory: .observed("/tmp")))
+        #expect(text.requesterLine == "passstore ← sh ← sh ← sh ← … · no terminal · /tmp")
+    }
+
+    @Test func homeIsOnlyAbbreviatedAtAComponentBoundary() {
+        #expect(formatter.abbreviate("/Users/example") == "~")
+        #expect(formatter.abbreviate("/Users/example/x") == "~/x")
+        #expect(formatter.abbreviate("/Users/examples/x") == "/Users/examples/x")
+        #expect(PeerDescriptionFormatter().abbreviate("/Users/example/x") == "/Users/example/x")
+    }
+
+    static func identity(_ anchor: CodeAnchor, id: String? = "com.example.tool", team: String? = nil, valid: Bool = true, platform: Bool = false) -> Observed<CodeIdentity> {
+        .observed(CodeIdentity(signingIdentifier: id, teamIdentifier: team, validityError: valid ? nil : -67061, anchor: anchor,
+                               isPlatformBinary: platform, isHardenedRuntime: false, cdhash: nil))
+    }
+
+    @Test(arguments: [
+        (identity(.apple, id: "com.apple.ssh", platform: true), "Apple-signed, part of macOS (com.apple.ssh)."),
+        (identity(.apple, id: "com.apple.dt.Xcode"), "Apple-signed (com.apple.dt.Xcode)."),
+        (identity(.developerTeam, id: "app.makio.PassStore.cli", team: "ABCDE12345"), "Signed by developer team ABCDE12345 as app.makio.PassStore.cli."),
+        (identity(.adHoc), "Ad-hoc signed (no developer identity); claims to be “com.example.tool”."),
+        (identity(.unverified, team: "ABCDE12345"), "Signature not issued by Apple; claims to be “com.example.tool” from team ABCDE12345."),
+        (identity(.unverified, id: nil), "Signature not issued by Apple; claims to be no identifier."),
+        (identity(.apple, id: "com.apple.ssh", valid: false), "Code signature is not valid; claims to be “com.apple.ssh”."),
+        (.notDetermined(.permissionDenied), "Code signature could not be checked (permission denied)."),
+    ] as [(Observed<CodeIdentity>, String)])
+    func identityWording(_ identity: Observed<CodeIdentity>, _ expected: String) {
+        #expect(formatter.identityLine(identity) == expected)
+    }
+}
