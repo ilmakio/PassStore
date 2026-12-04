@@ -47,6 +47,13 @@ No signing and no host app are needed.
 - **Read by pid, bracketed by token checks**: start time, controlling terminal, working
   directory. Ancestors carry no token; each is accepted only if it started no later than its
   child and did not change between two reads, otherwise the chain ends as "(parent exited)".
+- **Bound to the connection** (`PeerBinding`): `LOCAL_PEERTOKEN` names whichever process used
+  the socket last (sent, or entered a receive), in the image it runs now, so a check at connect
+  alone can be passed by a parent that `exec`s a signed program while a forked child talks.
+  Both sides keep the token captured at connect and `reverify` it (byte-identical token, then
+  the code requirement again) after each message they act on and before answering.
+  `LOCAL_PEERPID`/`LOCAL_PEEREPID` follow the writer too but carry no pid version, so the token
+  is the authoritative one.
 - **Never guessed**: every probe is `Observed<T>` (`.observed` or `.notDetermined(reason)`), and
   the formatter says "claims to be" for an identifier no certificate vouches for.
 - **Origin** (`OriginClassifier`): an SSH server in the lineage is remote; cron/at is

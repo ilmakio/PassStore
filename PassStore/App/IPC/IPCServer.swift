@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import PassStoreIPC
+import PassStorePolicy
 import PassStoreRefs
 
 // MARK: - What the server hands to the app
@@ -25,6 +26,20 @@ nonisolated struct IPCRequestContext: Sendable {
     /// Whether the tool is still there, checked without waiting. A request is served only to a
     /// requester that is still connected after its approval.
     var isConnected: @Sendable () -> Bool = { true }
+    /// Whether the process using the connection is still the one inspected at connect and shown
+    /// in the prompt (`PeerBinding`). Checked immediately before anything is released.
+    var checkPeerBinding: @Sendable () -> PeerBindingCheck = { .intact }
+}
+
+/// The outcome of re-verifying a connection's peer.
+nonisolated enum PeerBindingCheck: Sendable {
+    case intact
+    /// The connection or the inspected process is gone, and nobody else has used the socket:
+    /// an ordinary hang-up or exit. Nothing is answered, but it is no impersonation.
+    case peerGone
+    /// Another process (or another image of it) is using the connection. `current` describes it
+    /// when it could be read.
+    case broken(current: PeerDescription?)
 }
 
 /// Answers requests. Implemented by `VaultAccessService`, on the main actor.
@@ -40,6 +55,12 @@ protocol IPCRequestHandling: AnyObject {
     func cancel(_ connection: IPCConnectionID)
     /// The connection is closed; nothing more will be asked about it.
     func connectionFinished(_ connection: IPCConnectionID)
+    /// The process using the connection is no longer the one inspected at connect (a forked
+    /// child talking for an `exec`'d parent, an `exec` in place, an exited peer). The
+    /// connection is being closed without an answer; record it and count it as a denial.
+    /// `inspected` is the requester as shown (nil before it was described), `verb` what it had
+    /// asked for (nil before the request).
+    func peerBindingBroken(_ connection: IPCConnectionID, inspected: PeerDescription?, current: PeerDescription?, verb: AccessVerb?)
 }
 
 /// A request the server answers before it reaches the handler.
@@ -372,8 +393,11 @@ nonisolated final class IPCServer: @unchecked Sendable {
             connection?.shutDown()
         }
 
-        // 1. Who is it? Nothing is read from a peer that fails this.
-        guard let token = try? PeerAuditToken.ofPeer(socket: connection.descriptor) else { return }
+        // 1. Who is it? Nothing is read from a peer that fails this. The token is remembered:
+        // the kernel reports whichever process used the socket last, in the image it runs now,
+        // so it is checked again at every step below (`PeerBinding`).
+        guard let binding = try? PeerBinding.capture(socket: connection.descriptor) else { return }
+        let token = binding.token
         guard verifier.verify(token).isSatisfied else {
             await connection.send(.error(ErrorResponse(
                 code: .unavailable,
@@ -388,6 +412,14 @@ nonisolated final class IPCServer: @unchecked Sendable {
               (try? MessageValidator.validate(.hello(hello))) != nil
         else {
             await connection.send(.error(ErrorResponse(code: .malformedRequest, message: "Expected a hello message.")))
+            return
+        }
+        // The hello must come from the process that was checked.
+        switch checkBinding(binding, on: connection) {
+        case .intact: break
+        case .peerGone: return
+        case let .broken(current):
+            await reportBrokenBinding(connection.id, inspected: nil, current: current, verb: nil)
             return
         }
         switch Handshake.respond(to: hello, app: configuration.app) {
@@ -433,7 +465,8 @@ nonisolated final class IPCServer: @unchecked Sendable {
             connection: id,
             peer: peer,
             sendEvent: { kind in connection.sendWithoutWaiting(.event(Event(kind: kind))) },
-            isConnected: { connection.isPeerConnected() }
+            isConnected: { connection.isPeerConnected() },
+            checkPeerBinding: { [weak self] in self?.checkBinding(binding, on: connection) ?? .broken(current: nil) }
         )
         defer {
             Task { @MainActor [weak handler] in handler?.connectionFinished(id) }
@@ -449,13 +482,59 @@ nonisolated final class IPCServer: @unchecked Sendable {
             return
         }
 
-        // 5. Hand it over while watching for the tool going away.
+        // 5. The request must come from the process that was checked and is shown in the
+        // prompt. Then hand it over while watching for the tool going away.
+        switch checkBinding(binding, on: connection) {
+        case .intact: break
+        case .peerGone: return
+        case let .broken(current):
+            await reportBrokenBinding(id, inspected: peer, current: current, verb: Self.verb(of: request))
+            return
+        }
         let watch = connection.watchForHangUp { [weak handler] in
             Task { @MainActor [weak handler] in handler?.cancel(id) }
         }
         let response = await handler.handle(request, context: context)
         watch.stop()
-        await connection.send(response)
+        // 6. Nothing goes out unless the same process is still the one on the connection.
+        switch checkBinding(binding, on: connection) {
+        case .intact: await connection.send(response)
+        case .peerGone: return
+        case let .broken(current):
+            await reportBrokenBinding(id, inspected: peer, current: current, verb: Self.verb(of: request))
+        }
+    }
+
+    /// Re-reads the peer token and holds it to the captured one and to the code requirement.
+    private func checkBinding(_ binding: PeerBinding, on connection: IPCConnection) -> PeerBindingCheck {
+        switch binding.reverify(socket: connection.descriptor, requirement: verifier.verify) {
+        case .intact:
+            return .intact
+        case let .changed(current):
+            return .broken(current: describer.describe(current))
+        case .tokenUnavailable, .requirementNotSatisfied(.processGone):
+            // Disconnected, or the inspected process exited without anyone else using the
+            // socket since: nothing to answer, nothing to report.
+            return .peerGone
+        case .requirementNotSatisfied:
+            return .broken(current: nil)
+        }
+    }
+
+    private func reportBrokenBinding(_ id: IPCConnectionID, inspected: PeerDescription?, current: PeerDescription?, verb: AccessVerb?) async {
+        guard let handler else { return }
+        await handler.peerBindingBroken(id, inspected: inspected, current: current, verb: verb)
+    }
+
+    static func verb(of request: IPCRequest) -> AccessVerb {
+        switch request {
+        case .status: .status
+        case .list: .list
+        case .get: .get
+        case .copy: .copy
+        case .run: .run
+        case let .scan(begin, _): begin.mode == .staged ? .scanStaged : .scanPaths
+        }
     }
 
     /// What is left of `deadline`, but never more than the idle timeout.

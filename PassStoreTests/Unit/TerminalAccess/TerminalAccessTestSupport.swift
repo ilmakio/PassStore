@@ -151,6 +151,12 @@ final class ScriptedHandler: IPCRequestHandling {
         finished.append(connection)
     }
 
+    private(set) var brokenBindings: [(connection: IPCConnectionID, inspected: PeerDescription?, current: PeerDescription?, verb: AccessVerb?)] = []
+
+    func peerBindingBroken(_ connection: IPCConnectionID, inspected: PeerDescription?, current: PeerDescription?, verb: AccessVerb?) {
+        brokenBindings.append((connection, inspected, current, verb))
+    }
+
     func releaseAll() {
         let waiting = held
         held = [:]
@@ -399,5 +405,65 @@ enum PeerFixture {
             ancestor(600, "/usr/libexec/sshd-session", offset: 20),
             ancestor(1, "/sbin/launchd", offset: 100_000)
         ])
+    }
+}
+
+// MARK: - Impostors (real processes)
+
+/// A `perl` client for the fork-and-exec scenario, speaking real frames given as hex.
+/// `$ARGV[0]` is the socket path, `$ARGV[1]`/`$ARGV[2]` the hello and request frames, `$ARGV[3]`
+/// a file the script may write what it received to. Killed when released.
+final class PerlClient {
+    let process = Process()
+
+    init(script: String, socket: UnixSocketPath, frames: [ClientMessage], output: String = "/dev/null") throws {
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        let hex = try frames.map { try MessageCodec.frame($0).map { String(format: "%02x", $0) }.joined() }
+        process.arguments = ["-MIO::Socket::UNIX", "-e", script, socket.path] + hex + [output]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+    }
+
+    deinit {
+        kill(process.processIdentifier, SIGKILL)
+        process.waitUntilExit()
+    }
+
+    /// Connect, fork, `exec /bin/sleep` (Apple-signed: the "genuine" program) in the parent;
+    /// the child waits for that `exec`, then sends the hello and the request. The parent waits
+    /// a moment first, so the server's check at connect sees a running image rather than one
+    /// caught mid-`exec` (which it refuses at once: a different, earlier refusal).
+    static let forkThenExecParent = """
+        my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; $s->autoflush(1);
+        my $parent = $$;
+        if (fork()) { select(undef, undef, undef, 0.3); exec('/bin/sleep', '30'); }
+        for (1..500) { last if `/bin/ps -o comm= -p $parent` =~ /sleep/; select(undef, undef, undef, 0.01); }
+        # Leave the server time to make its connect-time check (it does so on accept).
+        select(undef, undef, undef, 0.3);
+        print $s pack('H*', $ARGV[1]);
+        print $s pack('H*', $ARGV[2]);
+        my $reply; sysread($s, $reply, 65536);
+        select(undef, undef, undef, 30);
+        """
+
+    /// The parent sends the hello and reads the reply; a forked child sends the request.
+    static let helloFromParentRequestFromChild = """
+        my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; $s->autoflush(1);
+        print $s pack('H*', $ARGV[1]);
+        my $reply; sysread($s, $reply, 65536);
+        if (fork()) { select(undef, undef, undef, 30); exit 0; }
+        print $s pack('H*', $ARGV[2]);
+        my $answer = ''; while (sysread($s, my $chunk, 65536)) { $answer .= $chunk; }
+        open(my $out, '>', $ARGV[3]); print $out $answer; close($out);
+        select(undef, undef, undef, 30);
+        """
+}
+
+/// Accepts any Apple-signed peer (`perl`, `sleep`, `nc`), through the real code-signing check.
+struct AppleSignedVerifier: IPCPeerVerifying {
+    func verify(_ token: PeerAuditToken) -> PeerRequirementResult {
+        CodeSigning.check(token, satisfiesRequirementText: "anchor apple")
     }
 }

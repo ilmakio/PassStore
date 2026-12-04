@@ -127,6 +127,49 @@ final class VaultAccessService: IPCRequestHandling {
 
     func connectionFinished(_ connection: IPCConnectionID) {
         cancelledConnections.remove(connection)
+        brokenBindings.remove(connection)
+    }
+
+    /// Connections caught with another process talking than the one inspected.
+    private var brokenBindings: Set<IPCConnectionID> = []
+
+    /// Another process is using the connection than the one inspected at connect: whatever it
+    /// asked is cancelled, it counts as a denial for the session it was attributed to (and for
+    /// the impostor's own, when it has one), and it is logged. Once per connection.
+    func peerBindingBroken(_ connection: IPCConnectionID, inspected: PeerDescription?, current: PeerDescription?, verb: AccessVerb?) {
+        guard brokenBindings.insert(connection).inserted else { return }
+        cancelledConnections.insert(connection)
+        approvals.cancel(connection)
+        runningScans[connection]?.cancel()
+        let sessions = [inspected, current].compactMap { $0 }
+        var counted: Set<SessionAnchor> = []
+        for peer in sessions {
+            guard let session = OriginClassifier.classify(peer).sessionAnchor, counted.insert(session).inserted else { continue }
+            policy.recordRefusal(from: peer)
+        }
+        guard let requester = current ?? inspected else { return }
+        auditLog.record(AccessLogEntry(
+            time: clock.now(), verb: verb ?? AccessVerb(rawValue: "handshake"), outcome: .denied, reason: Self.peerChangedReason,
+            targets: AccessLogEntry.Targets(), requester: AccessLogEntry.Requester(requester)
+        ))
+    }
+
+    /// The access-log reason for a connection whose peer changed.
+    static let peerChangedReason = "peerChanged"
+
+    /// Immediately before anything is released: the process on the connection must still be the
+    /// one inspected and shown.
+    private func peerIsStillTheRequester(_ context: IPCRequestContext, verb: AccessVerb) -> Bool {
+        guard !brokenBindings.contains(context.connection) else { return false }
+        switch context.checkPeerBinding() {
+        case .intact:
+            return true
+        case .peerGone:
+            return false
+        case let .broken(current):
+            peerBindingBroken(context.connection, inspected: context.peer, current: current, verb: verb)
+            return false
+        }
     }
 
     // MARK: - Handling
@@ -527,6 +570,7 @@ final class VaultAccessService: IPCRequestHandling {
     // MARK: Serving
 
     private func serve(_ resolved: Resolved, context: IPCRequestContext, generation: UInt64) async -> ServerMessage {
+        guard peerIsStillTheRequester(context, verb: resolved.request.verb) else { return Self.cancelledResponse }
         let catalog = VaultAccessCatalog(vault: vault)
         switch resolved {
         case let .list(filter, workspace, environment):
@@ -569,8 +613,8 @@ final class VaultAccessService: IPCRequestHandling {
             }
             return .run(RunResult(variables: values.sorted { $0.name < $1.name }))
 
-        case let .scan(_, blobs):
-            return await scan(blobs, catalog: catalog, context: context, generation: generation)
+        case let .scan(request, blobs):
+            return await scan(blobs, verb: request.verb, catalog: catalog, context: context, generation: generation)
         }
     }
 
@@ -586,7 +630,7 @@ final class VaultAccessService: IPCRequestHandling {
     /// which guess is which item's value.
     static let redactedFindingTitle = "a secret stored in PassStore"
 
-    private func scan(_ blobs: [ScanBlob], catalog: VaultAccessCatalog, context: IPCRequestContext, generation: UInt64) async -> ServerMessage {
+    private func scan(_ blobs: [ScanBlob], verb: AccessVerb, catalog: VaultAccessCatalog, context: IPCRequestContext, generation: UInt64) async -> ServerMessage {
         // The secrets as they are now, taken on the main actor; the work happens elsewhere.
         let candidates = catalog.resolver.items.filter { !$0.isTrashed }.flatMap { item -> [SecretScanCandidate] in
             guard let entity = catalog.entity(item.id) else { return [] }
@@ -613,7 +657,9 @@ final class VaultAccessService: IPCRequestHandling {
         let outcome = await task.value
         runningScans[context.connection] = nil
 
-        guard generation == eventGeneration, isStillWanted(context) else { return Self.cancelledResponse }
+        guard generation == eventGeneration, isStillWanted(context),
+              peerIsStillTheRequester(context, verb: verb)
+        else { return Self.cancelledResponse }
         switch outcome {
         case .cancelled:
             return Self.cancelledResponse

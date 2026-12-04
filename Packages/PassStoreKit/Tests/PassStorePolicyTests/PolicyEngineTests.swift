@@ -401,6 +401,20 @@ struct RateLimitTests {
         #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked).prompt != nil)
     }
 
+    /// A connection caught with another process talking (`PeerBinding`) counts like a denial
+    /// for the session it came from; a peer with no session counts nowhere.
+    @Test func refusalsWithoutAPromptCountTowardTheSession() {
+        let clock = ManualClock()
+        var policy = engine(clock)
+        policy.recordRefusal(from: Peers.cron)
+        policy.recordRefusal(from: Peers.terminal())
+        deny(&policy)
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked).prompt != nil)
+        policy.recordRefusal(from: Peers.terminal())
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked).denial?.wireReason == .rateLimited)
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(device: 0x1000004), environment: .unlocked).prompt != nil)
+    }
+
     @Test func denialsSpreadOverMoreThanAMinuteDoNotBlock() {
         let clock = ManualClock()
         var policy = engine(clock)

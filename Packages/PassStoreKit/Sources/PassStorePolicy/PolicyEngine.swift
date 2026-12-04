@@ -127,6 +127,14 @@ public struct PolicyEngine: Sendable {
         }
     }
 
+    /// A refusal that was not an answered prompt, such as a connection caught with another
+    /// process talking than the one inspected (`PeerBinding`): it counts toward the requester's
+    /// session denial budget like a denial. A peer with no local session counts nowhere.
+    public mutating func recordRefusal(from peer: PeerDescription) {
+        guard let session = OriginClassifier.classify(peer).sessionAnchor else { return }
+        recordDenial(for: session, at: clock.now())
+    }
+
     // MARK: - Events, revocation, settings
 
     /// Lock, sleep, screen lock, session switch, biometric change and quit end every window and

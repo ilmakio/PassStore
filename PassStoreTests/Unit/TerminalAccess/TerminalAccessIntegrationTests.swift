@@ -64,6 +64,8 @@ struct TerminalAccessIntegrationTests {
 
         #expect(await eventuallyAcrossThreads { fixture.service.presenter.current == nil })
         #expect(fixture.service.auditLog.entries.last?.outcome == .cancelled)
+        // An ordinary exit is not an impersonation.
+        #expect(!fixture.service.auditLog.entries.contains { $0.reason == VaultAccessService.peerChangedReason })
         #expect(fixture.service.service.approvals.pendingApprovalCount == 0)
         #expect(await eventuallyAcrossThreads { fixture.server.connectionCount == 0 })
     }

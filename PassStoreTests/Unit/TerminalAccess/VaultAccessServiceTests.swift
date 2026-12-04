@@ -800,4 +800,33 @@ struct VaultAccessServiceTests {
         fixture.timers.fireAll()
         _ = await task.value
     }
+
+    // MARK: Peer binding
+
+    /// Approved, then the process on the connection turns out not to be the one inspected (a
+    /// child waiting to read): nothing is read from the vault or released, for every verb.
+    @Test(arguments: everyVerb.indices)
+    func aChangedPeerGetsNothingAfterApproval(_ index: Int) async throws {
+        let (name, request) = Self.everyVerb[index]
+        let fixture = try Fixture()
+        fixture.presenter.autoAnswer = .allowOnce
+        let base = fixture.context()
+        let impostor = PeerFixture.sameTabOtherProcess()
+        let context = IPCRequestContext(
+            connection: base.connection, peer: base.peer, sendEvent: base.sendEvent,
+            checkPeerBinding: { .broken(current: impostor) }
+        )
+
+        let response = await fixture.service.handle(request, context: context)
+
+        guard case let .error(error) = response else {
+            Issue.record("\(name) was served: \(response)")
+            return
+        }
+        #expect(error.reason?.rawValue == "cancelled", "\(name)")
+        #expect(fixture.pasteboard.string == nil, "\(name)")
+        let entry = try #require(fixture.auditLog.entries.last)
+        #expect(entry.reason == VaultAccessService.peerChangedReason, "\(name)")
+        #expect(entry.requester.pid == 901, "\(name): the log names the process that was caught")
+    }
 }
