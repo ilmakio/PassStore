@@ -1926,6 +1926,11 @@ final class VaultViewModel {
     /// password at all.
     func primaryCopyField(for item: SecretItemEntity) -> FieldResolvedValue? {
         let fields = Self.visibleFields(in: resolvedFields(for: item)).filter(\.isCopyable)
+        // A key pair is used by handing out its public half; the private key stays behind its
+        // own, deliberate copy action, and is never what a quick copy picks.
+        if item.type == .keyPair {
+            return fields.first { $0.key == KeyPairItemFields.publicKey }
+        }
         if let password = fields.first(where: {
             SecretFieldClassification.isPasswordLike(key: $0.key, label: $0.label)
         }) {
@@ -2608,6 +2613,10 @@ final class VaultViewModel {
                 //
                 // A one-time code seed is machine-generated base32, not a password somebody chose.
                 guard field.kind != .totp else { continue }
+                // A key pair's private key is machine-generated key material too. Whether it is
+                // classical or post-quantum is said in the item's own note, not here: a login key is
+                // not exposed to harvest-now-decrypt-later, so a finding about it would be noise.
+                if item.type == .keyPair, field.key == KeyPairItemFields.privateKey { continue }
                 // A token a service issued is not a password somebody chose either, and telling its
                 // holder it is weak asks them to change something they do not control.
                 if SecretShape.detect(in: field.value)?.isIssuedCredential == true { continue }
@@ -5872,6 +5881,8 @@ final class VaultViewModel {
         case .database:
             3
         case .serverSSH:
+            4
+        case .keyPair:
             4
         case .savedCommand:
             5
