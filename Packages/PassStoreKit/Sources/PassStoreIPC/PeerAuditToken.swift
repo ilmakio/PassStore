@@ -35,6 +35,19 @@ public struct PeerAuditToken: Hashable, Sendable {
         return Data(bytes: &token, count: MemoryLayout<audit_token_t>.size)
     }
 
+    /// Bytes in `data`.
+    public static let byteCount = MemoryLayout<audit_token_t>.size
+
+    /// The token whose `data` is `data` (in this machine's byte order), or nil unless it is
+    /// exactly `byteCount` bytes. Bytes from another process are a claim, not a fact: hold the
+    /// result to what the kernel or XPC reports before relying on it.
+    public init?(data: Data) {
+        guard data.count == Self.byteCount else { return nil }
+        var token = audit_token_t()
+        withUnsafeMutableBytes(of: &token) { _ = data.copyBytes(to: $0) }
+        self.init(token)
+    }
+
     /// The token the kernel recorded for the peer of a connected `AF_UNIX` socket when it
     /// connected (`LOCAL_PEERTOKEN`).
     public static func ofPeer(socket descriptor: Int32) throws(PeerTokenError) -> PeerAuditToken {

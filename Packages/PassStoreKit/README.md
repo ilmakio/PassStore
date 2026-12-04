@@ -76,8 +76,9 @@ No signing and no host app are needed.
 
 ## XPC transport (`PassStoreIPC/XPC`, not used yet)
 
-The planned replacement for `cli.sock`. Nothing in the app or a tool uses it yet; terminal
-access stays on the socket, behind `labs.terminalAccess` (off).
+The planned replacement for `cli.sock`. The app has a server for it (`XPCTerminalServer`,
+protocol 3) that nothing starts yet; terminal access stays on the socket, behind
+`labs.terminalAccess` (off).
 
 - **Peer checks by XPC, on every message.** `XPCMessageListener` sets the peer's code
   requirement (`XPCPeerCodeRequirement`, our requirement-language text: team + identifier)
@@ -91,8 +92,16 @@ access stays on the socket, behind `labs.terminalAccess` (off).
   the peer must run under the hardened runtime (checked on the first message, since the
   requirement language cannot express it); a caller cannot turn this off. A cdhash pin can only
   be built through SPI for tests (`@_spi(Testing) developmentPin(cdhash:)`).
-- **On the first message** the sender must also run as our user. `XPCPeer.pid`/`euid` are read
-  at that message only; code that needs the sender of a later message reads it again.
+- **Per message** the sender must run as our user, and the listener hands the handler the
+  pid and euid XPC reported for that very message (`MessageSender`). `XPCPeer.pid`/`euid` are
+  read at the first message only.
+- **Protocol 3.** The payloads are protocol 2's JSON without the challenge, and there is no
+  `challenge` message or hello nonce. The tool's `hello` carries its own audit token
+  (`ClientHello.auditToken`, from `task_info`), since the public API gives the app only the
+  sender's pid and euid; the app accepts it only if its pid is the one XPC reports for that
+  message and both run as our user (`SelfReportedToken`), then describes the requester from
+  it. Every later message must come from the same pid and user. A refused token is counted in
+  aggregate only. The tool sends nothing but its `hello` until the app's `hello` has arrived.
 - **Envelope.** A message is a dictionary with exactly `v` (envelope version, 1) and `p` (1 byte
   to 1 MiB of payload, the JSON `MessageCodec` writes). Anything else closes the connection.
 - **Send order (`XPCMessageClient`).** A client's requirement filters only what it receives;

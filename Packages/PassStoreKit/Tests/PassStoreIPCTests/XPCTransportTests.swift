@@ -57,6 +57,8 @@ struct XPCTransportTests {
         let peer = try #require(server.peers.first)
         #expect(peer.pid == getpid())
         #expect(peer.euid == getuid())
+        // Every message carries the sender XPC reported for it.
+        #expect(server.messages.allSatisfy { $0.sender == MessageSender(pid: getpid(), euid: getuid()) })
         #expect(server.listener.connectionCount == 1)
         #expect(server.listener.refusals.isEmpty)
     }
@@ -292,7 +294,7 @@ struct XPCTransportTests {
             configuration: .init(peerRequirement: try Self.ownPin(), maximumMessageBytes: 1024),
             handler: { event in
                 events.append(event)
-                if case let .message(peer, payload) = event { try? peer.send(payload) }
+                if case let .message(peer, payload, _) = event { try? peer.send(payload) }
             }
         )
         listener?.activate()
@@ -456,6 +458,7 @@ private final class Server: Sendable {
     struct Received: Sendable {
         let peerID: UInt64
         let payload: [UInt8]
+        let sender: MessageSender
     }
 
     struct Closed: Sendable {
@@ -484,7 +487,7 @@ private final class Server: Sendable {
             ),
             handler: { event in
                 recorded.append(event)
-                if case let .message(peer, payload) = event {
+                if case let .message(peer, payload, _) = event {
                     for _ in 0 ..< replies { try? peer.send(payload.reversed()) }
                 }
             }
@@ -495,7 +498,7 @@ private final class Server: Sendable {
     var events: [XPCMessageListener.Event] { recorded.snapshot }
 
     var messages: [Received] {
-        events.compactMap { if case let .message(peer, payload) = $0 { Received(peerID: peer.id, payload: payload) } else { nil } }
+        events.compactMap { if case let .message(peer, payload, sender) = $0 { Received(peerID: peer.id, payload: payload, sender: sender) } else { nil } }
     }
 
     var closures: [Closed] {
@@ -508,7 +511,7 @@ private final class Server: Sendable {
 
     var peers: [XPCPeer] {
         var seen: [XPCPeer] = []
-        for case let .message(peer, _) in events where !seen.contains(where: { $0 === peer }) { seen.append(peer) }
+        for case let .message(peer, _, _) in events where !seen.contains(where: { $0 === peer }) { seen.append(peer) }
         return seen
     }
 

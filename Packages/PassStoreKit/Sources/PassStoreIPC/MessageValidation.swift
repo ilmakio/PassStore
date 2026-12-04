@@ -67,6 +67,7 @@ public enum MessageValidator {
             try checkLabel(hello.cliVersion, path: "cliVersion", limit: maximumVersionByteCount)
             try checkLabel(hello.cliBuild, path: "cliBuild", limit: maximumVersionByteCount)
             if let nonce = hello.nonce, !(16...maximumNonceByteCount).contains(nonce.count) { throw .invalidField("nonce") }
+            if let token = hello.auditToken, token.count != PeerAuditToken.byteCount { throw .invalidField("auditToken") }
         case .status, .scanEnd, .unknown:
             break
         case let .list(request):

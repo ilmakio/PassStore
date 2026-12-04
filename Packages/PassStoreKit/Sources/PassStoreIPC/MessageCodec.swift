@@ -30,6 +30,11 @@ public enum MessageError: Error, Hashable, Sendable {
 /// it. Encoding is deterministic: keys sorted, no insignificant whitespace, `/` unescaped,
 /// UUIDs uppercase, `Data` as standard Base64, absent optionals omitted.
 ///
+/// On `cli.sock` (protocols 1–2) each payload is a length-prefixed frame (`frame(_:)`), and in
+/// protocol 2 every message from the tool carries the connection's challenge
+/// (`encode(_:challenge:)`). Over XPC (protocol 3) the same payload, without a challenge
+/// (`encode(_:)`), is the one data field of an `XPCEnvelope`; there is no `challenge` message.
+///
 /// ## Versioning rules
 ///
 /// - `hello` is always the first message in each direction, and its shape never changes.

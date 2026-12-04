@@ -13,6 +13,7 @@ enum Samples {
     static let client: [(String, ClientMessage)] = [
         ("hello", .hello(ClientHello(proto: 2, cliVersion: "2.0.0", cliBuild: "200"))),
         ("hello-nonce", .hello(ClientHello(proto: 2, cliVersion: "2.0.0", cliBuild: "200", nonce: Data((0..<32).map { UInt8($0 * 3) })))),
+        ("hello-xpc", .hello(ClientHello(proto: 3, cliVersion: "2.0.0", cliBuild: "200", auditToken: PeerAuditToken.synthetic(pid: 4242, pidVersion: 77, euid: 501).data))),
         ("status", .status(StatusRequest())),
         ("list", .list(ListRequest(workspace: "Work", environment: "Prod", includeArchived: true))),
         ("list-no-workspace", .list(ListRequest(noWorkspace: true))),
@@ -262,6 +263,8 @@ struct MessageValidationTests {
         rejects(.hello(ClientHello(cliVersion: "", cliBuild: "1")), .invalidField("cliVersion"))
         rejects(.hello(ClientHello(cliVersion: "2.0\n", cliBuild: "1")), .invalidField("cliVersion"))
         rejects(.hello(ClientHello(cliVersion: "2.0", cliBuild: String(repeating: "9", count: 65))), .invalidField("cliBuild"))
+        rejects(.hello(ClientHello(proto: 3, cliVersion: "2.0", cliBuild: "1", auditToken: Data(count: 31))), .invalidField("auditToken"))
+        rejects(.hello(ClientHello(proto: 3, cliVersion: "2.0", cliBuild: "1", auditToken: Data(count: 33))), .invalidField("auditToken"))
         rejects(.scanBegin(ScanBegin(mode: .staged)), .missingField("repositoryPath"))
         rejects(.scanBegin(ScanBegin(mode: "everything")), .invalidField("mode"))
         rejects(.scanBegin(ScanBegin(mode: .paths, repositoryPath: "relative")), .invalidField("repositoryPath"))
