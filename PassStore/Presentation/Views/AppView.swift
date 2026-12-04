@@ -99,6 +99,8 @@ struct AppView: View {
                 SecretScanSheet(viewModel: viewModel)
             case .newItemFlow:
                 ItemCreationFlowSheet(viewModel: viewModel)
+            case .newKeyPair:
+                ItemCreationFlowSheet(viewModel: viewModel, itemType: .keyPair)
             case let .editItem(itemID):
                 // The id in the case is what is edited. It used to be ignored in favour of
                 // whatever happened to be selected, which is the same thing right up until
@@ -140,6 +142,12 @@ struct AppView: View {
                 EnvironmentMatrixSheet(viewModel: viewModel, workspaceID: workspaceID)
             case .copyToEnvironment:
                 CopyToEnvironmentSheet(viewModel: viewModel)
+            case .shareItems:
+                ShareItemsSheet(viewModel: viewModel)
+            case .openSharedSecrets:
+                OpenSharedSecretsSheet(viewModel: viewModel)
+            case .sharedSecretsPreview:
+                SharedSecretsPreviewSheet(viewModel: viewModel)
             }
         }
         .sheet(isPresented: $viewModel.isSettingsPresented) {
@@ -1330,6 +1338,9 @@ private struct ItemRow: View {
                 viewModel.copyConnectionString(for: item)
             }
         }
+        Button("Share with…", systemImage: "paperplane") {
+            viewModel.sharing.beginShare(itemIDs: [item.id])
+        }
         Divider()
         Button("Item History…", systemImage: "clock.arrow.circlepath") {
             viewModel.select(item)
@@ -1396,6 +1407,9 @@ private struct ItemRow: View {
         }
         Button("Copy All as JSON", systemImage: "curlybraces") {
             viewModel.bulkCopyJSON()
+        }
+        Button("Share \(count) Items with…", systemImage: "paperplane") {
+            viewModel.sharing.beginShare(itemIDs: Array(viewModel.multiSelectedIDs))
         }
         Divider()
         Button("Duplicate \(count) Items", systemImage: "plus.square.on.square") {
@@ -2300,6 +2314,10 @@ private struct ItemDetailView: View {
                         VStack(alignment: .leading, spacing: VaultSpacing.xl) {
                             LinkedFileSection(viewModel: viewModel, item: item)
 
+                            if item.type == .keyPair {
+                                KeyPairDetailSection(viewModel: viewModel, item: item)
+                            }
+
                             if !viewModel.detailSelectedFields.isEmpty {
                                 VaultSection("Fields", systemImage: "list.bullet") {
                                     fieldsSectionContent(for: item)
@@ -2371,6 +2389,10 @@ private struct ItemDetailView: View {
                         .accessibilityIdentifier("toolbar-detail-edit")
 
                         Menu {
+                            if item.type == .keyPair {
+                                KeyPairCopyMenuItems(viewModel: viewModel, item: item)
+                            }
+
                             Button("Copy as .env", systemImage: "doc.on.doc") {
                                 viewModel.copyEnv()
                             }

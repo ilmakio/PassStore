@@ -39,6 +39,40 @@
 				</array>
 			</dict>
 		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>PassStore Shared Secrets</string>
+			<key>UTTypeIdentifier</key>
+			<string>app.makio.PassStore.pshare</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>pshare</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.utf8-plain-text</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>PassStore Sharing Key</string>
+			<key>UTTypeIdentifier</key>
+			<string>app.makio.PassStore.pspub</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>pspub</string>
+				</array>
+			</dict>
+		</dict>
 	</array>
 </dict>
 </plist>

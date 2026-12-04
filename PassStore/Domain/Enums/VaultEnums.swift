@@ -7,6 +7,8 @@ enum SecretItemType: String, CaseIterable, Codable, Identifiable {
     case apiCredential
     case s3Compatible
     case serverSSH
+    /// New after 1.4. PassStore 1.4 and earlier read an item of this type as a Generic Secret.
+    case keyPair
     case websiteService
     case savedCommand
     case customTemplate
@@ -21,6 +23,7 @@ enum SecretItemType: String, CaseIterable, Codable, Identifiable {
         case .apiCredential: "API Credential"
         case .s3Compatible: "MinIO / S3"
         case .serverSSH: "Server / SSH"
+        case .keyPair: "Key Pair"
         case .websiteService: "Website / Service"
         case .savedCommand: "Saved Command"
         case .customTemplate: "Custom Template"
@@ -35,6 +38,7 @@ enum SecretItemType: String, CaseIterable, Codable, Identifiable {
         case .apiCredential: "key.horizontal"
         case .s3Compatible: "shippingbox"
         case .serverSSH: "terminal"
+        case .keyPair: "key.2.on.ring"
         case .websiteService: "globe"
         case .savedCommand: "chevron.left.forwardslash.chevron.right"
         case .customTemplate: "square.on.square"
@@ -389,6 +393,8 @@ enum VaultDestination: Hashable {
 
 enum VaultSheet: Identifiable {
     case newItemFlow
+    /// The new-item sheet already set to Key Pair, from Vault › Generate Key Pair….
+    case newKeyPair
     case editItem(UUID)
     case newWorkspace
     case editWorkspace(UUID)
@@ -414,10 +420,17 @@ enum VaultSheet: Identifiable {
     case environmentMatrix(UUID)
     /// Sending a secret into another environment, and choosing how much of it comes across.
     case copyToEnvironment
+    /// Sending items to a contact, encrypted so only they can open them.
+    case shareItems
+    /// Opening a `.pshare` file or pasted share text.
+    case openSharedSecrets
+    /// What an opened share contains and how it will be merged, before anything is written.
+    case sharedSecretsPreview
 
     var id: String {
         switch self {
         case .newItemFlow: "new-item-flow"
+        case .newKeyPair: "new-key-pair"
         case let .editItem(id): "edit-item-\(id.uuidString)"
         case .newWorkspace: "new-workspace"
         case let .editWorkspace(id): "edit-workspace-\(id.uuidString)"
@@ -434,6 +447,9 @@ enum VaultSheet: Identifiable {
         case let .envDiscovery(id): "env-discovery-\(id.uuidString)"
         case let .environmentMatrix(id): "environment-matrix-\(id.uuidString)"
         case .copyToEnvironment: "copy-to-environment"
+        case .shareItems: "share-items"
+        case .openSharedSecrets: "open-shared-secrets"
+        case .sharedSecretsPreview: "shared-secrets-preview"
         }
     }
 }

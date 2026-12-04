@@ -362,6 +362,13 @@ struct PassStoreCommands: Commands {
                 .disabled(isLocked)
 
                 Button {
+                    viewModel.beginKeyPairGeneration()
+                } label: {
+                    Label("Generate Key Pair…", systemImage: "key.2.on.ring")
+                }
+                .disabled(!viewModel.canGenerateKeyPair)
+
+                Button {
                     viewModel.activeSheet = .vaultHealth
                 } label: {
                     Label("Vault Health…", systemImage: "checkmark.shield")
@@ -385,6 +392,22 @@ struct PassStoreCommands: Commands {
                 Divider()
 
                 itemCommands
+
+                Divider()
+
+                Button {
+                    viewModel.sharing.beginShareOfSelection()
+                } label: {
+                    Label("Share with…", systemImage: "paperplane")
+                }
+                .disabled(isLocked || !viewModel.sharing.canShareSelection)
+
+                Button {
+                    viewModel.sharing.beginOpenSharedSecrets()
+                } label: {
+                    Label("Open Shared Secrets…", systemImage: "tray.and.arrow.down")
+                }
+                .disabled(isLocked)
 
                 Divider()
 

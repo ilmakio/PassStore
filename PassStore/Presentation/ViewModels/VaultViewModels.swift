@@ -60,6 +60,8 @@ final class VaultViewModel {
     var isOnboardingPresented = false
     /// Cancels installation of async crypto results after lock, dismissal or a newer request.
     @ObservationIgnored private var transientOperationGeneration: UInt64 = 0
+    /// Sharing with a recipient: the sharing key, contacts, and sending and opening shares.
+    @ObservationIgnored private(set) lazy var sharing = SharingViewModel(vault: self)
 
     init(container: AppContainer) {
         self.container = container
@@ -1926,6 +1928,11 @@ final class VaultViewModel {
     /// password at all.
     func primaryCopyField(for item: SecretItemEntity) -> FieldResolvedValue? {
         let fields = Self.visibleFields(in: resolvedFields(for: item)).filter(\.isCopyable)
+        // A key pair is used by handing out its public half; the private key stays behind its
+        // own, deliberate copy action, and is never what a quick copy picks.
+        if item.type == .keyPair {
+            return fields.first { $0.key == KeyPairItemFields.publicKey }
+        }
         if let password = fields.first(where: {
             SecretFieldClassification.isPasswordLike(key: $0.key, label: $0.label)
         }) {
@@ -2608,6 +2615,10 @@ final class VaultViewModel {
                 //
                 // A one-time code seed is machine-generated base32, not a password somebody chose.
                 guard field.kind != .totp else { continue }
+                // A key pair's private key is machine-generated key material too. Whether it is
+                // classical or post-quantum is said in the item's own note, not here: a login key is
+                // not exposed to harvest-now-decrypt-later, so a finding about it would be noise.
+                if item.type == .keyPair, field.key == KeyPairItemFields.privateKey { continue }
                 // A token a service issued is not a password somebody chose either, and telling its
                 // holder it is weak asks them to change something they do not control.
                 if SecretShape.detect(in: field.value)?.isIssuedCredential == true { continue }
@@ -4529,6 +4540,30 @@ final class VaultViewModel {
         }
     }
 
+    /// Writes an opened share (`SharingViewModel.importOpenedShare`) with the same safety net as a
+    /// backup merge: the rollback copy first, one undo step, and one atomic write.
+    @discardableResult
+    func applySharedSecretsImport(summary: String, _ apply: () throws -> Void) -> Bool {
+        guard container.sessionManager.lockState == .unlocked else {
+            alertMessage = "Unlock the vault before opening shared secrets."
+            return false
+        }
+        let previousUndo = undoStep
+        do {
+            try container.sessionManager.writeRollbackCopy()
+            captureUndo("Shared Secrets Import")
+            try container.memoryStore.performTransaction(apply)
+            reload()
+            announceUndoable(summary)
+            return true
+        } catch {
+            undoStep = previousUndo
+            reload()
+            presentFailure("Couldn’t Open Shared Secrets", message: error.localizedDescription)
+            return false
+        }
+    }
+
     private func applyFullBackup(_ backup: ExportedBackupPayload, mode: ImportPreview.Mode) throws -> ImportOutcome {
         switch mode {
         case .replace:
@@ -4536,6 +4571,8 @@ final class VaultViewModel {
             // audit trail therefore does not describe this vault's current credential.
             var replacement = backup.vault
             replacement.masterPasswordHistory = container.memoryStore.masterPasswordHistory
+            // A backup from before sharing was used must not cost this vault its sharing key.
+            if replacement.sharing == nil { replacement.sharing = container.memoryStore.sharing }
             try container.memoryStore.replaceContents(with: replacement)
             container.settings.applySettings(from: backup.settings)
             // The restored preference and the Keychain entry must not disagree: a backup that
@@ -4989,7 +5026,8 @@ final class VaultViewModel {
             workspaces: legacyWorkspaces,
             items: legacyItems,
             customTemplates: [],
-            masterPasswordHistory: container.memoryStore.masterPasswordHistory
+            masterPasswordHistory: container.memoryStore.masterPasswordHistory,
+            sharing: container.memoryStore.sharing
         )
         switch mode {
         case .replace:
@@ -5872,6 +5910,8 @@ final class VaultViewModel {
         case .database:
             3
         case .serverSSH:
+            4
+        case .keyPair:
             4
         case .savedCommand:
             5
