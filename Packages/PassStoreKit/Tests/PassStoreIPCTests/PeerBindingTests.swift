@@ -128,6 +128,7 @@ struct PeerBindingTests {
         let child = try Child("/usr/bin/perl", ["-MIO::Socket::UNIX", "-e", """
             my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; $s->autoflush(1);
             print $s "q";
+            my $go; sysread($s, $go, 1);
             if (fork()) { for (1..400) { last if getppid() == 1; select(undef, undef, undef, 0.05); } exit 0; }
             my $answer; sysread($s, $answer, 1);
             for (1..400) { last if getppid() == 1; select(undef, undef, undef, 0.05); }
@@ -142,6 +143,9 @@ struct PeerBindingTests {
         #expect(try readBytes(connection, count: 1) == Array("q".utf8))
         let binding = PeerBinding(token: try PeerAuditToken.ofPeer(socket: connection))
         #expect(binding.token.pid == child.pid)
+        // Only now may the helper fork: before, its child could already be blocked in the read
+        // and be the reported peer when the binding is captured.
+        #expect(write(connection, "g", 1) == 1)
         // The forked child now blocks in its read.
         #expect(waitUntil { (try? PeerAuditToken.ofPeer(socket: connection).pid) != child.pid })
         guard case .changed = binding.reverify(socket: connection, requirement: Self.appleSigned) else {
