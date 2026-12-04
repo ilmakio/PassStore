@@ -211,6 +211,14 @@ nonisolated struct VaultFormatV2SeenRecord: Codable, Equatable, Sendable {
         return .olderVersion(seenHere: recent.contains(identity))
     }
 
+    /// The highest generation of `epoch` this record names (the accepted version and the recent
+    /// ones), or nil when it names none of that epoch.
+    func highestGeneration(inEpoch epoch: UInt32) -> UInt64? {
+        var generations = recent.filter { $0.epoch == epoch }.map(\.generation)
+        if self.epoch == epoch { generations.append(generation) }
+        return generations.max()
+    }
+
     /// Structurally sound: what a record read back from preferences must be before it is used.
     var isWellFormed: Bool {
         epoch >= 1

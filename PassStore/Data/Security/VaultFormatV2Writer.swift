@@ -127,6 +127,75 @@ enum VaultForeignChange: Equatable, Sendable {
         case .fileMissing: .vaultFileMissing
         }
     }
+
+    var title: String {
+        switch self {
+        case .changedElsewhere: "This vault changed somewhere else"
+        case .fileMissing: "The vault file is no longer in its folder"
+        // Neutral: a password changed elsewhere, slots re-wrapped elsewhere and another vault put
+        // in its place look the same from here.
+        case .keyChangedElsewhere: "The vault in the folder can no longer be saved over"
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .changedElsewhere:
+            "Another copy of PassStore wrote this vault after you unlocked it. Keeping your version replaces theirs; using theirs discards the changes you have made since unlocking."
+        case .fileMissing:
+            "It was moved, deleted, or a sync service has not put it back yet. Saving it again writes your version back into the folder; locking discards the changes you have made since unlocking."
+        case .keyChangedElsewhere:
+            "Its master password or its password settings were changed on another Mac, or another vault was put in its place, so PassStore will not save over it. Lock, then unlock with the current master password. Locking discards the changes you have made since unlocking."
+        }
+    }
+
+    /// The alert's buttons, in order. Only the P2 case names a default: Return must not lock and
+    /// discard unsaved changes. The other two keep the alert they always had.
+    var actions: [VaultAlertAction] {
+        switch self {
+        case .changedElsewhere:
+            [
+                VaultAlertAction(.keepMyVersion, "Keep My Version"),
+                VaultAlertAction(.useOtherVersion, "Use the Other Version", role: .destructive),
+                VaultAlertAction(.decideLater, "Decide Later", role: .cancel),
+            ]
+        case .fileMissing:
+            [
+                VaultAlertAction(.saveAgain, "Save It Again"),
+                VaultAlertAction(.lock, "Lock", role: .destructive),
+                VaultAlertAction(.decideLater, "Decide Later", role: .cancel),
+            ]
+        case .keyChangedElsewhere:
+            [
+                VaultAlertAction(.decideLater, "Decide Later", role: .cancel, isDefault: true),
+                VaultAlertAction(.lock, "Lock", role: .destructive),
+            ]
+        }
+    }
+}
+
+/// One button of the vault alerts (`VaultForeignChange`, `VaultVersionDecision`), so which one
+/// Return triggers is decided, and tested, here rather than left to how SwiftUI orders roles.
+struct VaultAlertAction: Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+        case keepMyVersion, useOtherVersion, saveAgain, lock, decideLater
+        case useThisVersion, decline
+    }
+
+    enum Role: Equatable, Sendable { case plain, destructive, cancel }
+
+    let kind: Kind
+    let title: String
+    let role: Role
+    /// The default button: `.keyboardShortcut(.defaultAction)`, so Return triggers it.
+    let isDefault: Bool
+
+    init(_ kind: Kind, _ title: String, role: Role = .plain, isDefault: Bool = false) {
+        self.kind = kind
+        self.title = title
+        self.role = role
+        self.isDefault = isDefault
+    }
 }
 
 /// An authenticated version of the vault that is not newer than the one this Mac last accepted
@@ -183,6 +252,14 @@ struct VaultVersionDecision: Equatable, Sendable {
     }
 
     var canUseIt: Bool { kind != .olderKey }
+
+    /// Lock (at unlock) or Cancel first, and the default (§5.2 P3): Return never takes a version
+    /// the owner has not looked at.
+    var actions: [VaultAlertAction] {
+        var actions = [VaultAlertAction(.decline, isAtUnlock ? "Lock" : "Cancel", role: .cancel, isDefault: true)]
+        if canUseIt { actions.append(VaultAlertAction(.useThisVersion, "Use This Version", role: .destructive)) }
+        return actions
+    }
 
     var title: String {
         switch kind {

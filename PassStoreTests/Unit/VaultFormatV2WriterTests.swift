@@ -361,7 +361,9 @@ struct VaultFormatV2WriterTests {
         #expect(Self.titles(session) == ["Old"])
         #expect(session.localState.seenRecord(for: vaultID)?.generation == 2)
         try Self.save("After", in: session)
-        #expect(try Self.onDisk(directory).header.generation == 3)
+        // Above every generation seen, not 3 again: version 3 ("New") exists, and two versions
+        // with one generation would look parallel to every Mac that saw both.
+        #expect(try Self.onDisk(directory).header.generation == 4)
     }
 
     @Test func aMissingFileIsReportedAndCanBeSavedAgain() throws {
@@ -470,7 +472,8 @@ struct VaultFormatV2WriterTests {
         #expect(Self.titles(session).isEmpty)
         #expect(session.localState.seenRecord(for: vaultID)?.generation == 1)
         try Self.save("Again", in: session)
-        #expect(try Self.onDisk(directory).header.generation == 2)
+        // Above "Newer" (generation 2), which this Mac has seen: never a second generation 2.
+        #expect(try Self.onDisk(directory).header.generation == 3)
     }
 
     @Test func aParallelVersionAndACopyFromBeforeAKeyChange() throws {
@@ -716,4 +719,284 @@ struct VaultFormatV2WriterTests {
         #expect(record.generation == 3)
         #expect(record.parentWrite == nil)
     }
+
+    // MARK: - Review fixes
+
+    /// A vault in the simulated file system, so a test can make `lstat` fail or act as another
+    /// writer between two steps.
+    private static let simulatedFolder = URL(fileURLWithPath: "/passstore-simulated/vault", isDirectory: true)
+
+    private static func simulated(_ name: String, in fileSystem: SimulatedVaultFileSystem) -> Data? {
+        fileSystem.files(in: simulatedFolder)[name]
+    }
+
+    /// Runs `body` once, just before the first step of `kind` whose destination (or path) is
+    /// `name` in the simulated folder.
+    private static func once(
+        before kinds: Set<SimulatedVaultFileSystem.StepKind>,
+        named name: String,
+        in fileSystem: SimulatedVaultFileSystem,
+        _ body: @escaping (SimulatedVaultFileSystem) -> Void
+    ) {
+        var done = false
+        fileSystem.beforeStep = { [unowned fileSystem] step in
+            guard !done, kinds.contains(step.kind),
+                  URL(fileURLWithPath: step.destination ?? step.path).lastPathComponent == name else { return }
+            done = true
+            body(fileSystem)
+        }
+    }
+
+    @Test func keepMyVersionNeverWritesOverASlotListChangedElsewhere() throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = Self.makeSession(directory: directory)
+        session.manager.createVaultSynchronously(password: V2Fixtures.password)
+
+        // Another Mac re-wrapped the same key (a stronger KDF, a new slot): same key, new slots.
+        let opened = try V2Fixtures.openWithPassword(try Self.read("vault.v2", in: directory))
+        let vault = try #require(opened.vault)
+        defer { vault.key.wipe() }
+        let rewrapped = try V2.rewrap(vault, password: V2Fixtures.password, policy: V2Fixtures.policy)
+        let theirs = try V2Fixtures.sealedFile(rewrapped, plaintext: try Self.payload(.empty), write: V2Fixtures.write(generation: 2))
+        try Self.write(theirs, "vault.v2", in: directory)
+
+        #expect(throws: VaultCryptoError.vaultChangedElsewhere) { try Self.save("Mine", in: session) }
+        #expect(throws: VaultCryptoError.vaultSlotsChangedElsewhere) { try session.manager.overwriteForeignChange() }
+        #expect(session.manager.foreignChange == .keyChangedElsewhere)
+        #expect(try Self.read("vault.v2", in: directory) == theirs)
+    }
+
+    @Test func useTheOtherVersionWithChangedSlotsLocks() throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = Self.makeSession(directory: directory)
+        session.manager.createVaultSynchronously(password: V2Fixtures.password)
+        let opened = try V2Fixtures.openWithPassword(try Self.read("vault.v2", in: directory))
+        let vault = try #require(opened.vault)
+        defer { vault.key.wipe() }
+        let rewrapped = try V2.rewrap(vault, password: V2Fixtures.password, policy: V2Fixtures.policy)
+        let theirs = try V2Fixtures.sealedFile(rewrapped, plaintext: try Self.payload(.empty), write: V2Fixtures.write(generation: 2))
+        try Self.write(theirs, "vault.v2", in: directory)
+
+        #expect(throws: VaultCryptoError.vaultChangedElsewhereAndRelocked) { try session.manager.reloadFromDisk() }
+        #expect(session.manager.lockState == .locked)
+        #expect(session.memoryStore.items.isEmpty)
+        #expect(try Self.read("vault.v2", in: directory) == theirs)
+    }
+
+    @Test func aFileThatCannotBeLookedAtIsNotMissing() throws {
+        let fileSystem = SimulatedVaultFileSystem()
+        let session = Self.makeSession(directory: Self.simulatedFolder, fileSystem: fileSystem)
+        session.manager.createVaultSynchronously(password: V2Fixtures.password)
+        try Self.save("Before", in: session)
+        let before = try #require(Self.simulated("vault.v2", in: fileSystem))
+
+        // The entry is there, but `lstat` fails (a dying disk, a network volume timing out).
+        let url = Self.simulatedFolder.appendingPathComponent("vault.v2", isDirectory: false)
+        fileSystem.failStatus(at: url, with: EIO)
+        #expect(throws: (any Error).self) { try Self.save("After", in: session) }
+        #expect(session.manager.foreignChange != .fileMissing)
+        // "Save It Again" is not offered for it, and writing anyway does not replace it.
+        #expect(throws: (any Error).self) { try session.manager.overwriteForeignChange() }
+        #expect(Self.simulated("vault.v2", in: fileSystem) == before)
+        #expect(throws: (any Error).self) { try session.manager.reloadFromDisk() }
+        #expect(Self.simulated("vault.v2", in: fileSystem) == before)
+        #expect(!session.store.formatV2DataFileIsMissing())
+    }
+
+    @Test func theRealLstatReportsOnlyAMissingEntryAsMissing() throws {
+        let directory = try Self.temporaryDirectory()
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let fileSystem = PosixVaultFileSystem()
+        try Self.write(Data("x".utf8), "file", in: directory)
+        #expect(try fileSystem.entryStatus(at: Self.url("absent", in: directory)) == nil)
+        // ENOTDIR: a path through a regular file.
+        #expect(try fileSystem.entryStatus(at: Self.url("file", in: directory).appendingPathComponent("child")) == nil)
+        #expect(try fileSystem.entryStatus(at: Self.url("file", in: directory))?.kind == .regularFile)
+        // EACCES: a folder that cannot be searched. The entry may well be there.
+        let locked = directory.appendingPathComponent("locked", isDirectory: true)
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: false)
+        try Self.write(Data("y".utf8), "vault.v2", in: locked)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path) }
+        #expect(throws: (any Error).self) { try fileSystem.entryStatus(at: Self.url("vault.v2", in: locked)) }
+        #expect(fileSystem.linkStatus(at: Self.url("vault.v2", in: locked)) == nil)
+    }
+
+    @Test func saveItAgainNeverWritesOverAFileThatAppearedMeanwhile() throws {
+        let fileSystem = SimulatedVaultFileSystem()
+        let session = Self.makeSession(directory: Self.simulatedFolder, fileSystem: fileSystem)
+        session.manager.createVaultSynchronously(password: V2Fixtures.password)
+        let url = Self.simulatedFolder.appendingPathComponent("vault.v2", isDirectory: false)
+        try fileSystem.removeItem(at: url)
+        #expect(throws: VaultCryptoError.vaultFileMissing) { try Self.save("Kept", in: session) }
+
+        // The sync service puts a version back between the check and the rename.
+        let delivered = Data("a version delivered by the sync service".utf8)
+        Self.once(before: [.rename, .renameExclusively], named: "vault.v2", in: fileSystem) { $0.seed(delivered, at: url) }
+        #expect(throws: VaultCryptoError.vaultChangedElsewhere) { try session.manager.overwriteForeignChange() }
+        #expect(session.manager.foreignChange == .changedElsewhere)
+        #expect(Self.simulated("vault.v2", in: fileSystem) == delivered)
+        // No temporary file is left behind.
+        #expect(fileSystem.files(in: Self.simulatedFolder).keys.allSatisfy { !$0.hasSuffix(".tmp") })
+    }
+
+    @Test func creatingAVaultNeverWritesOverOneThatAppearedMeanwhile() throws {
+        let fileSystem = SimulatedVaultFileSystem()
+        let url = Self.simulatedFolder.appendingPathComponent("vault.v2", isDirectory: false)
+        let other = Data("a vault another Mac created during Argon2id".utf8)
+        Self.once(before: [.rename, .renameExclusively], named: "vault.v2", in: fileSystem) { $0.seed(other, at: url) }
+        let session = Self.makeSession(directory: Self.simulatedFolder, fileSystem: fileSystem)
+        session.manager.createVaultSynchronously(password: V2Fixtures.password)
+
+        #expect(session.manager.lockState != .unlocked)
+        #expect(session.manager.lastErrorMessage == VaultCryptoError.vaultCreatedElsewhere.errorDescription)
+        #expect(Self.simulated("vault.v2", in: fileSystem) == other)
+        #expect(Self.simulated("vault.package", in: fileSystem) == nil)
+    }
+
+    @Test func theStubNeverReplacesAFormatOnePackageWrittenMeanwhile() throws {
+        let fileSystem = SimulatedVaultFileSystem()
+        let creator = Self.makeSession(directory: Self.simulatedFolder, fileSystem: fileSystem)
+        creator.manager.createVaultSynchronously(password: V2Fixtures.password)
+        creator.manager.lock()
+        let package = Self.simulatedFolder.appendingPathComponent("vault.package", isDirectory: false)
+        try fileSystem.removeItem(at: package)
+
+        // PassStore 1.x creates a vault there after the stub's last check, just before its rename.
+        let formatOne = Data(#"{"a format 1 package":true}"#.utf8)
+        Self.once(before: [.rename, .renameExclusively], named: "vault.package", in: fileSystem) { $0.seed(formatOne, at: package) }
+        let session = Self.makeSession(directory: Self.simulatedFolder, fileSystem: fileSystem)
+        #expect(session.manager.unlockWithPasswordSynchronously(V2Fixtures.password))
+        #expect(Self.simulated("vault.package", in: fileSystem) == formatOne)
+    }
+
+    @Test func theStubIsWrittenOnlyOverWhatTheUnlockSaw() throws {
+        let fileSystem = SimulatedVaultFileSystem()
+        let creator = Self.makeSession(directory: Self.simulatedFolder, fileSystem: fileSystem)
+        creator.manager.createVaultSynchronously(password: V2Fixtures.password)
+        creator.manager.lock()
+        let package = Self.simulatedFolder.appendingPathComponent("vault.package", isDirectory: false)
+        try fileSystem.removeItem(at: package)
+
+        // Appears once the unlock has listed the folder (so it inspects no package), before the
+        // stub is even prepared: the re-read just before the write sees it.
+        let session = Self.makeSession(directory: Self.simulatedFolder, fileSystem: fileSystem)
+        let formatOne = Data(#"{"a format 1 package":true}"#.utf8)
+        var listed = false
+        var seeded = false
+        fileSystem.beforeStep = { [unowned fileSystem] step in
+            if step.kind == .list { listed = true }
+            guard listed, !seeded, step.kind == .read,
+                  URL(fileURLWithPath: step.path).lastPathComponent == "vault.v2" else { return }
+            seeded = true
+            fileSystem.seed(formatOne, at: package)
+        }
+        let before = fileSystem.steps.count
+        #expect(session.manager.unlockWithPasswordSynchronously(V2Fixtures.password))
+        #expect(seeded)
+        #expect(Self.simulated("vault.package", in: fileSystem) == formatOne)
+        let stubSteps = fileSystem.steps.dropFirst(before).filter { $0.kind == .createFile && $0.path.contains("vault.package") }
+        #expect(stubSteps.isEmpty)
+    }
+
+    @Test func useTheOtherVersionTakesAParallelVersionWithoutAskingAgain() throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let vault = try V2Fixtures.makeVault()
+        defer { vault.key.wipe() }
+        let mine = try V2Fixtures.sealedFile(vault, plaintext: try Self.payload(.empty), write: V2Fixtures.write(generation: 4))
+        let theirs = try V2Fixtures.sealedFile(vault, plaintext: try Self.payload(.empty), write: V2Fixtures.write(generation: 4))
+        try Self.write(mine, "vault.v2", in: directory)
+        let session = Self.makeSession(directory: directory)
+        #expect(session.manager.unlockWithPasswordSynchronously(V2Fixtures.password))
+
+        // Another Mac saved at the same point.
+        try Self.write(theirs, "vault.v2", in: directory)
+        #expect(throws: VaultCryptoError.vaultChangedElsewhere) { try Self.save("Mine", in: session) }
+        try session.manager.reloadFromDisk()
+        // The owner chose the other version; only an older one is confirmed (§5.2).
+        #expect(session.manager.pendingVersionDecision == nil)
+        #expect(session.manager.foreignChange == nil)
+        let theirSalt = try V2.Container.parse(theirs).preamble.payloadSalt
+        let record = try #require(session.localState.seenRecord(for: vault.key.vaultID))
+        #expect(record.payloadSalt == theirSalt)
+        try Self.save("After", in: session)
+        let saved = try Self.onDisk(directory)
+        #expect(saved.header.generation == 5)
+        #expect(saved.header.parentWrite == V2.WriteIdentity(generation: 4, payloadSalt: theirSalt))
+    }
+
+    @Test func aVersionHeldForADecisionIsDiscardedWhenASessionWouldLock() throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = Self.makeSession(directory: directory)
+        session.manager.createVaultSynchronously(password: V2Fixtures.password)
+        let older = try Self.read("vault.v2", in: directory)
+        try Self.save("Newer", in: session)
+        session.manager.lock()
+        try Self.write(older, "vault.v2", in: directory)
+
+        // Idle: kept within the auto-lock interval, discarded after it, key wiped.
+        #expect(!session.manager.unlockWithPasswordSynchronously(V2Fixtures.password))
+        let idleKey = try #require(session.manager.heldVersionKeyForTests)
+        session.manager.lockIfIdle(now: .now)
+        #expect(session.manager.pendingVersionDecision != nil)
+        #expect(!idleKey.isWiped)
+        session.manager.lockIfIdle(now: .now + .seconds(session.settings.autoLockInterval + 1))
+        #expect(idleKey.isWiped)
+        #expect(session.manager.pendingVersionDecision == nil)
+        #expect(session.manager.heldVersionKeyForTests == nil)
+        session.manager.useOfferedVaultVersion()
+        #expect(session.manager.lockState == .locked)
+
+        // A system lock, even with "lock when the Mac locks" off.
+        session.settings.locksOnSystemLock = false
+        #expect(!session.manager.unlockWithPasswordSynchronously(V2Fixtures.password))
+        let systemKey = try #require(session.manager.heldVersionKeyForTests)
+        session.manager.lockForSystemEvent()
+        #expect(systemKey.isWiped)
+        #expect(session.manager.pendingVersionDecision == nil)
+
+        // Lock.
+        #expect(!session.manager.unlockWithPasswordSynchronously(V2Fixtures.password))
+        let lockKey = try #require(session.manager.heldVersionKeyForTests)
+        session.manager.lock()
+        #expect(lockKey.isWiped)
+        #expect(session.manager.pendingVersionDecision == nil)
+    }
+
+    @Test func theDefaultButtonNeverTakesAVersionOrDiscardsChanges() throws {
+        let header = V2.Header(
+            kind: .vault, formatMinor: 0, vaultID: Data(repeating: 1, count: 16), keyEpoch: 1,
+            keyID: Data(repeating: 2, count: 16), generation: 3, writerID: Data(repeating: 9, count: 16),
+            savedAtMilliseconds: 1, features: [], payloadSalt: Data(repeating: 5, count: 32), keySlots: nil,
+            parentWrite: nil, previousKeyID: nil, migratedFrom: nil, slotsRemoved: nil, unknownRecords: []
+        )
+        for freshness: VaultFormatV2Freshness in [.differentVersion, .olderVersion(seenHere: true), .olderVersion(seenHere: false), .olderKey] {
+            for isAtUnlock in [true, false] {
+                let decision = VaultVersionDecision(
+                    freshness: freshness, header: header, record: nil, writerID: Data(repeating: 9, count: 16), isAtUnlock: isAtUnlock
+                )
+                let defaults = decision.actions.filter(\.isDefault)
+                #expect(defaults.map(\.kind) == [.decline], "\(freshness)")
+                #expect(defaults.first?.title == (isAtUnlock ? "Lock" : "Cancel"))
+                #expect(decision.actions.first?.kind == .decline)
+                #expect(decision.actions.contains { $0.kind == .useThisVersion } == decision.canUseIt)
+            }
+        }
+        // P2: Return keeps the session and its unsaved changes.
+        #expect(VaultForeignChange.keyChangedElsewhere.actions.filter(\.isDefault).map(\.kind) == [.decideLater])
+        for change: VaultForeignChange in [.changedElsewhere, .fileMissing, .keyChangedElsewhere] {
+            #expect(change.actions.allSatisfy { !$0.isDefault || $0.role != .destructive })
+            #expect(change.actions.contains { $0.kind == .decideLater && $0.role == .cancel })
+        }
+        // Neutral: the same alert covers another vault put in this one's place.
+        #expect(!VaultForeignChange.keyChangedElsewhere.title.contains("master password was changed"))
+    }
+
 }

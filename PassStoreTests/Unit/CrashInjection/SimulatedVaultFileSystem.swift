@@ -187,6 +187,7 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
     private var pending: [Operation]
     private var nextInode: Int
     private var stepsTaken: [Step] = []
+    private var statusFailures: [String: Int32] = [:]
     private var crashed = false
     private var inHook = false
     let interruption: Interruption?
@@ -260,6 +261,23 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
         }
     }
 
+    /// Makes `lstat` of `url` fail with `code` (`EIO`, `EACCES`, …) from now on, the way a dying
+    /// disk or a network volume can, while the entry itself stays: `linkStatus` then reports
+    /// nothing, as the real one does, and `entryStatus` throws. Not a step.
+    func failStatus(at url: URL, with code: Int32) {
+        lock.withLock { statusFailures[Self.key(url)] = code }
+    }
+
+    /// Takes a file away as if it had been removed and flushed long ago (another Mac, a sync
+    /// service): not a step of the run.
+    func evict(_ url: URL) {
+        lock.withLock {
+            let operation = Operation.remove(Self.key(url))
+            live.apply(operation)
+            durable.apply(operation)
+        }
+    }
+
     /// Puts a file in place as if it had been written and flushed long ago.
     func seed(_ data: Data, at url: URL) {
         lock.withLock {
@@ -294,9 +312,14 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
     }
 
     func linkStatus(at url: URL) -> VaultFileStatus? {
-        lock.withLock {
+        (try? entryStatus(at: url)) ?? nil
+    }
+
+    func entryStatus(at url: URL) throws -> VaultFileStatus? {
+        try lock.withLock {
             guard !crashed else { return nil }
             let key = Self.key(url)
+            if let code = statusFailures[key] { throw Self.posix(code) }
             if let directory = live.directories[key] {
                 return VaultFileStatus(
                     identity: VaultFileIdentity(device: 1, inode: UInt64(UInt(bitPattern: key.hashValue))),

@@ -59,6 +59,9 @@ enum VaultCryptoError: LocalizedError, Equatable {
     /// The vault's password slots were changed on another Mac (same key). Touch ID cannot prove
     /// them, so a session that writes needs the master password once.
     case vaultSlotsChangedElsewhere
+    /// A new vault was not written: a vault file appeared in the folder while it was being
+    /// created, and was left alone.
+    case vaultCreatedElsewhere
     /// The operation exists for format 1 vaults only so far (rollback copy, password change).
     case unavailableInVaultFormatV2
 
@@ -124,6 +127,8 @@ enum VaultCryptoError: LocalizedError, Equatable {
             "The vault file is no longer in its folder. Nothing was saved."
         case .vaultSlotsChangedElsewhere:
             "The vault's password settings changed on another Mac. Unlock with your master password."
+        case .vaultCreatedElsewhere:
+            "Another vault appeared in this folder while yours was being created, so nothing was written over it. Unlock that vault, or choose another folder."
         case .unavailableInVaultFormatV2:
             "This is not available yet for a vault in the PassStore 2 format."
         }
@@ -1971,11 +1976,12 @@ extension FileEncryptedVaultStore: FormatV2VaultSource {
     func readFormatV2Container() throws -> VaultFormatV2.Container? {
         let classifier = folderClassifier()
         let url = currentDirectory.appendingPathComponent(VaultArtifacts.formatV2, isDirectory: false)
-        guard fileSystem.linkStatus(at: url) != nil else { return nil }
+        // Only a confirmed "no such file" is missing; an `lstat` that fails is thrown.
+        guard try fileSystem.entryStatus(at: url) != nil else { return nil }
         return try classifier.readVaultContainer()
     }
 
-    func writeFormatV2Vault(_ bytes: Data) throws {
+    func writeFormatV2Vault(_ bytes: Data, creating: Bool) throws {
         // The folder rules of a format 1 save: owner-only, created durably when missing, and a
         // folder the owner chose may refuse a mode change without failing the save.
         try createDirectoryIfMissing(directoryURL)
@@ -1984,12 +1990,19 @@ extension FileEncryptedVaultStore: FormatV2VaultSource {
         } else {
             try? fileSystem.setPermissions(0o700, at: directoryURL)
         }
-        try fileSystem.writeDurably(bytes, to: directoryURL.appendingPathComponent(VaultArtifacts.formatV2, isDirectory: false))
+        try fileSystem.writeDurably(
+            bytes,
+            to: directoryURL.appendingPathComponent(VaultArtifacts.formatV2, isDirectory: false),
+            exclusively: creating
+        )
     }
 
-    func writeFormatV2Stub(_ bytes: Data) throws {
+    func writeFormatV2Stub(_ bytes: Data, replacing expected: VaultFolderPackageState) throws {
         cachedPrimaryPackage = nil
-        try fileSystem.writeDurably(bytes, to: primaryPackageURL)
+        guard try folderClassifier().readPackageState() == expected else {
+            throw VaultCryptoError.vaultChangedElsewhere
+        }
+        try fileSystem.writeDurably(bytes, to: primaryPackageURL, exclusively: expected == .absent)
     }
 }
 

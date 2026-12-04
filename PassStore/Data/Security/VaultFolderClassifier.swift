@@ -91,10 +91,15 @@ protocol FormatV2VaultSource: AnyObject {
     func readFormatV2Header() throws -> VaultFormatV2.Container?
     /// All of `vault.v2`, parsed but not authenticated. Nil when there is none.
     func readFormatV2Container() throws -> VaultFormatV2.Container?
-    /// Replaces `vault.v2` (S2, the commit of a save).
-    func writeFormatV2Vault(_ bytes: Data) throws
-    /// Replaces `vault.package` with the 1.x stub.
-    func writeFormatV2Stub(_ bytes: Data) throws
+    /// Replaces `vault.v2` (S2, the commit of a save). `creating`: the caller saw no `vault.v2`
+    /// (a new vault, "Save It Again"); the rename is exclusive, and a file that appeared since
+    /// is not written over (`VaultFileSystemError.destinationExists`).
+    func writeFormatV2Vault(_ bytes: Data, creating: Bool) throws
+    /// Replaces `vault.package` with the 1.x stub, provided it still holds `expected`, read again
+    /// just before the write: a format 1 package that PassStore 1.x wrote meanwhile is never
+    /// written over. When `expected` is `.absent` the rename is exclusive as well. Throws
+    /// `vaultChangedElsewhere` and writes nothing when the package changed.
+    func writeFormatV2Stub(_ bytes: Data, replacing expected: VaultFolderPackageState) throws
 }
 
 nonisolated struct VaultFolderInspection: Sendable {
@@ -271,10 +276,11 @@ nonisolated struct VaultFolderClassifier {
 
     /// `vault.v2` parsed as far as its header, from its first `headerProbeLength` bytes. Nil
     /// when there is no entry by that name; throws when there is one that is not a readable
-    /// vault file (a link, a FIFO, a rollback copy, something truncated or newer).
+    /// vault file (a link, a FIFO, a rollback copy, something truncated or newer), and when the
+    /// entry cannot even be looked at (`EIO`, `EACCES`, …): that is never "missing".
     func readFormatV2Header() throws -> VaultFormatV2.Container? {
         let url = directory.appendingPathComponent(VaultArtifacts.formatV2, isDirectory: false)
-        guard fileSystem.linkStatus(at: url) != nil else { return nil }
+        guard try fileSystem.entryStatus(at: url) != nil else { return nil }
         let data = try fileSystem.readData(at: url, upToCount: Self.headerProbeLength)
         if let container = Self.vaultHeader(fromPrefix: data) { return container }
         // Not the start of a vault file: say why, the way reading all of it would.
@@ -285,7 +291,23 @@ nonisolated struct VaultFolderClassifier {
     /// P5: `vault.package` is the stub and there is no `vault.v2` beside it.
     func dataFileIsMissing() -> Bool {
         let url = directory.appendingPathComponent(VaultArtifacts.formatV2, isDirectory: false)
-        return fileSystem.linkStatus(at: url) == nil && readStubIfAny() != nil
+        // Missing only when `lstat` says so; one that fails is not "missing".
+        do {
+            guard try fileSystem.entryStatus(at: url) == nil else { return false }
+        } catch {
+            return false
+        }
+        return readStubIfAny() != nil
+    }
+
+    /// What `vault.package` holds right now, read again: the same rules as `inspect()`. A
+    /// package that cannot be looked at throws rather than reading as absent.
+    func readPackageState() throws -> VaultFolderPackageState {
+        let url = directory.appendingPathComponent(VaultArtifacts.package, isDirectory: false)
+        guard try fileSystem.entryStatus(at: url) != nil else { return .absent }
+        if let stub = readStubIfAny() { return .stub(vaultID: stub.vaultID) }
+        if let digest = packageDigest() { return .formatV1(sha256: digest) }
+        return .unrecognised
     }
 
     /// `vault.v2`, read with the same 256 MiB cap as every vault file and parsed. Structurally

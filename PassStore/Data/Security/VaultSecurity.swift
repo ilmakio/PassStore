@@ -1953,7 +1953,15 @@ final class VaultSessionManager {
     /// for it. Measured on the continuous clock: it keeps counting while the Mac sleeps, like the
     /// wall clock did, but setting the clock back can no longer stretch an unlocked session.
     func lockIfIdle(now: ContinuousClock.Instant = .now) {
-        guard lockState == .unlocked else { return }
+        guard lockState == .unlocked else {
+            // A version held for the owner's decision at unlock holds the key and the contents
+            // while the vault looks locked. Left alone, it goes when a session would have.
+            if let offeredAt = pendingFormatV2Version?.offeredAt,
+               offeredAt.duration(to: now) >= .seconds(settings.autoLockInterval) {
+                discardPendingVersion()
+            }
+            return
+        }
         if lastInteractionAt.duration(to: now) >= .seconds(settings.autoLockInterval) {
             lock()
         }
@@ -2010,7 +2018,12 @@ final class VaultSessionManager {
     /// Internal so the race between a system lock and an in-flight unlock can be covered by
     /// a deterministic regression test without synthesising global macOS notifications.
     func lockForSystemEvent() {
-        guard settings.locksOnSystemLock else { return }
+        guard settings.locksOnSystemLock else {
+            // Not locking the session is the owner's choice; a version held for a decision, with
+            // its key, still goes, whether or not the vault is unlocked.
+            discardPendingVersion()
+            return
+        }
         // Calling `lock()` while an unlock/create task is in flight invalidates its token even
         // though the visible state is already `.locked`/`.setupRequired`.
         lock()
@@ -2035,6 +2048,10 @@ private struct FormatV2Session {
     /// That version's header bytes, exactly as on disk. A save goes ahead only while `vault.v2`
     /// still starts with them (S1).
     var headerBytes: Data
+    /// The highest generation of this epoch this Mac has seen. After the owner chose an older
+    /// version, the next write still lands above every generation already seen, so no two
+    /// versions of the vault share one.
+    var generationFloor: UInt64 = 0
 }
 
 /// An authenticated version held back for `VaultVersionDecision`.
@@ -2043,6 +2060,9 @@ private struct PendingFormatV2Version {
     let headerBytes: Data
     let package: VaultFolderPackageState?
     let withPassword: Bool
+    /// When it was offered. One the owner leaves alone is discarded, with its key and contents,
+    /// after the auto-lock interval, like an unlocked session would be locked.
+    let offeredAt: ContinuousClock.Instant
 }
 
 /// A sealed write waiting for its S1 check (S0 done).
@@ -2190,13 +2210,21 @@ extension VaultSessionManager {
         withPassword: Bool
     ) {
         let header = opened.header
+        // Taken before the record moves to this version, which may be older than one seen here.
+        let floor = generationFloor(for: header)
         formatV2LocalState.recordAccepted(header)
         let warning = withPassword ? syncFormatV2TouchID(opened) : nil
         // A slot list this session has not proven cannot be written back. Touch ID refuses that
         // case before getting here, so this is only a backstop: such a session reads.
         let vault: VaultFormatV2.UnlockedVault? = if case let .proven(vault) = opened.slotState { vault } else { nil }
         let access = vault == nil ? Self.formatV2SessionAccess(opened.access) : opened.access
-        formatV2Session = FormatV2Session(key: opened.key, vault: vault, header: header, headerBytes: headerBytes)
+        formatV2Session = FormatV2Session(
+            key: opened.key,
+            vault: vault,
+            header: header,
+            headerBytes: headerBytes,
+            generationFloor: floor
+        )
         metadata = nil
         loadedWriteCounter = 0
         foreignChange = nil
@@ -2208,8 +2236,10 @@ extension VaultSessionManager {
         // §7.3: a `vault.v2` without this vault's stub beside it gets one, so PassStore 1.x reports
         // a newer vault instead of offering to create one there. Best effort; the next unlock
         // tries again. A format 1 package beside it is the migration's business, not this.
+        // The package is read again just before the write: it may have changed since the
+        // inspection, which ran before Argon2id, or minutes before when the owner was asked first.
         if access == .readWrite, let package, package.resolve(against: header) == .rewriteStub {
-            try? writeFormatV2Stub(vaultID: header.vaultID)
+            try? writeFormatV2Stub(vaultID: header.vaultID, replacing: package)
         }
         lastErrorMessage = warning
     }
@@ -2342,7 +2372,8 @@ extension VaultSessionManager {
             opened: opened,
             headerBytes: headerBytes,
             package: package,
-            withPassword: withPassword
+            withPassword: withPassword,
+            offeredAt: .now
         )
         pendingVersionDecision = VaultVersionDecision(
             freshness: freshness,
@@ -2379,6 +2410,11 @@ extension VaultSessionManager {
         discardPendingVersion()
     }
 
+#if DEBUG
+    /// The key of the version waiting for a decision, so a test can check it is wiped.
+    var heldVersionKeyForTests: VaultFormatV2.VaultKey? { pendingFormatV2Version?.opened.key }
+#endif
+
     private func discardPendingVersion() {
         // After "Use the Other Version" the offered version was opened with the session's own key.
         if let pending = pendingFormatV2Version, pending.opened.key !== formatV2Session?.key {
@@ -2407,7 +2443,13 @@ extension VaultSessionManager {
             sealed = try formatV2Writer.seal(snapshot, write: formatV2Writer.firstWrite(savedAt: .now), using: vault)
             // The commit. The stub only follows it, so a crash in between leaves a vault that
             // opens (and gets its stub at the next unlock), never a stub without its data.
-            try source.writeFormatV2Vault(sealed.bytes)
+            // Exclusive: Argon2id ran for seconds since the folder was cleared, and a vault that
+            // appeared there meanwhile (another Mac, PassStore 1.x) is not written over.
+            try source.writeFormatV2Vault(sealed.bytes, creating: true)
+        } catch VaultFileSystemError.destinationExists {
+            // Not ours to clean up: removing the folder's files now would delete that vault.
+            vault.key.wipe()
+            throw VaultCryptoError.vaultCreatedElsewhere
         } catch {
             vault.key.wipe()
             let operationError = error
@@ -2420,7 +2462,7 @@ extension VaultSessionManager {
             }
             throw operationError
         }
-        try? writeFormatV2Stub(vaultID: sealed.header.vaultID)
+        try? writeFormatV2Stub(vaultID: sealed.header.vaultID, replacing: .absent)
         let opened = VaultFormatV2Reader.Opened(
             snapshot: snapshot,
             header: sealed.header,
@@ -2431,10 +2473,17 @@ extension VaultSessionManager {
         activateFormatV2(opened, headerBytes: PreparedFormatV2Write.headerBytes(of: sealed), package: nil, withPassword: true)
     }
 
-    private func writeFormatV2Stub(vaultID: Data) throws {
+    /// Writes this vault's stub over `package`, only if `vault.package` still holds exactly that.
+    private func writeFormatV2Stub(vaultID: Data, replacing package: VaultFolderPackageState) throws {
         guard let source = formatV2Source else { return }
         let stub = VaultFormatV2.Stub(vaultID: vaultID, writerID: formatV2Writer.writerID, savedAt: .now)
-        try source.writeFormatV2Stub(try stub.encoded())
+        try source.writeFormatV2Stub(try stub.encoded(), replacing: package)
+    }
+
+    /// The highest generation of `header`'s epoch this Mac's record knows, `header`'s own included.
+    private func generationFloor(for header: VaultFormatV2.Header) -> UInt64 {
+        let seen = formatV2LocalState.seenRecord(for: header.vaultID)?.highestGeneration(inEpoch: header.keyEpoch) ?? 0
+        return max(seen, header.generation)
     }
 
     // MARK: Saving (§3, §5.3)
@@ -2443,7 +2492,7 @@ extension VaultSessionManager {
     private func prepareFormatV2Save() throws -> PreparedFormatV2Write {
         guard let session = formatV2Session, let vault = session.vault else { throw VaultCryptoError.vaultLocked }
         try memoryStore.requireWritable()
-        let write = try formatV2Writer.nextWrite(after: session.header, savedAt: .now)
+        let write = try formatV2Writer.nextWrite(after: session.header, generationFloor: session.generationFloor, savedAt: .now)
         let sealed = try formatV2Writer.seal(currentSnapshotIncludingPrivateSettings(), write: write, using: vault)
         return PreparedFormatV2Write(sealed: sealed, expected: session.headerBytes)
     }
@@ -2466,10 +2515,18 @@ extension VaultSessionManager {
             foreignChange = change
             throw change.error
         }
-        try source.writeFormatV2Vault(prepared.sealed.bytes)
+        do {
+            // No file to replace: the rename is exclusive, so one that appeared after the check
+            // above is not written over.
+            try source.writeFormatV2Vault(prepared.sealed.bytes, creating: prepared.expected == nil)
+        } catch VaultFileSystemError.destinationExists {
+            foreignChange = .changedElsewhere
+            throw VaultCryptoError.vaultChangedElsewhere
+        }
         if var session = formatV2Session {
             session.header = prepared.sealed.header
             session.headerBytes = prepared.headerBytes
+            session.generationFloor = max(session.generationFloor, prepared.sealed.header.generation)
             formatV2Session = session
         }
         formatV2LocalState.recordAccepted(prepared.sealed.header)
@@ -2495,7 +2552,7 @@ extension VaultSessionManager {
         try memoryStore.requireWritable()
         let onDisk = try readFormatV2ContainerForSession()
         var parent = session.header.writeIdentity
-        var floor: UInt64 = 0
+        var floor = session.generationFloor
         if let onDisk {
             if VaultFormatV2Writer.refusesToReplace(onDisk.preamble, writing: session.header) {
                 foreignChange = .keyChangedElsewhere
@@ -2504,7 +2561,15 @@ extension VaultSessionManager {
             // A file under this key that does not authenticate is damaged; it is replaced.
             if let other = try? VaultFormatV2.open(onDisk, with: vault) {
                 other.plaintext.wipe()
-                floor = other.header.generation
+                // The same key under a slot list this session did not prove: another Mac
+                // re-wrapped it (a stronger KDF, a new password slot). Writing the session's own
+                // slots back would undo that, so nothing is written; the owner locks and unlocks
+                // with the password, which proves the new list.
+                guard case .proven = other.slotState else {
+                    foreignChange = .keyChangedElsewhere
+                    throw VaultCryptoError.vaultSlotsChangedElsewhere
+                }
+                floor = max(floor, other.header.generation)
                 parent = other.header.writeIdentity
             }
         }
@@ -2537,19 +2602,30 @@ extension VaultSessionManager {
         foreignChange = nil
         let record = formatV2LocalState.seenRecord(for: opened.header.vaultID)
         let freshness = record.freshness(of: opened.header)
-        guard freshness == .accept else {
+        // §5.2 P1: the owner just chose the other version, so only an older one is confirmed
+        // first. A parallel version (same point, another write) is what they chose.
+        switch freshness {
+        case .accept, .differentVersion:
+            adoptFormatV2Version(opened, headerBytes: container.headerBytes)
+        case .olderVersion, .olderKey:
             offer(opened, headerBytes: container.headerBytes, freshness: freshness, record: record,
                   package: nil, withPassword: false, isAtUnlock: false)
-            return
         }
-        adoptFormatV2Version(opened, headerBytes: container.headerBytes)
     }
 
     /// Replaces this session's contents with another version of the same vault, under its key.
     private func adoptFormatV2Version(_ opened: VaultFormatV2Reader.Opened, headerBytes: Data) {
         guard let session = formatV2Session else { return }
+        // Taken before the record moves: everything seen so far, this session's own writes included.
+        let floor = max(generationFloor(for: opened.header), session.generationFloor)
         formatV2LocalState.recordAccepted(opened.header)
-        formatV2Session = FormatV2Session(key: session.key, vault: session.vault, header: opened.header, headerBytes: headerBytes)
+        formatV2Session = FormatV2Session(
+            key: session.key,
+            vault: session.vault,
+            header: opened.header,
+            headerBytes: headerBytes,
+            generationFloor: floor
+        )
         // The in-memory graph is about to be replaced; a queued write from it must not land.
         memoryStore.discardPendingPersist()
         foreignChange = nil
