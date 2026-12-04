@@ -1,6 +1,6 @@
 import Darwin
 import Foundation
-import PassStoreIPC
+@_spi(Testing) @testable import PassStoreIPC
 import Synchronization
 import Testing
 import XPC
@@ -15,22 +15,29 @@ import XPC
 /// unrestricted process, as on CI.
 @Suite("XPC transport", .serialized, .timeLimit(.minutes(1)))
 struct XPCTransportTests {
+    static func ownCDHash() throws -> Data {
+        try #require(CodeSigning.ownIdentity().value?.cdhash)
+    }
+
     static func ownPin() throws -> XPCPeerCodeRequirement {
-        let cdhash = try #require(CodeSigning.ownIdentity().value?.cdhash)
-        return try XPCPeerCodeRequirement(.developmentCDHash(cdhash), requiresDistributionSigning: false)
+        try XPCPeerCodeRequirement.developmentPin(cdhash: ownCDHash())
+    }
+
+    /// A pin this process satisfies that also demands the hardened runtime, which this test
+    /// process does not run under. Only the internal initialiser can build it.
+    static func ownPinRequiringHardenedRuntime() throws -> XPCPeerCodeRequirement {
+        let code = PeerCodeRequirement.developmentCDHash(try ownCDHash())
+        return try XPCPeerCodeRequirement(code: code, text: code.requirementText, requiresDistributionSigning: true)
     }
 
     static func otherProgram() throws -> XPCPeerCodeRequirement {
-        try XPCPeerCodeRequirement(
-            .team("ABCDE12345", signingIdentifier: PassStoreSigningIdentifier.cli),
-            requiresDistributionSigning: false
-        )
+        try XPCPeerCodeRequirement(.team("ABCDE12345", signingIdentifier: PassStoreSigningIdentifier.cli))
     }
 
     // MARK: Accepted
 
     @Test func aPeerThatMeetsTheRequirementIsServedBothWays() async throws {
-        let server = try Server(requirement: Self.ownPin(), reply: { $0.reversed() })
+        let server = try Server(requirement: Self.ownPin())
         let client = try Client(server, requirement: Self.ownPin())
 
         try client.connection.send([1, 2, 3])
@@ -38,7 +45,9 @@ struct XPCTransportTests {
         #expect(client.messages == [[3, 2, 1]])
         #expect(client.connection.isServerVerified)
 
-        // Once the server has answered, the client may send freely.
+        // An endpoint connection is a session: once the server has answered, the client may
+        // send freely.
+        #expect(client.connection.sendPolicy == .session)
         try client.connection.send([4, 5])
         try client.connection.send([6])
         #expect(await client.waitForMessages(3))
@@ -49,48 +58,75 @@ struct XPCTransportTests {
         #expect(peer.pid == getpid())
         #expect(peer.euid == getuid())
         #expect(server.listener.connectionCount == 1)
+        #expect(server.listener.refusals.isEmpty)
     }
 
-    // MARK: Refused by the server
+    // MARK: Refused by the server, before the handler
 
     @Test func aPeerThatFailsTheRequirementNeverReachesTheHandler() async throws {
-        let server = try Server(requirement: Self.otherProgram(), reply: { $0 })
+        let server = try Server(requirement: Self.otherProgram())
         let client = try Client(server, requirement: Self.ownPin())
 
         try client.connection.send([1])
         #expect(await client.waitForClose())
-        #expect(server.messages.isEmpty)
         #expect(client.messages.isEmpty)
-        // The listener saw the connection and reports why it ended.
-        #expect(await server.waitForClosures(1))
-        #expect(server.closures.map(\.closure) == [.requirementNotSatisfied])
+        // Only an aggregate count: no peer, no closure, nothing to attribute to a session.
+        #expect(await server.waitForRefusals(1))
+        #expect(server.listener.refusals == [.requirementNotSatisfied: 1])
+        #expect(server.events.isEmpty)
         #expect(server.listener.connectionCount == 0)
     }
 
     @Test func aPeerOfAnotherUserIsClosedBeforeItsFirstMessage() async throws {
-        let server = try Server(requirement: Self.ownPin(), expectedUID: getuid() + 1, reply: { $0 })
+        let server = try Server(requirement: Self.ownPin(), expectedUID: getuid() + 1)
         let client = try Client(server, requirement: Self.ownPin())
 
         try client.connection.send([1])
-        #expect(await server.waitForClosures(1))
-        #expect(server.closures.map(\.closure) == [.wrongUser(euid: getuid())])
-        #expect(server.messages.isEmpty)
+        #expect(await server.waitForRefusals(1))
+        #expect(server.listener.refusals == [.wrongUser: 1])
+        #expect(server.events.isEmpty)
         #expect(await client.waitForClose())
     }
 
-    @Test func anOversizedMessageClosesTheConnection() async throws {
-        let server = try Server(requirement: Self.ownPin(), maximumMessageBytes: 4, reply: { $0 })
+    @Test func aPeerWithoutTheHardenedRuntimeIsRefusedWhenDistributionSigningIsRequired() async throws {
+        // `admitsSender` reads the kernel's status word of the sender; this test process is
+        // not hardened.
+        let server = try Server(requirement: Self.ownPinRequiringHardenedRuntime())
+        let client = try Client(server, requirement: Self.ownPin())
+
+        try client.connection.send([1])
+        #expect(await server.waitForRefusals(1))
+        #expect(server.listener.refusals == [.runtimeNotHardened: 1])
+        #expect(server.events.isEmpty)
+        #expect(await client.waitForClose())
+    }
+
+    @Test func anOversizedFirstMessageClosesTheConnection() async throws {
+        let server = try Server(requirement: Self.ownPin(), maximumMessageBytes: 4)
         let client = try Client(server, requirement: Self.ownPin())
 
         try client.connection.send([1, 2, 3, 4, 5])
+        #expect(await server.waitForRefusals(1))
+        #expect(server.listener.refusals == [.invalidMessage: 1])
+        #expect(server.events.isEmpty)
+        #expect(await client.waitForClose())
+    }
+
+    @Test func anOversizedLaterMessageClosesAnAdmittedPeer() async throws {
+        let server = try Server(requirement: Self.ownPin(), maximumMessageBytes: 4)
+        let client = try Client(server, requirement: Self.ownPin(), maximumMessageBytes: 8)
+
+        try client.connection.send([1])
+        #expect(await client.waitForMessages(1))
+        try client.connection.send([1, 2, 3, 4, 5])
         #expect(await server.waitForClosures(1))
         #expect(server.closures.map(\.closure) == [.invalidMessage(.payloadTooLarge(length: 5, limit: 4))])
-        #expect(server.messages.isEmpty)
+        #expect(server.listener.refusals.isEmpty)
         #expect(await client.waitForClose())
     }
 
     @Test func connectionsBeyondTheCapAreRefusedWithoutDisturbingTheOthers() async throws {
-        let server = try Server(requirement: Self.ownPin(), maximumConnections: 1, reply: { $0 })
+        let server = try Server(requirement: Self.ownPin(), maximumConnections: 1)
         let first = try Client(server, requirement: Self.ownPin())
         try first.connection.send([1])
         #expect(await first.waitForMessages(1))
@@ -98,19 +134,44 @@ struct XPCTransportTests {
         let second = try Client(server, requirement: Self.ownPin())
         try second.connection.send([2])
         #expect(await second.waitForClose())
-        #expect(await server.waitForClosures(1))
-        #expect(server.closures.map(\.closure) == [.overConnectionCap])
-        #expect(server.closures.map(\.peerID) == [0])
+        #expect(await server.waitForRefusals(1))
+        #expect(server.listener.refusals == [.overConnectionCap: 1])
+        #expect(server.closures.isEmpty)
 
         try first.connection.send([3])
         #expect(await first.waitForMessages(2))
         #expect(server.messages.map(\.payload) == [[1], [3]])
     }
 
+    @Test func aClientThatSendsNothingHoldsNoSlot() async throws {
+        let server = try Server(requirement: Self.ownPin(), maximumConnections: 1)
+        let idle = try Client(server, requirement: Self.ownPin())
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(server.listener.connectionCount == 0)
+
+        let active = try Client(server, requirement: Self.ownPin())
+        try active.connection.send([1])
+        #expect(await active.waitForMessages(1))
+        _ = idle
+    }
+
+    @Test func aConnectionArrivingAfterCancelIsRefusedNotServed() async throws {
+        // The accept path takes the cancelled check, the insertion and the activation under
+        // one lock; a connection that finds the listener cancelled is refused and counted.
+        let server = try Server(requirement: Self.ownPin())
+        let other = try Server(requirement: Self.ownPin())
+        server.listener.cancel()
+        let connection = xpc_connection_create_from_endpoint(try other.listener.endpoint().object)
+        server.listener.acceptForTesting(connection)
+        #expect(server.listener.refusals == [.listenerCancelled: 1])
+        #expect(server.listener.connectionCount == 0)
+        #expect(server.peers.isEmpty)
+    }
+
     // MARK: Refused by the client
 
     @Test func aClientRefusesAServerThatFailsItsRequirement() async throws {
-        let server = try Server(requirement: Self.ownPin(), reply: { $0 })
+        let server = try Server(requirement: Self.ownPin())
         let client = try Client(server, requirement: Self.otherProgram())
 
         try client.connection.send([9])
@@ -118,6 +179,7 @@ struct XPCTransportTests {
         #expect(client.messages.isEmpty)
         #expect(client.closure == .requirementNotSatisfied)
         #expect(!client.connection.isServerVerified)
+        #expect(client.connection.isConnectionCancelled)
         #expect(throws: XPCTransportError.closed) { try client.connection.send([10]) }
         // The opening message did reach the unverified server: the client-side requirement
         // only filters what the client receives. This is why the opening message must carry
@@ -126,8 +188,19 @@ struct XPCTransportTests {
         #expect(server.messages.map(\.payload) == [[9]])
     }
 
+    @Test func aClientRefusesAServerWithoutTheHardenedRuntimeWhenRequired() async throws {
+        let server = try Server(requirement: Self.ownPin())
+        let client = try Client(server, requirement: Self.ownPinRequiringHardenedRuntime())
+
+        try client.connection.send([1])
+        #expect(await client.waitForClose())
+        #expect(client.closure == .runtimeNotHardened)
+        #expect(client.messages.isEmpty)
+        #expect(client.connection.isConnectionCancelled)
+    }
+
     @Test func nothingFollowsTheOpeningMessageUntilTheServerHasAnswered() async throws {
-        let server = try Server(requirement: Self.ownPin(), reply: nil)
+        let server = try Server(requirement: Self.ownPin(), replies: 0)
         let client = try Client(server, requirement: Self.ownPin())
 
         try client.connection.send([1])
@@ -137,8 +210,21 @@ struct XPCTransportTests {
         #expect(!client.connection.isServerVerified)
     }
 
+    @Test func aSingleExchangeClientSendsNothingAfterTheAnswer() async throws {
+        // The default for Mach services, where libxpc may silently reconnect to whoever holds
+        // the name next; exercised here through an endpoint.
+        let server = try Server(requirement: Self.ownPin())
+        let client = try Client(server, requirement: Self.ownPin(), sendPolicy: .singleExchange)
+
+        try client.connection.send([1])
+        #expect(await client.waitForMessages(1))
+        #expect(client.connection.isServerVerified)
+        #expect(throws: XPCTransportError.exchangeComplete) { try client.connection.send([2]) }
+        #expect(server.messages.map(\.payload) == [[1]])
+    }
+
     @Test func emptyAndOversizedPayloadsAreNotSent() async throws {
-        let server = try Server(requirement: Self.ownPin(), reply: nil)
+        let server = try Server(requirement: Self.ownPin(), replies: 0)
         let client = try Client(server, requirement: Self.ownPin(), maximumMessageBytes: 2)
         #expect(throws: XPCTransportError.messageTooLarge(length: 0, limit: 2)) { try client.connection.send([]) }
         #expect(throws: XPCTransportError.messageTooLarge(length: 3, limit: 2)) { try client.connection.send([1, 2, 3]) }
@@ -146,10 +232,29 @@ struct XPCTransportTests {
         try client.connection.send([1])
     }
 
+    @Test func unreadMessagesAreBounded() async throws {
+        let server = try Server(requirement: Self.ownPin(), replies: 5)
+        let client = try XPCMessageClient(
+            target: .endpoint(server.listener.endpoint()),
+            serverRequirement: Self.ownPin(),
+            maximumPendingMessages: 2
+        )
+        try client.send([1])
+        // Nobody reads `events` while the server sends five answers.
+        #expect(await waitUntil { client.isConnectionCancelled })
+        var received: [XPCMessageClient.Event] = []
+        for await event in client.events { received.append(event) }
+        #expect(received.count == 4)
+        guard case .closed(.tooManyPendingMessages)? = received.last else {
+            Issue.record("expected the connection to close, got \(received)")
+            return
+        }
+    }
+
     // MARK: Ending
 
     @Test func aClientHangingUpIsReportedOnce() async throws {
-        let server = try Server(requirement: Self.ownPin(), reply: { $0 })
+        let server = try Server(requirement: Self.ownPin())
         let client = try Client(server, requirement: Self.ownPin())
         try client.connection.send([1])
         #expect(await client.waitForMessages(1))
@@ -160,10 +265,12 @@ struct XPCTransportTests {
         #expect(server.listener.connectionCount == 0)
         #expect(client.closure == .cancelledLocally)
         #expect(throws: XPCTransportError.closed) { try client.connection.send([2]) }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(server.closures.count == 1)
     }
 
     @Test func cancellingTheListenerClosesEveryConnection() async throws {
-        let server = try Server(requirement: Self.ownPin(), reply: { $0 })
+        let server = try Server(requirement: Self.ownPin())
         let client = try Client(server, requirement: Self.ownPin())
         try client.connection.send([1])
         #expect(await client.waitForMessages(1))
@@ -171,8 +278,40 @@ struct XPCTransportTests {
         server.listener.cancel()
         #expect(await server.waitForClosures(1))
         #expect(server.closures.map(\.closure) == [.cancelledLocally])
+        #expect(await server.waitUntilEnded())
+        #expect(server.ends == [.cancelled])
         #expect(await client.waitForClose())
         #expect(client.closure == .peerGone)
+        #expect(throws: XPCTransportError.closed) { try #require(server.peers.first).send([2]) }
+    }
+
+    @Test func releasingTheListenerStillReportsEveryPeerClosed() async throws {
+        let events = Recorder<XPCMessageListener.Event>()
+        var listener: XPCMessageListener? = XPCMessageListener(
+            service: .anonymous,
+            configuration: .init(peerRequirement: try Self.ownPin(), maximumMessageBytes: 1024),
+            handler: { event in
+                events.append(event)
+                if case let .message(peer, payload) = event { try? peer.send(payload) }
+            }
+        )
+        listener?.activate()
+        let client = try XPCMessageClient(
+            target: .endpoint(try #require(listener).endpoint()),
+            serverRequirement: Self.ownPin()
+        )
+        let clientEvents = Recorder<XPCMessageClient.Event>()
+        let task = Task { for await event in client.events { clientEvents.append(event) } }
+        defer { task.cancel() }
+        try client.send([7])
+        #expect(await waitUntil { clientEvents.count == 1 })
+
+        listener = nil
+        #expect(await waitUntil { events.count == 3 })
+        let closures = events.snapshot.compactMap { if case let .closed(_, closure) = $0 { closure } else { nil } }
+        #expect(closures == [.cancelledLocally])
+        let ends = events.snapshot.compactMap { if case let .listenerEnded(end) = $0 { end } else { nil } }
+        #expect(ends == [.cancelled])
     }
 
     @Test func aMachServiceNobodyServesClosesTheClient() async throws {
@@ -180,6 +319,7 @@ struct XPCTransportTests {
             target: .machService("app.makio.PassStore.tests.nobody-serves-this"),
             serverRequirement: Self.ownPin()
         )
+        #expect(client.sendPolicy == .singleExchange)
         let events = Recorder<XPCMessageClient.Event>()
         let task = Task { for await event in client.events { events.append(event) } }
         defer { task.cancel() }
@@ -190,32 +330,55 @@ struct XPCTransportTests {
             Issue.record("expected the connection to close, got \(events.snapshot)")
             return
         }
+        // Closed by an error, the connection is still cancelled.
+        #expect(client.isConnectionCancelled)
     }
 
     @Test func onlyAnAnonymousListenerHasAnEndpoint() throws {
         let listener = try XPCMessageListener(
             service: .machService("app.makio.PassStore.tests.never-activated"),
             configuration: .init(peerRequirement: Self.ownPin()),
-            handler: { _, _ in }
+            handler: { _ in }
         )
         #expect(throws: XPCTransportError.notAnonymous) { try listener.endpoint() }
     }
 
     // MARK: Requirements
 
-    @Test func theDistributionClauseAppliesOnlyToTeamRequirements() throws {
+    @Test func distributionSigningFollowsThisProcesssOwnSignature() throws {
+        // This test process is not signed with Developer ID, so nothing is added unless asked.
+        #expect(!XPCPeerCodeRequirement.isOwnSignatureDeveloperID)
         let team = try PeerCodeRequirement.team("ABCDE12345", signingIdentifier: PassStoreSigningIdentifier.cli)
+        let debug = try XPCPeerCodeRequirement(team)
+        #expect(!debug.requiresDistributionSigning)
+        #expect(debug.text == team.requirementText)
+
         let release = try XPCPeerCodeRequirement(team, requiresDistributionSigning: true)
         #expect(release.requiresDistributionSigning)
         #expect(release.text == team.requirementText + " and " + PeerCodeRequirement.releaseDistributionClause)
+    }
 
-        let debug = try XPCPeerCodeRequirement(team, requiresDistributionSigning: false)
-        #expect(debug.text == team.requirementText)
-
-        let pin = PeerCodeRequirement.developmentCDHash(Data(repeating: 0xAB, count: 20))
-        let pinned = try XPCPeerCodeRequirement(pin, requiresDistributionSigning: true)
+    @Test func aDevelopmentPinIsOnlyAvailableToTests() throws {
+        let hash = Data(repeating: 0xAB, count: 20)
+        #expect(throws: XPCTransportError.developmentPinNotAllowed) {
+            try XPCPeerCodeRequirement(.developmentCDHash(hash), requiresDistributionSigning: true)
+        }
+        let pinned = try XPCPeerCodeRequirement.developmentPin(cdhash: hash)
         #expect(!pinned.requiresDistributionSigning)
-        #expect(pinned.text == pin.requirementText)
+        #expect(pinned.text == PeerCodeRequirement.developmentCDHash(hash).requirementText)
+    }
+
+    @Test func anUnparsableRequirementFailsAtOnce() {
+        #expect {
+            try XPCPeerCodeRequirement.developmentPin(cdhash: Data(count: 3))
+        } throws: { error in
+            if case .invalidRequirement = error as? XPCTransportError { true } else { false }
+        }
+        #expect {
+            try XPCPeerCodeRequirement(code: .developmentCDHash(Data(count: 20)), text: "identifier (", requiresDistributionSigning: false)
+        } throws: { error in
+            if case .invalidRequirement = error as? XPCTransportError { true } else { false }
+        }
     }
 }
 
@@ -287,7 +450,8 @@ private func waitUntil(timeout: Duration = .seconds(5), _ condition: () -> Bool)
     return condition()
 }
 
-/// An anonymous listener that records what it sees and optionally answers each message.
+/// An anonymous listener that records what it sees and answers each message `replies` times
+/// with the payload reversed.
 private final class Server: Sendable {
     struct Received: Sendable {
         let peerID: UInt64
@@ -300,18 +464,16 @@ private final class Server: Sendable {
     }
 
     let listener: XPCMessageListener
-    private let received = Recorder<Received>()
-    private let closed = Recorder<Closed>()
-    private let seenPeers = Recorder<XPCPeer>()
+    private let recorded = Recorder<XPCMessageListener.Event>()
 
     init(
         requirement: XPCPeerCodeRequirement,
         expectedUID: uid_t = getuid(),
         maximumConnections: Int = 8,
         maximumMessageBytes: Int = 1024,
-        reply: (@Sendable ([UInt8]) -> [UInt8])?
+        replies: Int = 1
     ) throws {
-        let received = received, closed = closed, seenPeers = seenPeers
+        let recorded = recorded
         listener = XPCMessageListener(
             service: .anonymous,
             configuration: .init(
@@ -320,26 +482,42 @@ private final class Server: Sendable {
                 maximumConnections: maximumConnections,
                 maximumMessageBytes: maximumMessageBytes
             ),
-            handler: { peer, event in
-                switch event {
-                case let .message(payload):
-                    if !seenPeers.snapshot.contains(where: { $0 === peer }) { seenPeers.append(peer) }
-                    received.append(Received(peerID: peer.id, payload: payload))
-                    if let reply { try? peer.send(reply(payload)) }
-                case let .closed(closure):
-                    closed.append(Closed(peerID: peer.id, closure: closure))
+            handler: { event in
+                recorded.append(event)
+                if case let .message(peer, payload) = event {
+                    for _ in 0 ..< replies { try? peer.send(payload.reversed()) }
                 }
             }
         )
         listener.activate()
     }
 
-    var messages: [Received] { received.snapshot }
-    var closures: [Closed] { closed.snapshot }
-    var peers: [XPCPeer] { seenPeers.snapshot }
+    var events: [XPCMessageListener.Event] { recorded.snapshot }
 
-    func waitForMessages(_ count: Int) async -> Bool { await waitUntil { received.count >= count } }
-    func waitForClosures(_ count: Int) async -> Bool { await waitUntil { closed.count >= count } }
+    var messages: [Received] {
+        events.compactMap { if case let .message(peer, payload) = $0 { Received(peerID: peer.id, payload: payload) } else { nil } }
+    }
+
+    var closures: [Closed] {
+        events.compactMap { if case let .closed(peer, closure) = $0 { Closed(peerID: peer.id, closure: closure) } else { nil } }
+    }
+
+    var ends: [XPCListenerEnd] {
+        events.compactMap { if case let .listenerEnded(end) = $0 { end } else { nil } }
+    }
+
+    var peers: [XPCPeer] {
+        var seen: [XPCPeer] = []
+        for case let .message(peer, _) in events where !seen.contains(where: { $0 === peer }) { seen.append(peer) }
+        return seen
+    }
+
+    func waitForMessages(_ count: Int) async -> Bool { await waitUntil { messages.count >= count } }
+    func waitForClosures(_ count: Int) async -> Bool { await waitUntil { closures.count >= count } }
+    func waitUntilEnded() async -> Bool { await waitUntil { !ends.isEmpty } }
+    func waitForRefusals(_ count: Int) async -> Bool {
+        await waitUntil { listener.refusals.values.reduce(0, +) >= count }
+    }
 
     deinit { listener.cancel() }
 }
@@ -350,10 +528,16 @@ private final class Client: Sendable {
     private let events = Recorder<XPCMessageClient.Event>()
     private let task: Task<Void, Never>
 
-    init(_ server: Server, requirement: XPCPeerCodeRequirement, maximumMessageBytes: Int = 1024) throws {
+    init(
+        _ server: Server,
+        requirement: XPCPeerCodeRequirement,
+        sendPolicy: XPCMessageClient.SendPolicy? = nil,
+        maximumMessageBytes: Int = 1024
+    ) throws {
         connection = try XPCMessageClient(
             target: .endpoint(server.listener.endpoint()),
             serverRequirement: requirement,
+            sendPolicy: sendPolicy,
             maximumMessageBytes: maximumMessageBytes
         )
         let events = events, stream = connection.events
