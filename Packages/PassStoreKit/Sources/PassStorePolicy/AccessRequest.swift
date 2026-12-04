@@ -111,6 +111,10 @@ public struct RunAccess: Hashable, Sendable {
     public var sourceTitles: [String]
     /// `--allow-reserved`.
     public var allowReserved: Bool
+    /// `RunRequest.environmentDigest`: the inherited environment. Required for a window.
+    public var environmentDigest: String?
+    /// `RunRequest.executable`: the program file. Required for a window.
+    public var executable: ExecutableIdentity?
 
     public init(
         executablePath: String,
@@ -118,8 +122,12 @@ public struct RunAccess: Hashable, Sendable {
         workingDirectory: String,
         variables: [RunVariable],
         sourceTitles: [String] = [],
-        allowReserved: Bool = false
+        allowReserved: Bool = false,
+        environmentDigest: String? = nil,
+        executable: ExecutableIdentity? = nil
     ) {
+        self.environmentDigest = environmentDigest
+        self.executable = executable
         self.executablePath = executablePath
         self.arguments = arguments
         self.workingDirectory = workingDirectory
@@ -232,15 +240,5 @@ public enum AccessRequest: Hashable, Sendable {
         case .sshIdentities: .sshIdentities
         case .sshSign: .sshSign
         }
-    }
-}
-
-/// Environment variable names `run` refuses unless `--allow-reserved` (§4.3).
-public enum ReservedVariableNames {
-    public static let exact: Set<String> = ["PATH", "BASH_ENV", "ENV", "IFS", "PS4", "SHELLOPTS", "PROMPT_COMMAND"]
-    public static let prefixes: [String] = ["DYLD_", "LD_", "PASSSTORE_"]
-
-    public static func isReserved(_ name: String) -> Bool {
-        exact.contains(name) || prefixes.contains { name.hasPrefix($0) }
     }
 }

@@ -1,9 +1,22 @@
 /// Protocol versions of the `cli.sock` protocol.
+///
+/// - 1: the tool spoke first (`hello`, then the request).
+/// - 2: the app speaks first. Right after `accept` it sends `challenge` (a fresh random nonce);
+///   the tool must not write before it has read it, and its `hello` and every message after
+///   carry that nonce in a top-level `challenge` field. See `ServerChallenge` for why.
 public enum ProtocolVersion {
     /// The version this build of the tool speaks.
-    public static let current = 1
+    public static let current = 2
     /// The versions this build of the app serves.
-    public static let supported: ClosedRange<Int> = 1...1
+    public static let supported: ClosedRange<Int> = 2...2
+}
+
+/// Optional features the app advertises in its `hello` (`ServerHello.capabilities`).
+public enum ServerCapability {
+    /// The app echoes `ClientHello.nonce` in `ServerHello.nonce`, so the tool can tell that the
+    /// reply was written in answer to its own `hello` (not prepared in advance by a listener
+    /// that then `exec`'d a signed program). The tool may require it.
+    public static let helloNonce = "helloNonce"
 }
 
 /// A build's version strings, as shown to the user.
@@ -94,7 +107,8 @@ public enum Handshake {
             appBuild: app.build,
             minProto: supported.lowerBound,
             maxProto: supported.upperBound,
-            capabilities: accepted ? capabilities.sorted() : []
+            capabilities: accepted ? capabilities.sorted() : [],
+            nonce: hello.nonce
         )
         guard !accepted else { return .accept(reply) }
         let mismatch: VersionMismatch = hello.proto > supported.upperBound
