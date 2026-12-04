@@ -4828,6 +4828,10 @@ final class VaultViewModel {
             added += 1
         }
 
+        // Top-level members a newer PassStore wrote: added where this vault has none, never
+        // overwritten, like everything else a merge brings in.
+        merged.unknownMembers.merge(snapshot.unknownMembers) { local, _ in local }
+
         // The backup's master-password history belongs to its export password, not this
         // vault's credential. `merged` started from the current snapshot, so it stays local.
         try container.memoryStore.replaceContents(with: merged)
@@ -4860,7 +4864,8 @@ final class VaultViewModel {
             changeHistory: item.changeHistory,
             ignoredHealthIssues: item.ignoredHealthIssues,
             linkedFile: item.linkedFile,
-            envLayout: item.envLayout
+            envLayout: item.envLayout,
+            unknownMembers: item.unknownMembers
         )
     }
 
@@ -4881,7 +4886,8 @@ final class VaultViewModel {
             createdAt: workspace.createdAt,
             updatedAt: workspace.updatedAt,
             sortOrder: workspace.sortOrder,
-            environments: workspace.environments
+            environments: workspace.environments,
+            unknownMembers: workspace.unknownMembers
         )
     }
 
@@ -4955,6 +4961,7 @@ final class VaultViewModel {
             && lhs.linkedFile == rhs.linkedFile
             && lhs.ignoredHealthIssues == rhs.ignoredHealthIssues
             && lhs.changeHistory == rhs.changeHistory
+            && lhs.unknownMembers == rhs.unknownMembers
             && Self.isSameFields(lhs.fields, rhs.fields)
     }
 
@@ -4970,6 +4977,7 @@ final class VaultViewModel {
                 && left.sortOrder == right.sortOrder
                 && left.plainValue == right.plainValue
                 && left.previousValues == right.previousValues
+                && left.unknownMembers == right.unknownMembers
         }
     }
 
@@ -5034,7 +5042,8 @@ final class VaultViewModel {
             name: name,
             createdAt: template.createdAt,
             updatedAt: template.updatedAt,
-            fieldDefinitions: template.fieldDefinitions
+            fieldDefinitions: template.fieldDefinitions,
+            unknownMembers: template.unknownMembers
         )
     }
 

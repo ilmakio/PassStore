@@ -559,6 +559,25 @@ nonisolated enum VaultFormatV2 {
         return .readWrite
     }
 
+    /// Feature names this build implements. 2.0 knows none and writes an empty list.
+    static let knownFeatureNames: Set<String> = []
+
+    /// What a session opened from this authenticated header may do: read-write, read-only for an
+    /// unknown level-1 feature, or nothing at all (throws) for an unknown level-2 feature.
+    static func sessionAccess(
+        for features: [Feature],
+        knownFeatureNames: Set<String> = VaultFormatV2.knownFeatureNames
+    ) throws -> VaultSessionAccess {
+        switch compatibility(of: features, knownFeatureNames: knownFeatureNames) {
+        case .readWrite:
+            return .readWrite
+        case let .readOnly(feature):
+            return .readOnly(featureName: feature.name, minimumAppVersion: feature.minimumAppVersion)
+        case let .refused(feature):
+            throw VaultCryptoError.vaultNeedsNewerVersion(minimumAppVersion: feature.minimumAppVersion)
+        }
+    }
+
     nonisolated struct WriteIdentity: Equatable, Hashable, Sendable {
         var generation: UInt64
         var payloadSalt: Data
