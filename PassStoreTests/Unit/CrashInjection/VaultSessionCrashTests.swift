@@ -193,7 +193,13 @@ struct VaultSessionCrashTests {
         } verify: { outcome in
             guard let password = Self.packagePassword(outcome) else { return }
             if !outcome.wasDisturbed { #expect(password == Self.newPassword, "\(outcome)") }
-            if outcome.reportedFailure, !(outcome.error is LockedAfterFailedRepair) {
+            // Every failure the store can raise is either before the commit (nothing to repair)
+            // or swallowed after it, so the session never needs a repair write here, let alone
+            // one that fails and locks the vault.
+            if !outcome.crashed, outcome.error is LockedAfterFailedRepair {
+                Issue.record("\(outcome): the session locked after a failed repair")
+            }
+            if outcome.reportedFailure {
                 #expect(password == Self.oldPassword, "\(outcome): the change reported failure but took effect")
             }
 
@@ -229,6 +235,132 @@ struct VaultSessionCrashTests {
             let restored = (try? Self.titles(in: container)) ?? []
             #expect(restored.contains("Before Import") && !restored.contains("Imported"), "\(outcome): restored \(restored)")
         }
+    }
+
+    // MARK: - Another writer
+
+    /// Two sessions on one folder: the vault open on two Macs. Returns the folder after an
+    /// import, with both sessions unlocked on the same version.
+    private static func twoSessions(
+        on fileSystem: SimulatedVaultFileSystem,
+        in suites: Suites
+    ) throws -> (here: AppContainer, there: AppContainer) {
+        let here = makeContainer(fileSystem, role: "here", in: suites)
+        let there = makeContainer(fileSystem, role: "there", in: suites)
+        guard here.sessionManager.unlockWithPasswordSynchronously(oldPassword),
+              there.sessionManager.unlockWithPasswordSynchronously(oldPassword) else {
+            throw SimulatedVaultFileSystem.Fault.injected
+        }
+        return (here, there)
+    }
+
+    /// The other Mac saved (or changed the password) after this one opened the vault. This
+    /// Mac's password change must leave the other version byte-for-byte and raise the conflict —
+    /// not "repair" its own in-memory vault over it, and not re-wrap anything under a password the
+    /// other Mac just retired.
+    @Test(arguments: ["saved", "changedPassword"])
+    func aPasswordChangeAfterAnotherWriterLeavesItsVersionAndRaisesTheConflict(_ what: String) async throws {
+        let suites = Suites()
+        defer { suites.removeAll() }
+        let fileSystem = SimulatedVaultFileSystem(try Self.folderAfterAnImport(in: suites))
+        let (here, there) = try Self.twoSessions(on: fileSystem, in: suites)
+        if what == "saved" {
+            _ = try there.itemRepository.saveItem(Self.draft("From The Other Mac"))
+        } else {
+            try await there.sessionManager.changeMasterPassword(current: Self.oldPassword, to: "a-third-master-password")
+        }
+        let theirs = fileSystem.files(in: Self.folder)
+
+        await #expect(throws: VaultCryptoError.vaultChangedElsewhere) {
+            try await here.sessionManager.changeMasterPassword(current: Self.oldPassword, to: Self.newPassword)
+        }
+        #expect(fileSystem.files(in: Self.folder) == theirs)
+        #expect(here.sessionManager.hasForeignChange)
+        #expect(here.sessionManager.lockState == .unlocked)
+    }
+
+    /// The other Mac saves while this one is in the middle of its password change, after the
+    /// change has prepared its files. The change sees it right before its commit point and stops.
+    @Test func aSaveFromAnotherWriterDuringAPasswordChangeIsNotOverwritten() async throws {
+        let suites = Suites()
+        defer { suites.removeAll() }
+        let fileSystem = SimulatedVaultFileSystem(try Self.folderAfterAnImport(in: suites))
+        let (here, there) = try Self.twoSessions(on: fileSystem, in: suites)
+        var theirs: [String: Data] = [:]
+        fileSystem.beforeStep = { step in
+            guard step.name == "remove vault/vault.meta", theirs.isEmpty else { return }
+            _ = try? there.itemRepository.saveItem(Self.draft("From The Other Mac"))
+            theirs = fileSystem.files(in: Self.folder)
+        }
+
+        await #expect(throws: VaultCryptoError.vaultChangedElsewhere) {
+            try await here.sessionManager.changeMasterPassword(current: Self.oldPassword, to: Self.newPassword)
+        }
+        fileSystem.beforeStep = nil
+        #expect(!theirs.isEmpty)
+        #expect(fileSystem.files(in: Self.folder)["vault.package"] == theirs["vault.package"])
+        #expect(here.sessionManager.hasForeignChange)
+        let outcome = CrashMatrix.Outcome(step: nil, mode: nil, variant: 0, error: nil, restarted: SimulatedVaultFileSystem(fileSystem.snapshot))
+        #expect(Self.packagePassword(outcome) == Self.oldPassword)
+        let keys = try VaultFolderInspection.wrappedKeys(in: Self.folder, of: fileSystem)
+        #expect(keys.allSatisfy { Self.opens($0.key, with: Self.oldPassword) }, "\(keys.map(\.file))")
+        guard let (_, titles) = Self.reopen(outcome, with: Self.oldPassword, in: suites) else { return }
+        #expect(titles.contains("From The Other Mac"))
+    }
+
+    /// A read that fails once while the other Mac has changed the password must not be taken for
+    /// "no vault yet" — that skipped the conflict check, and the next read then made the other
+    /// Mac's new wrapper look like this session's own change to revert.
+    @Test func aFailedReadNeverLetsAPasswordChangeOverwriteAnotherWriter() async throws {
+        let suites = Suites()
+        defer { suites.removeAll() }
+        let initial = try Self.folderAfterAnImport(in: suites)
+        let theirPassword = "a-third-master-password"
+        var theyChanged = false
+
+        try await CrashMatrix.run(from: initial, modes: [.failure]) { fileSystem in
+            theyChanged = false
+            let (here, there) = try Self.twoSessions(on: fileSystem, in: suites)
+            try await there.sessionManager.changeMasterPassword(current: Self.oldPassword, to: theirPassword)
+            theyChanged = true
+            try await here.sessionManager.changeMasterPassword(current: Self.oldPassword, to: Self.newPassword)
+        } verify: { outcome in
+            guard theyChanged else { return }
+            guard let package = try? VaultFolderInspection.open(Self.folder, in: outcome.restarted) else {
+                Issue.record("\(outcome): the vault no longer opens")
+                return
+            }
+            #expect(Self.opens(package.metadata.wrappedVaultKey, with: theirPassword), "\(outcome): the other Mac's password change was overwritten")
+            #expect(!Self.opens(package.metadata.wrappedVaultKey, with: Self.newPassword), "\(outcome)")
+        }
+    }
+
+    /// After the change has committed, a failing read of the rollback copy (a sync client
+    /// replacing or evicting it) must not get the copy deleted.
+    @Test func aFailedReadAfterTheCommitKeepsTheUndoCopy() async throws {
+        let suites = Suites()
+        defer { suites.removeAll() }
+        let initial = try Self.folderAfterAnImport(in: suites)
+        let change: (SimulatedVaultFileSystem) async throws -> Void = { fileSystem in
+            let container = Self.makeContainer(fileSystem, role: "live", in: suites)
+            guard container.sessionManager.unlockWithPasswordSynchronously(Self.oldPassword) else {
+                throw SimulatedVaultFileSystem.Fault.processGone
+            }
+            try await container.sessionManager.changeMasterPassword(current: Self.oldPassword, to: Self.newPassword)
+        }
+        let steps = try await CrashMatrix.run(from: initial, modes: [], operation: change) { _ in }
+        let commit = try #require(steps.first { $0.name == "rename vault/.vault.package.*.tmp → vault/vault.package" })
+        let laterRead = try #require(steps.first { $0.index > commit.index && $0.name == "read vault/vault.rollback" })
+
+        let fileSystem = SimulatedVaultFileSystem(initial, interruption: .failure(atStep: laterRead.index))
+        try await change(fileSystem)
+        let outcome = CrashMatrix.Outcome(step: laterRead, mode: .failure, variant: 0, error: nil, restarted: SimulatedVaultFileSystem(fileSystem.snapshot))
+        #expect(Self.packagePassword(outcome) == Self.newPassword)
+        guard let (container, _) = Self.reopen(outcome, with: Self.newPassword, in: suites) else { return }
+        #expect(container.sessionManager.rollbackCopyDate() != nil, "the undo copy was deleted")
+        try container.sessionManager.restoreRollbackCopy()
+        #expect(container.sessionManager.unlockWithPasswordSynchronously(Self.newPassword))
+        #expect(!(try Self.titles(in: container)).contains("Imported"))
     }
 
     /// The case that used to lose the undo copy: the disk is full, and deleting files frees
@@ -336,7 +468,8 @@ struct VaultSessionCrashTests {
         #expect(throws: VaultCryptoError.rollbackCopyUnusable) {
             try container.sessionManager.restoreRollbackCopy()
         }
-        #expect(fileSystem.steps.count == stepsBefore, "restoring wrote something: \(fileSystem.steps.dropFirst(stepsBefore))")
+        let written = fileSystem.steps.dropFirst(stepsBefore).filter { $0.kind != .read && $0.kind != .list }
+        #expect(written.isEmpty, "restoring wrote something: \(written)")
         #expect(fileSystem.files(in: Self.folder) == before)
         #expect(container.sessionManager.lockState == .unlocked)
         #expect(try Self.titles(in: container).isSuperset(of: ["Before Import", "Imported"]))

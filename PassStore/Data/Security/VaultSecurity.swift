@@ -1252,23 +1252,31 @@ final class VaultSessionManager {
             try saveCurrentVault(metadataOverride: metadata)
             try moveRollbackCopyToNewPassword(metadata.wrappedVaultKey)
         } catch {
-            let operationError = error
-            // Keep the running session and the on-disk password in agreement. A store may
-            // throw after touching a file, so retry the exact prior state as a repair.
             memoryStore.masterPasswordHistory = previousHistory
             self.metadata = previousMetadata
+            // A failure before anything was written — another writer got there first, the disk is
+            // full, the undo copy cannot follow — leaves the vault on disk as it was. There is
+            // nothing to repair, and a repair write would overwrite the other writer's version
+            // (or, on a full disk, fail and lock the vault for nothing). The conflict notice, if
+            // that was the cause, stays up.
+            if let notStarted = error as? VaultWriteNotStarted {
+                if (notStarted.reason as? VaultCryptoError) == .vaultChangedElsewhere { hasForeignChange = true }
+                throw notStarted.reason
+            }
+            if (error as? VaultCryptoError) == .vaultChangedElsewhere { throw error }
+            let operationError = error
+            // Otherwise the store may have thrown after touching a file: put the prior state back,
+            // still refusing to write over a version somebody else saved meanwhile.
             var recoveryFailures: [String] = []
-            // That error is raised before anything is written, so there is nothing to repair —
-            // and on a full disk the repair write would fail and lock the vault for nothing.
-            let changedNothing = (operationError as? VaultCryptoError) == .rollbackCopyBlocksPasswordChange
-            if let previousMetadata, !changedNothing {
+            if let previousMetadata {
                 do {
                     let previousEnvelope = try cryptoService.encryptVault(
                         currentSnapshotIncludingPrivateSettings(),
                         using: currentKey
                     )
+                    adoptOwnUnconfirmedWrite()
                     // A repair write putting back the state that was already there.
-                    try writeVault(metadata: previousMetadata, envelope: previousEnvelope, checkingForForeignWrite: false)
+                    try writeVault(metadata: previousMetadata, envelope: previousEnvelope)
                 } catch {
                     recoveryFailures.append("encrypted vault: \(error.localizedDescription)")
                 }
@@ -1285,16 +1293,30 @@ final class VaultSessionManager {
         }
     }
 
-    /// Brings the rollback copy over to the new password, or removes it when it cannot be
-    /// rewritten. Losing the undo of an import is the lesser harm than a copy that keeps opening
-    /// with the password the owner just retired. Throws only when the copy could be neither
-    /// rewritten nor removed, in which case it is still whole under the previous password.
+    /// Brings the rollback copy over to the new password, or removes it when its format cannot
+    /// be rewritten: losing the undo of an import is the lesser harm than a copy that keeps
+    /// opening with the password the owner just retired. Any other failure — a read error, a
+    /// sync client replacing the file — leaves the copy alone: the file store has carried it over
+    /// inside the save already, and realigns it at the next unlock. Throws only when a copy that
+    /// cannot be rewritten could not be removed either; it is then still whole.
     private func moveRollbackCopyToNewPassword(_ wrappedVaultKey: WrappedVaultKey) throws {
         do {
             try vaultStore.rewrapRollbackCopy(with: wrappedVaultKey)
-        } catch {
+        } catch VaultCryptoError.rollbackCopyCannotBeRewritten {
             try vaultStore.discardRollbackCopy()
+        } catch {
+            // Left as it is; see above.
         }
+    }
+
+    /// When a save threw after it may have written — this session's own stamp now on disk —
+    /// adopts that write as the version this session holds, so the repair that follows is not
+    /// mistaken for a conflict. Anything else on disk is left for the conflict check to catch.
+    private func adoptOwnUnconfirmedWrite() {
+        guard let onDisk = try? vaultStore.loadMetadataFromStorage(),
+              onDisk.lastWriterID == installIdentifier,
+              onDisk.writeCounter == loadedWriteCounter + 1 else { return }
+        loadedWriteCounter = onDisk.writeCounter
     }
 
     /// Newest-first record of master password events, or empty while locked.
@@ -1498,8 +1520,16 @@ final class VaultSessionManager {
 
     /// Throws when the vault on disk is not the one this session read.
     private func requireNoForeignWrite() throws {
-        // No file yet means this is the creating write, which cannot conflict with anything.
-        guard let onDisk = try? vaultStore.loadMetadataFromStorage() else { return }
+        // No file yet means this is the creating write, which cannot conflict with anything. A
+        // file that cannot be read is not "no file": writing over it unchecked could discard a
+        // newer version — or a newer format — that another Mac saved.
+        guard vaultStore.hasVault() else { return }
+        let onDisk: VaultMetadata
+        do {
+            onDisk = try vaultStore.loadMetadataFromStorage()
+        } catch {
+            throw VaultWriteNotStarted(reason: error)
+        }
         guard onDisk.writeCounter != loadedWriteCounter else { return }
         hasForeignChange = true
         throw VaultCryptoError.vaultChangedElsewhere

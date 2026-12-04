@@ -4,7 +4,8 @@ import Foundation
 
 /// An in-memory `VaultFileSystem` that can be interrupted after any step, or made to fail.
 ///
-/// Every mutating call is one numbered, named step. A run can be disturbed in these ways:
+/// Every mutating call, and every read of a file or a directory listing, is one numbered, named
+/// step. A run can be disturbed in these ways:
 ///
 /// - **process death** after step *i*: step *i* happens, nothing after it does. Everything the
 ///   kernel had accepted stays, flushed or not.
@@ -13,7 +14,7 @@ import Foundation
 ///   `restartedStates` lists all of them.
 /// - **a failure** at step *i*, once (`.failure`), or for good from step *i* on: a full disk
 ///   (`.diskFull`: creating and writing files fails with `ENOSPC`, renames and removals still
-///   work), a dying device (`.ioError`: every mutating step fails with `EIO`), or a volume whose
+///   work), a dying device (`.ioError`: every step, reads included, fails with `EIO`), or a volume whose
 ///   directory flushes fail (`.directoryFlushFailure`). The run carries on, so the caller's own
 ///   error handling is exercised.
 ///
@@ -38,6 +39,8 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
     enum StepKind: String, CaseIterable, Sendable {
         case createDirectory, setPermissions, createFile, write, synchronizeFile
         case rename, renameExclusively, synchronizeDirectory, remove
+        /// Reads are steps too, so they can fail (once, or for good with `.ioError`).
+        case read, list
     }
 
     /// One mutating call, as recorded in a run. Temporary file names are reduced to
@@ -185,7 +188,11 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
     private var nextInode: Int
     private var stepsTaken: [Step] = []
     private var crashed = false
+    private var inHook = false
     let interruption: Interruption?
+    /// Called before each step, outside any other call to it: lets a test act as another writer
+    /// at an exact point of an operation. Its own steps are recorded as usual.
+    var beforeStep: ((Step) -> Void)?
 
     var steps: [Step] { lock.withLock { stepsTaken } }
     var hasCrashed: Bool { lock.withLock { crashed } }
@@ -291,7 +298,14 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
             guard !crashed else { return nil }
             let key = Self.key(url)
             if let directory = live.directories[key] {
-                return VaultFileStatus(kind: .directory, permissions: directory.permissions, linkCount: 2, size: 0, modified: nil)
+                return VaultFileStatus(
+                    identity: VaultFileIdentity(device: 1, inode: UInt64(UInt(bitPattern: key.hashValue))),
+                    kind: .directory,
+                    permissions: directory.permissions,
+                    linkCount: 2,
+                    size: 0,
+                    modified: nil
+                )
             }
             guard let id = live.inodeID(at: key) else { return nil }
             return status(ofInode: id)
@@ -304,8 +318,9 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
 
     func contentsOfDirectory(at url: URL) throws -> [String] {
         try lock.withLock {
-            try requireAlive()
             let key = Self.key(url)
+            try step(.list, key)
+            defer { finish() }
             guard let directory = live.directories[key] else { throw Self.posix(ENOENT) }
             let subdirectories = live.directories.keys.filter { $0 != key && parent(of: $0) == key }.map(name(of:))
             return (Array(directory.entries.keys) + subdirectories).sorted()
@@ -314,8 +329,9 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
 
     func readData(at url: URL, upToCount count: Int) throws -> Data {
         try lock.withLock {
-            try requireAlive()
             let key = Self.key(url)
+            try step(.read, key)
+            defer { finish() }
             guard let id = live.inodeID(at: key) else {
                 throw Self.posix(live.directories[key] == nil ? ENOENT : EISDIR)
             }
@@ -461,6 +477,11 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
         flushesDirectory: Bool = false
     ) throws {
         try requireAlive()
+        if let beforeStep, !inHook {
+            inHook = true
+            beforeStep(Step(index: stepsTaken.count, kind: kind, path: path, destination: destination))
+            inHook = false
+        }
         let index = stepsTaken.count
         stepsTaken.append(Step(index: index, kind: kind, path: path, destination: destination))
         switch interruption {
@@ -500,6 +521,7 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
     private func status(ofInode id: Int) -> VaultFileStatus {
         let inode = live.inodes[id]!
         return VaultFileStatus(
+            identity: VaultFileIdentity(device: 1, inode: UInt64(id)),
             kind: .regularFile,
             permissions: inode.permissions,
             linkCount: live.linkCount(of: id),

@@ -165,6 +165,11 @@ struct VaultStoreCrashTests {
         }
     }
 
+    /// The store error behind a `VaultWriteNotStarted`, or the error itself.
+    private static func reason(_ error: Error?) -> VaultCryptoError? {
+        ((error as? VaultWriteNotStarted)?.reason ?? error) as? VaultCryptoError
+    }
+
     /// The label of the vault the rollback copy restores, read the way the session does.
     private static func rollbackLabel(_ fileSystem: SimulatedVaultFileSystem) -> String? {
         (try? store(fileSystem).loadRollbackCopy())?.envelope.tag
@@ -221,7 +226,8 @@ struct VaultStoreCrashTests {
         let firstVisibleChange = try #require(beforeCommit.first { $0.kind == .remove || $0.kind == .rename })
         #expect(firstVisibleChange.index > lastPrepared.index)
         #expect(beforeCommit[(lastPrepared.index + 1)...].first?.kind == .synchronizeDirectory)
-        // The mirror goes, then the rollback copy takes the new wrapper, each flushed.
+        // The mirror goes, then the rollback copy takes the new wrapper, each flushed; then the
+        // package is read once more, to be sure nobody else wrote it, right before the commit.
         let visible = beforeCommit[firstVisibleChange.index...].map(\.name)
         #expect(visible == [
             "remove vault/vault.meta",
@@ -229,7 +235,12 @@ struct VaultStoreCrashTests {
             "synchronizeDirectory passstore-simulated-volume/vault",
             "rename vault/.vault.rollback.*.tmp → vault/vault.rollback",
             "synchronizeDirectory passstore-simulated-volume/vault",
+            "read vault/vault.package",
         ])
+        // After the commit, the old wrapper's last copy is the first thing to go.
+        let firstRemovalAfterCommit = try #require(afterCommit.first { $0.kind == .remove })
+        #expect(firstRemovalAfterCommit.name == "remove vault/.vault.rollback.*.tmp")
+        #expect(!afterCommit.prefix(while: { $0 != firstRemovalAfterCommit }).contains { $0.kind == .rename })
     }
 
     @Test func aNewVaultIsEitherAbsentOrWholeAfterAPowerCut() async throws {
@@ -290,30 +301,25 @@ struct VaultStoreCrashTests {
         }
     }
 
-    /// An unreadable package is written over like any other save. It is not mistaken for a
-    /// password change: nothing is removed before the new package is in place.
-    @Test func aSaveOverAnUnreadablePackageRemovesNothingFirst() async throws {
-        let after = Self.version("B", counter: 2)
+    /// A package that cannot be read is not written over: it may be a newer version, or a newer
+    /// format, another Mac saved. The save says nothing was started, and nothing is touched.
+    @Test func aSaveOverAnUnreadablePackageChangesNothing() async throws {
         let leftover = Self.folder.appendingPathComponent(".vault.package.\(UUID().uuidString).tmp")
         let initial = try Self.prepared { store, fileSystem in
             try Self.save(Self.version("A", counter: 1), to: store)
             fileSystem.seed(Data("not a vault package".utf8), at: Self.folder.appendingPathComponent("vault.package"))
             fileSystem.seed(Data("an interrupted write".utf8), at: leftover)
         }
+        let before = SimulatedVaultFileSystem(initial).files(in: Self.folder)
 
-        let steps = try await CrashMatrix.run(from: initial) { fileSystem in
-            try Self.save(after, to: Self.store(fileSystem))
+        let steps = try await CrashMatrix.run(from: initial, modes: []) { fileSystem in
+            #expect(throws: VaultWriteNotStarted.self) {
+                try Self.save(Self.version("B", counter: 2), to: Self.store(fileSystem))
+            }
         } verify: { outcome in
-            if !outcome.wasDisturbed {
-                #expect(Self.expectOpens(one: [after], outcome) == "B")
-            }
-            // The mirror is never removed before the package is replaced.
-            let package = outcome.restarted.files(in: Self.folder)["vault.package"]
-            if package == Data("not a vault package".utf8) {
-                #expect(outcome.restarted.files(in: Self.folder)["vault.meta"] != nil, "\(outcome): the mirror went before the package was replaced")
-            }
+            #expect(outcome.restarted.files(in: Self.folder) == before)
         }
-        #expect(!steps.contains { $0.kind == .remove })
+        #expect(steps.allSatisfy { $0.kind == .read || $0.kind == .list })
     }
 
     /// The store's half of a master password change, in the order the session calls it: the
@@ -327,19 +333,37 @@ struct VaultStoreCrashTests {
         try await CrashMatrix.run(from: initial) { fileSystem in
             let store = Self.store(fileSystem)
             try Self.save(after, to: store)
-            try store.rewrapRollbackCopy(with: Self.newKey)
+            // As the session does: only a copy that cannot be rewritten is discarded.
+            do {
+                try store.rewrapRollbackCopy(with: Self.newKey)
+            } catch VaultCryptoError.rollbackCopyCannotBeRewritten {
+                try store.discardRollbackCopy()
+            } catch {}
         } verify: { outcome in
             let opened = Self.expectOpens(one: [before, after], outcome)
             if !outcome.wasDisturbed { #expect(opened == "B", "\(outcome)") }
             if outcome.reportedFailure { #expect(opened == "A", "\(outcome): the change reported failure but took effect") }
-            if (outcome.error as? VaultCryptoError) == .rollbackCopyBlocksPasswordChange {
+            // Every failure before the commit says so, and nothing anyone opens has changed.
+            if outcome.reportedFailure, outcome.mode != .ioError {
+                #expect(outcome.error is VaultWriteNotStarted, "\(outcome): failed without saying nothing changed: \(String(describing: outcome.error))")
+            }
+            if Self.reason(outcome.error) == .rollbackCopyBlocksPasswordChange {
                 // Raised before anything is written.
                 #expect(outcome.restarted.files(in: Self.folder)["vault.rollback"] == originalRollback, "\(outcome)")
                 #expect(outcome.restarted.files(in: Self.folder)["vault.meta"] != nil, "\(outcome): the mirror went although nothing was changed")
             }
             if outcome.mode == .diskFull, let step = outcome.step, step.kind == .createFile || step.kind == .write,
                step.name.contains(".vault.rollback.") {
-                #expect((outcome.error as? VaultCryptoError) == .rollbackCopyBlocksPasswordChange, "\(outcome): \(String(describing: outcome.error))")
+                #expect(Self.reason(outcome.error) == .rollbackCopyBlocksPasswordChange, "\(outcome): \(String(describing: outcome.error))")
+            }
+            // Leftover temporary files: none after a run that was not disturbed. After a reported
+            // failure, none of the rollback copy — the prepared copies are removed before the error
+            // is thrown — unless the device itself refuses removals (`.ioError`). After a crash
+            // they may remain; the next unlock removes them (checked below).
+            let leftovers = outcome.restarted.files(in: Self.folder).keys.filter { $0.hasSuffix(".tmp") }
+            if !outcome.wasDisturbed { #expect(leftovers.isEmpty, "\(outcome): \(leftovers.sorted())") }
+            if outcome.reportedFailure, outcome.mode != .ioError {
+                #expect(!leftovers.contains { $0.hasPrefix(".vault.rollback.") }, "\(outcome): \(leftovers.sorted())")
             }
             Self.expectPasswordsInLine(outcome)
             #expect(Self.rollbackLabel(outcome.restarted) == "R", "\(outcome): the undo copy of the import is gone or changed")

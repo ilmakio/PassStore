@@ -121,6 +121,8 @@ struct MasterPasswordRotationTests {
         // A temporary file an interrupted write left behind holds the whole package.
         let leftover = directory.appendingPathComponent(".vault.package.\(UUID().uuidString).tmp")
         try FileManager.default.copyItem(at: directory.appendingPathComponent("vault.package"), to: leftover)
+        // Left by an earlier crash, not a write still in progress.
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3_600)], ofItemAtPath: leftover.path)
 
         let before = try Self.wrappedKeys(in: directory)
         #expect(Set(before.map(\.file)).isSuperset(of: ["vault.package", "vault.meta", "vault.rollback"]))
@@ -521,6 +523,6 @@ private final class RollbackRewrapFailureStore: EncryptedVaultStore {
         try base.discardRollbackCopy()
     }
     func rewrapRollbackCopy(with wrappedVaultKey: WrappedVaultKey) throws {
-        throw RotationTestFailure.expected
+        throw VaultCryptoError.rollbackCopyCannotBeRewritten
     }
 }

@@ -191,6 +191,38 @@ struct DurableVaultWriteTests {
         #expect(try Data(contentsOf: target) == Data("new".utf8))
     }
 
+    /// The temporary file's name taken over by another file between the check and the rename:
+    /// the rename then puts that file in place. The save fails loudly instead of reporting
+    /// someone else's file as the vault.
+    @Test func aTemporaryFileSwappedRightBeforeItsRenameFailsTheSaveLoudly() throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let target = directory.appendingPathComponent("vault.package")
+
+        #expect(throws: VaultFileSystemError.replacedDuringRename("vault.package")) {
+            try SwappingFileSystem().writeDurably(Data("new".utf8), to: target)
+        }
+    }
+
+    // MARK: - Housekeeping
+
+    /// Leftovers of interrupted writes go at unlock, but only once they are stale: a fresh one may
+    /// be another PassStore's save in progress on the same folder.
+    @Test func housekeepingRemovesOnlyStaleTemporaryFiles() throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let stale = directory.appendingPathComponent(".vault.package.\(UUID().uuidString).tmp")
+        let fresh = directory.appendingPathComponent(".vault.package.\(UUID().uuidString).tmp")
+        try Data("left by a crash".utf8).write(to: stale)
+        try Data("someone else's write in progress".utf8).write(to: fresh)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3_600)], ofItemAtPath: stale.path)
+
+        FileEncryptedVaultStore(baseDirectory: directory, managedDirectory: directory).tidyAfterOpening()
+
+        #expect(!FileManager.default.fileExists(atPath: stale.path))
+        #expect(FileManager.default.fileExists(atPath: fresh.path))
+    }
+
     // MARK: - The primitives
 
     @Test func createFileRefusesAnExistingFileAndIgnoresTheUmask() throws {
@@ -404,6 +436,15 @@ private final class LinkingFileSystem: PosixVaultFileSystem, @unchecked Sendable
 private final class FixedModeFileSystem: PosixVaultFileSystem, @unchecked Sendable {
     override func status(of file: VaultFileHandle) throws -> VaultFileStatus {
         let real = try super.status(of: file)
-        return VaultFileStatus(kind: real.kind, permissions: 0o700, linkCount: real.linkCount, size: real.size, modified: real.modified)
+        return VaultFileStatus(identity: real.identity, kind: real.kind, permissions: 0o700, linkCount: real.linkCount, size: real.size, modified: real.modified)
+    }
+}
+
+/// Replaces the temporary file with another one just before it is renamed into place.
+private final class SwappingFileSystem: PosixVaultFileSystem, @unchecked Sendable {
+    override func rename(_ source: URL, to destination: URL) throws {
+        unlink(source.path)
+        try Data("not what PassStore wrote".utf8).write(to: source)
+        try super.rename(source, to: destination)
     }
 }

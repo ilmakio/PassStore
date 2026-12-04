@@ -7,6 +7,14 @@ nonisolated enum RollbackSettingsPayload: Sendable {
     case legacyPlaintext(ExportedSettingsPayload)
 }
 
+/// A write that failed before it changed anything a reader opens: the vault on disk is exactly
+/// what it was, so the caller has nothing to repair. `reason` is the failure to report.
+nonisolated struct VaultWriteNotStarted: LocalizedError {
+    let reason: Error
+
+    var errorDescription: String? { reason.localizedDescription }
+}
+
 /// The rollback copy as stored: still encrypted, not yet written anywhere.
 nonisolated struct RollbackCopy: Sendable {
     let metadata: VaultMetadata
@@ -47,10 +55,11 @@ protocol EncryptedVaultStore: AnyObject {
     func discardRollbackCopy() throws
     /// Replaces the wrapped vault key inside the rollback copy, after the master password changed,
     /// so the copy no longer opens with the previous password. The vault key itself is unchanged,
-    /// so the copy's encrypted contents stay as they are. A copy in a format that cannot be
-    /// rewritten safely is discarded instead (the file store converts pre-release formats rather
-    /// than discard them); no copy at all is a no-op. Throws if the copy could be neither
-    /// rewritten nor discarded — it is then still whole under the previous password.
+    /// so the copy's encrypted contents stay as they are. No copy at all is a no-op. Throws
+    /// `VaultCryptoError.rollbackCopyCannotBeRewritten` for a copy whose format cannot be
+    /// rewritten (the caller then discards it); any other error leaves the copy as it is (the
+    /// file store has normally carried it over inside `save` already, and realigns it at the
+    /// next unlock).
     func rewrapRollbackCopy(with wrappedVaultKey: WrappedVaultKey) throws
     /// Housekeeping after the vault has been opened successfully — never before, so nothing an
     /// unopened vault might still need is touched.

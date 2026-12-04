@@ -38,7 +38,8 @@ struct SimulatedVaultFileSystemTests {
 
     @Test func aPowerCutCanUndoARenameThatWasNeverFlushed() throws {
         let fileSystem = SimulatedVaultFileSystem(Self.seeded(), interruption: .powerLoss(afterStep: 3))
-        try fileSystem.writeDurably(Data("new".utf8), to: Self.target, synchronizingDirectory: false)
+        // The process dies right after the rename, so the write never learns how it ended.
+        try? fileSystem.writeDurably(Data("new".utf8), to: Self.target, synchronizingDirectory: false)
         // Contents flushed with a barrier, rename not yet flushed: either file, never a broken one.
         #expect(Self.packages(after: fileSystem) == [Data("old".utf8), Data("new".utf8)])
     }
@@ -104,8 +105,20 @@ struct SimulatedVaultFileSystemTests {
         let fileSystem = SimulatedVaultFileSystem(nil, interruption: .powerLoss(afterStep: 4))
         let moved = URL(fileURLWithPath: "/passstore-simulated-volume/moved", isDirectory: true)
         try fileSystem.createDirectory(at: moved, permissions: 0o700)
-        try fileSystem.writeDurably(Data("copy".utf8), to: moved.appendingPathComponent("vault.package"), synchronizingDirectory: false)
+        try? fileSystem.writeDurably(Data("copy".utf8), to: moved.appendingPathComponent("vault.package"), synchronizingDirectory: false)
         #expect(fileSystem.restartedStates.contains { !SimulatedVaultFileSystem($0).isDirectory(at: moved) })
+    }
+
+    @Test func readsAreStepsThatCanFail() throws {
+        let fileSystem = SimulatedVaultFileSystem(Self.seeded(), interruption: .failure(atStep: 0))
+        #expect(throws: SimulatedVaultFileSystem.Fault.injected) {
+            _ = try fileSystem.readData(at: Self.target, upToCount: 10)
+        }
+        #expect(try fileSystem.readData(at: Self.target, upToCount: 10) == Data("old".utf8))
+        let dying = SimulatedVaultFileSystem(Self.seeded(), interruption: .ioError(fromStep: 0))
+        #expect(throws: (any Error).self) { _ = try dying.readData(at: Self.target, upToCount: 10) }
+        #expect(throws: (any Error).self) { _ = try dying.contentsOfDirectory(at: Self.folder) }
+        #expect(fileSystem.steps.map(\.kind) == [.read, .read])
     }
 
     @Test func theSameOperationRecordsTheSameStepsEveryTime() throws {
