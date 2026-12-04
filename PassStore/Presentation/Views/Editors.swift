@@ -106,6 +106,19 @@ struct ItemCreationFlowSheet: View {
         _originalDraft = State(initialValue: draft)
     }
 
+    /// Starts as `.env` with a file dropped on the main window already staged, exactly as if it
+    /// had been dropped on the sheet's own drop zone. Nothing is saved until Save.
+    init(viewModel: VaultViewModel, droppedEnvFile dropped: DroppedEnvFile) {
+        self.viewModel = viewModel
+        let draft = viewModel.draftForDroppedEnvFile(dropped)
+        _draft = State(initialValue: draft)
+        _originalDraft = State(initialValue: draft)
+        _envImportPasteBuffer = State(initialValue: dropped.file.contents)
+        _envImportSuggestedTitleFromFile = State(initialValue: dropped.file.suggestedTitle)
+        _envImportSourceURL = State(initialValue: dropped.file.url)
+        _envImportLinkToFile = State(initialValue: true)
+    }
+
     var body: some View {
         VaultSheetScaffold(
             title: "New Secret",
@@ -2129,88 +2142,44 @@ struct EnvironmentMatrixSheet: View {
 
 // MARK: - Settings
 
-private enum SettingsTab: String, CaseIterable, Hashable, Identifiable {
-    case general
-    case data
-    case templates
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .general: "General"
-        case .data: "Data"
-        case .templates: "Templates"
-        }
-    }
-
-    var systemImage: String {
-        switch self {
-        case .general: "gearshape"
-        case .data: "externaldrive"
-        case .templates: "square.on.square"
-        }
-    }
-}
-
-struct SettingsSheetView: View {
-    @Environment(\.dismiss) private var dismiss
-    @Bindable var settings: AppSettingsStore
-    @Bindable var viewModel: VaultViewModel
-
-    var body: some View {
-        VaultSheetScaffold(
-            title: "Settings",
-            systemImage: "gearshape",
-            scrolls: false
-        ) {
-            Spacer(minLength: 0)
-            Button("Done") { dismiss() }
-                .buttonStyle(VaultButtonStyle(.primary))
-                .keyboardShortcut(.defaultAction)
-        } content: {
-            AppSettingsView(settings: settings, viewModel: viewModel)
-        }
-        .frame(width: 720, height: 600)
-    }
-}
-
+/// The Settings window's panes, as toolbar tabs.
+///
+/// Shown by the `Settings` scene (see `SettingsWindowView`), which only builds this while the
+/// vault is open. It used to be a fixed-size sheet on the main window, with the tabs as a
+/// segmented control.
 struct AppSettingsView: View {
     @Bindable var settings: AppSettingsStore
     @Bindable var viewModel: VaultViewModel
 
-    @State private var selectedTab: SettingsTab = .general
-
     var body: some View {
-        VStack(spacing: 0) {
-            Picker("", selection: $selectedTab) {
-                ForEach(SettingsTab.allCases) { tab in
-                    Label(tab.title, systemImage: tab.systemImage).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .accessibilityLabel("Settings category")
-            .padding(.horizontal, VaultSpacing.xl)
-            .padding(.vertical, VaultSpacing.m)
-
-            Divider()
-
-            Group {
-                switch selectedTab {
-                case .general:
-                    GeneralSettingsPane(
-                        settings: settings,
-                        sessionManager: viewModel.container.sessionManager,
-                        viewModel: viewModel
+        TabView(selection: $viewModel.settingsTab) {
+            ForEach(SettingsTab.allCases) { tab in
+                pane(for: tab)
+                    .frame(
+                        minWidth: 560, idealWidth: 720, maxWidth: 1200,
+                        minHeight: 420, idealHeight: 600, maxHeight: 1000,
+                        alignment: .top
                     )
-                case .data:
-                    DataSettingsPane(settings: settings, viewModel: viewModel)
-                case .templates:
-                    TemplateSettingsPane(viewModel: viewModel)
-                }
+                    .tabItem { Label(tab.title, systemImage: tab.systemImage) }
+                    .tag(tab)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+        .accessibilityLabel("Settings category")
+    }
+
+    @ViewBuilder
+    private func pane(for tab: SettingsTab) -> some View {
+        switch tab {
+        case .general:
+            GeneralSettingsPane(
+                settings: settings,
+                sessionManager: viewModel.container.sessionManager,
+                viewModel: viewModel
+            )
+        case .data:
+            DataSettingsPane(settings: settings, viewModel: viewModel)
+        case .templates:
+            TemplateSettingsPane(viewModel: viewModel)
         }
     }
 }
@@ -2317,6 +2286,8 @@ private struct DataSettingsPane: View {
                 }
 
                 SharingSettingsSection(viewModel: viewModel)
+
+                BackupSettingsSection(settings: settings, backup: viewModel.backup)
 
                 VaultSection("Erase everything", systemImage: "exclamationmark.triangle", tint: .red) {
                     VaultNote(
@@ -2737,29 +2708,36 @@ struct VaultHealthSheet: View {
             ForEach(Array(findings.enumerated()), id: \.element.id) { index, finding in
                 HStack(alignment: .top, spacing: 8) {
                     Button {
-                        viewModel.selectItem(id: finding.itemID)
-                        dismiss()
+                        if let itemID = finding.itemID {
+                            viewModel.selectItem(id: itemID)
+                            dismiss()
+                        } else {
+                            // The backup finding: replaces this sheet with Export Backup.
+                            viewModel.activeSheet = .export
+                        }
                     } label: {
                         findingRow(finding, showsChevron: true)
                     }
                     .buttonStyle(.plain)
-                    .help("Reveal this item in the list")
+                    .help(finding.kind.isVaultWide ? "Export an encrypted backup now" : "Reveal this item in the list")
                     .accessibilityIdentifier("health-finding-\(finding.id)")
 
-                    Button {
-                        viewModel.ignoreHealthFinding(finding)
-                        report = viewModel.vaultHealthReport()
-                    } label: {
-                        Image(systemName: "bell.slash")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 22, height: 22)
-                            .contentShape(Rectangle())
+                    if !finding.kind.isVaultWide {
+                        Button {
+                            viewModel.ignoreHealthFinding(finding)
+                            report = viewModel.vaultHealthReport()
+                        } label: {
+                            Image(systemName: "bell.slash")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(ignoreHelp(for: finding.kind))
+                        .accessibilityLabel("Ignore this finding")
+                        .accessibilityIdentifier("health-ignore-\(finding.id)")
                     }
-                    .buttonStyle(.plain)
-                    .help(ignoreHelp(for: finding.kind))
-                    .accessibilityLabel("Ignore this finding")
-                    .accessibilityIdentifier("health-ignore-\(finding.id)")
                 }
 
                 if index != findings.count - 1 {
@@ -2842,7 +2820,7 @@ struct VaultHealthSheet: View {
         switch kind {
         // An expired credential has already stopped working, so it reads as loudly as reuse.
         case .reused, .expired: .red
-        case .weak, .expiring: .orange
+        case .weak, .expiring, .backupOverdue: .orange
         case .stale: .vaultAccentStrong
         }
     }
