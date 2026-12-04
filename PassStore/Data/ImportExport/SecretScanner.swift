@@ -244,34 +244,17 @@ nonisolated enum SecretScanner {
             filesScanned += 1
 
             guard let contents = readTextFile(at: url) else { continue }
-            let relativePath = Self.relativePath(of: url, under: rootPath)
-
-            for (index, line) in contents.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
-                guard line.count >= minimumNeedleLength else { continue }
-                let haystack = String(line)
-                for needle in needles where haystack.contains(needle.value) {
-                    findings.append(
-                        SecretScanFinding(
-                            itemID: needle.itemID,
-                            itemTitle: needle.itemTitle,
-                            fieldKey: needle.fieldKey,
-                            fieldLabel: needle.fieldLabel,
-                            relativePath: relativePath,
-                            absolutePath: url.standardizedFileURL.path,
-                            line: index + 1
-                        )
-                    )
-                }
-            }
+            findings += Self.findings(
+                in: contents,
+                relativePath: Self.relativePath(of: url, under: rootPath),
+                absolutePath: url.standardizedFileURL.path,
+                needles: needles
+            )
         }
 
         return SecretScanReport(
             root: rootPath,
-            findings: findings.sorted {
-                if $0.relativePath != $1.relativePath { return $0.relativePath < $1.relativePath }
-                if $0.line != $1.line { return $0.line < $1.line }
-                return $0.itemTitle < $1.itemTitle
-            },
+            findings: Self.sorted(findings),
             filesScanned: filesScanned,
             secretsChecked: needles.count,
             wasTruncated: truncated
@@ -284,8 +267,78 @@ nonisolated enum SecretScanner {
     /// binary that happens to contain the bytes of a secret is not a leak anybody can act on.
     static func readTextFile(at url: URL) -> String? {
         guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else { return nil }
+        return textContents(of: data)
+    }
+
+    /// The text test both scans share: no NUL in the first block, valid UTF-8.
+    static func textContents(of data: Data) -> String? {
         guard !data.prefix(8_000).contains(0) else { return nil }
         return String(data: data, encoding: .utf8)
+    }
+
+    /// Scans contents handed over in memory — the staged blobs `passstore scan --staged` reads
+    /// from the git index — with exactly the rules of the folder scan: the same size cap, the
+    /// same binary test, the same line matching. Nothing touches the file system; `path` is only
+    /// a label, reported as both the relative and the absolute path.
+    ///
+    /// What to do when the vault is locked (fail open or strict) is the caller's concern.
+    static func scan(blobs: [SecretScanBlob], needles: [SecretScanNeedle]) -> SecretScanReport {
+        guard !needles.isEmpty else {
+            return SecretScanReport(root: "", findings: [], filesScanned: 0, secretsChecked: 0, wasTruncated: false)
+        }
+        var findings: [SecretScanFinding] = []
+        var filesScanned = 0
+        var truncated = false
+        for blob in blobs {
+            guard blob.data.count <= maximumFileBytes else { continue }
+            guard filesScanned < maximumFilesScanned else { truncated = true; break }
+            filesScanned += 1
+            guard let contents = textContents(of: blob.data) else { continue }
+            findings += Self.findings(in: contents, relativePath: blob.path, absolutePath: blob.path, needles: needles)
+        }
+        return SecretScanReport(
+            root: "",
+            findings: Self.sorted(findings),
+            filesScanned: filesScanned,
+            secretsChecked: needles.count,
+            wasTruncated: truncated
+        )
+    }
+
+    /// Every line of `contents` that contains one of `needles`.
+    private static func findings(
+        in contents: String,
+        relativePath: String,
+        absolutePath: String,
+        needles: [SecretScanNeedle]
+    ) -> [SecretScanFinding] {
+        var findings: [SecretScanFinding] = []
+        for (index, line) in contents.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+            guard line.count >= minimumNeedleLength else { continue }
+            let haystack = String(line)
+            for needle in needles where haystack.contains(needle.value) {
+                findings.append(
+                    SecretScanFinding(
+                        itemID: needle.itemID,
+                        itemTitle: needle.itemTitle,
+                        fieldKey: needle.fieldKey,
+                        fieldLabel: needle.fieldLabel,
+                        relativePath: relativePath,
+                        absolutePath: absolutePath,
+                        line: index + 1
+                    )
+                )
+            }
+        }
+        return findings
+    }
+
+    private static func sorted(_ findings: [SecretScanFinding]) -> [SecretScanFinding] {
+        findings.sorted {
+            if $0.relativePath != $1.relativePath { return $0.relativePath < $1.relativePath }
+            if $0.line != $1.line { return $0.line < $1.line }
+            return $0.itemTitle < $1.itemTitle
+        }
     }
 
     static func relativePath(of url: URL, under rootPath: String) -> String {
@@ -294,6 +347,13 @@ nonisolated enum SecretScanner {
         let trimmed = path.dropFirst(rootPath.count)
         return trimmed.hasPrefix("/") ? String(trimmed.dropFirst()) : String(trimmed)
     }
+}
+
+/// Contents to scan that arrived in memory rather than from a folder. `path` is a label (the
+/// path inside the repository), never opened.
+nonisolated struct SecretScanBlob: Sendable {
+    let path: String
+    let data: Data
 }
 
 /// One field of one item, flattened.
