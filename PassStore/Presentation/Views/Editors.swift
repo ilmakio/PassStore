@@ -2316,6 +2316,8 @@ private struct DataSettingsPane: View {
                     }
                 }
 
+                SharingSettingsSection(viewModel: viewModel)
+
                 VaultSection("Erase everything", systemImage: "exclamationmark.triangle", tint: .red) {
                     VaultNote(
                         text: "Deletes every secret stored on this Mac and returns PassStore to first-run setup. Useful when handing the machine on, or to start again from a backup.",

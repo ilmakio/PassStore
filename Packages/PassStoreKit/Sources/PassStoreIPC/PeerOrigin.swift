@@ -70,9 +70,15 @@ public struct SessionAnchor: Hashable, Codable, Sendable {
 /// 2. `cron` or `atrun` in the lineage is `.headless`.
 /// 3. If any path in the lineage (other than pid 1's) is unknown, or the chain does not reach launchd, the cases
 ///    above cannot be ruled out: `.undetermined`.
-/// 4. A requester with a controlling terminal is `.terminal`.
-/// 5. Without one, the nearest ancestor that is an app's main executable makes it
-///    `.application`; otherwise it is `.headless` (launchd with neither).
+/// 4. The nearest ancestor that is an app's main executable must be a *verified* app: its
+///    signature, read by pid between two start-time reads, chains to Apple or a developer
+///    team. A path that merely looks like `X.app/Contents/MacOS/X` proves nothing (anyone can
+///    create one in a cache folder), and neither does a terminal: `script` gives any
+///    background job a pty. No app, or an unverified one, is `.headless`.
+/// 5. With a controlling terminal it is `.terminal`, otherwise `.application`.
+///
+/// Consequence: a shell whose ancestry reaches launchd without a verified app (a detached
+/// tmux or screen server, a launchd job, `script` run by a cron job) is denied.
 ///
 /// The requester's own path never counts as an app: the `passstore` tool itself lives inside
 /// `PassStore.app`. Only `<name>.app/Contents/MacOS/<executable>` counts as an app, so helpers
@@ -121,7 +127,9 @@ public enum OriginClassifier {
         let nearestApp = peer.ancestors.first { ancestor in
             ancestor.executablePath.value.map(isApplicationMainExecutable) ?? false
         }
-        let appPath = nearestApp?.executablePath.value
+        guard let nearestApp, nearestApp.isVerifiedApplication, let appPath = nearestApp.executablePath.value else {
+            return .headless(OriginIndicator(pid: nearestApp?.pid ?? 1, executablePath: nearestApp?.executablePath.value))
+        }
 
         if let device = terminal.device {
             // The top-most consecutive ancestor on the same terminal (usually `login` or the
@@ -136,9 +144,6 @@ public enum OriginClassifier {
             return .terminal(SessionAnchor(kind: .terminal(device: device), pid: anchorPID, startTime: anchorStart, applicationPath: appPath))
         }
 
-        guard let nearestApp, let appPath else {
-            return .headless(OriginIndicator(pid: 1, executablePath: nil))
-        }
         return .application(SessionAnchor(kind: .application(path: appPath), pid: nearestApp.pid, startTime: nearestApp.startTime, applicationPath: appPath))
     }
 

@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import PassStoreIPC
+import PassStorePolicy
 import PassStoreRefs
 
 // MARK: - What the server hands to the app
@@ -22,21 +23,56 @@ nonisolated struct IPCRequestContext: Sendable {
     let peer: PeerDescription
     /// Sends a progress event (`awaitingApproval`, `awaitingUnlock`) ahead of the result.
     let sendEvent: @Sendable (EventKind) -> Void
+    /// Whether the tool is still there, checked without waiting. A request is served only to a
+    /// requester that is still connected after its approval.
+    var isConnected: @Sendable () -> Bool = { true }
+    /// Whether the process using the connection is still the one inspected at connect and shown
+    /// in the prompt (`PeerBinding`). Checked immediately before anything is released.
+    var checkPeerBinding: @Sendable () -> PeerBindingCheck = { .intact }
+}
+
+/// The outcome of re-verifying a connection's peer.
+nonisolated enum PeerBindingCheck: Sendable {
+    case intact
+    /// The connection or the inspected process is gone, and nobody else has used the socket:
+    /// an ordinary hang-up or exit. Nothing is answered, but it is no impersonation.
+    case peerGone
+    /// Another process (or another image of it) is using the connection. `current` describes it
+    /// when it could be read.
+    case broken(current: PeerDescription?)
 }
 
 /// Answers requests. Implemented by `VaultAccessService`, on the main actor.
 @MainActor
 protocol IPCRequestHandling: AnyObject {
     func handle(_ request: IPCRequest, context: IPCRequestContext) async -> ServerMessage
+    /// Called once `scanBegin` has arrived and before any of the upload is read: an answer here
+    /// (a denial that needs no vault, or a locked vault's fail-open reply) is sent at once and
+    /// the upload is never accepted.
+    func preflightScan(_ begin: ScanBegin, context: IPCRequestContext) -> ServerMessage?
     /// The connection went away (the tool exited, or every connection was closed on lock or
     /// sleep) while its request was being handled. The pending `handle` call must return soon.
     func cancel(_ connection: IPCConnectionID)
+    /// The connection is closed; nothing more will be asked about it.
+    func connectionFinished(_ connection: IPCConnectionID)
+    /// The process using the connection is no longer the one inspected at connect (a forked
+    /// child talking for an `exec`'d parent, an `exec` in place, an exited peer). The
+    /// connection is being closed without an answer; record it and count it as a denial.
+    /// `inspected` is the requester as shown (nil before it was described), `verb` what it had
+    /// asked for (nil before the request).
+    func peerBindingBroken(_ connection: IPCConnectionID, inspected: PeerDescription?, current: PeerDescription?, verb: AccessVerb?)
 }
 
-/// A request the server answers with an error before it reaches the handler.
+/// A request the server answers before it reaches the handler.
 nonisolated struct IPCRejection: Error {
-    let response: ErrorResponse
-    init(_ response: ErrorResponse) { self.response = response }
+    let message: ServerMessage
+    init(_ response: ErrorResponse) { message = .error(response) }
+    init(message: ServerMessage) { self.message = message }
+
+    var response: ErrorResponse {
+        if case let .error(response) = message { return response }
+        return ErrorResponse(code: .internalError, message: "Unexpected reply.")
+    }
 }
 
 // MARK: - Peer checks
@@ -48,11 +84,34 @@ nonisolated protocol IPCPeerVerifying: Sendable {
 
 /// The real check: the peer's code, read through its audit token, must satisfy `requirement`
 /// (our team and the tool's identifier, or an explicit development cdhash pin) and run as us.
+///
+/// Release builds of the app hold a team requirement to distribution signing too: a Developer
+/// ID certificate, no `get-task-allow` entitlement (a development build any same-user process
+/// could attach to and drive), and the hardened runtime. Development pins exist only in DEBUG
+/// builds (`TerminalAccessSetupResolver.live`).
 nonisolated struct CodeRequirementPeerVerifier: IPCPeerVerifying {
     let requirement: PeerCodeRequirement
+    var requiresDistributionSigning: Bool = Self.isReleaseBuild
+
+    static var isReleaseBuild: Bool {
+        #if DEBUG
+        false
+        #else
+        true
+        #endif
+    }
 
     func verify(_ token: PeerAuditToken) -> PeerRequirementResult {
-        CodeSigning.check(token, satisfies: requirement)
+        guard requiresDistributionSigning, case .teamAndIdentifier = requirement else {
+            return CodeSigning.check(token, satisfies: requirement)
+        }
+        let text = requirement.requirementText + " and " + PeerCodeRequirement.releaseDistributionClause
+        let result = CodeSigning.check(token, satisfiesRequirementText: text)
+        guard result.isSatisfied else { return result }
+        guard CodeSigning.identity(of: token).value?.isHardenedRuntime == true else {
+            return .rejected(.requirementNotSatisfied(status: errSecCSReqFailed))
+        }
+        return .satisfied
     }
 }
 
@@ -96,18 +155,32 @@ extension IPCServerError: CustomStringConvertible {
 ///   Then the requester is described (path, ancestry, terminal, working directory) from that
 ///   token.
 /// - **Per connection.** `hello` within `handshakeTimeout`, then exactly one request (a scan
-///   upload is several frames) with at most `idleTimeout` between frames, then events and one
-///   result. The connection is then closed.
-/// - **Bounds.** At most `maximumConnections` at once; more are closed on accept.
+///   upload is several frames) within `requestTimeout` and with at most `idleTimeout` between
+///   frames, then events and one result. The connection is then closed. However it is spent,
+///   no connection lives longer than `maximumLifetime`.
+/// - **Bounds.** At most `maximumConnections` at once (more are closed on accept), at most
+///   `maximumConnectionsPerSession` from one terminal or app, and at most
+///   `maximumScanBytesInFlight` of scan uploads held across all connections. A scan's policy
+///   checks that need no vault run before its upload is accepted.
 nonisolated final class IPCServer: @unchecked Sendable {
     struct Configuration: Sendable {
         var socketPath: UnixSocketPath
         var app: BuildIdentity
         var maximumConnections = 8
+        /// Open connections one session (terminal or app) may hold.
+        var maximumConnectionsPerSession = 3
         /// Time from `connect()` to a complete `hello`.
         var handshakeTimeout: TimeInterval = 10
         /// The longest gap between two frames of a request (the request itself, scan chunks).
-        var idleTimeout: TimeInterval = 10 * 60
+        var idleTimeout: TimeInterval = 30
+        /// Time from `hello` to the complete request, scan upload included.
+        var requestTimeout: TimeInterval = 60
+        /// The longest any connection stays open: the request, an unlock wait and an approval
+        /// (two minutes each), and some slack.
+        var maximumLifetime: TimeInterval = 5 * 60
+        /// Scan upload bytes (as `ScanLimits` accounts them) held at once, all connections
+        /// together.
+        var maximumScanBytesInFlight = 64 * 1024 * 1024
     }
 
     let configuration: Configuration
@@ -122,6 +195,8 @@ nonisolated final class IPCServer: @unchecked Sendable {
     private var socketInode: ino_t?
     private var connections: [IPCConnectionID: IPCConnection] = [:]
     private var nextConnectionID: UInt64 = 1
+    private var connectionsPerSession: [SessionAnchor: Int] = [:]
+    private var scanBytesInFlight = 0
 
     init(
         configuration: Configuration,
@@ -217,6 +292,22 @@ nonisolated final class IPCServer: @unchecked Sendable {
         for connection in lock.withLock({ Array(connections.values) }) {
             connection.shutDown()
         }
+        // A connection the kernel accepted before the event but that is not registered yet
+        // belongs to it too.
+        queue.async { [weak self] in self?.rejectPending() }
+    }
+
+    /// Scan upload bytes currently held, all connections together.
+    var scanBytesHeld: Int { lock.withLock { scanBytesInFlight } }
+
+    private func rejectPending() {
+        let listener = lock.withLock { self.listener }
+        guard listener >= 0 else { return }
+        while true {
+            let descriptor = accept(listener, nil, nil)
+            guard descriptor >= 0 else { return }
+            Darwin.close(descriptor)
+        }
     }
 
     // MARK: Directory and stale sockets
@@ -297,8 +388,16 @@ nonisolated final class IPCServer: @unchecked Sendable {
     // MARK: One connection
 
     private func serve(_ connection: IPCConnection) async {
-        // 1. Who is it? Nothing is read from a peer that fails this.
-        guard let token = try? PeerAuditToken.ofPeer(socket: connection.descriptor) else { return }
+        // Whatever happens below, the connection ends by `maximumLifetime`.
+        DispatchQueue.global().asyncAfter(deadline: .now() + configuration.maximumLifetime) { [weak connection] in
+            connection?.shutDown()
+        }
+
+        // 1. Who is it? Nothing is read from a peer that fails this. The token is remembered:
+        // the kernel reports whichever process used the socket last, in the image it runs now,
+        // so it is checked again at every step below (`PeerBinding`).
+        guard let binding = try? PeerBinding.capture(socket: connection.descriptor) else { return }
+        let token = binding.token
         guard verifier.verify(token).isSatisfied else {
             await connection.send(.error(ErrorResponse(
                 code: .unavailable,
@@ -315,6 +414,14 @@ nonisolated final class IPCServer: @unchecked Sendable {
             await connection.send(.error(ErrorResponse(code: .malformedRequest, message: "Expected a hello message.")))
             return
         }
+        // The hello must come from the process that was checked.
+        switch checkBinding(binding, on: connection) {
+        case .intact: break
+        case .peerGone: return
+        case let .broken(current):
+            await reportBrokenBinding(connection.id, inspected: nil, current: current, verb: nil)
+            return
+        }
         switch Handshake.respond(to: hello, app: configuration.app) {
         case let .reject(reply, error):
             await connection.send(.hello(reply))
@@ -324,35 +431,129 @@ nonisolated final class IPCServer: @unchecked Sendable {
             guard await connection.send(.hello(reply)) else { return }
         }
 
-        // 3. The request.
+        // 3. Describe the requester, and hold it to its session's share of the connections.
+        let peer = describer.describe(token)
+        let session = OriginClassifier.classify(peer).sessionAnchor
+        if let session {
+            let admitted = lock.withLock {
+                guard connectionsPerSession[session, default: 0] < configuration.maximumConnectionsPerSession else { return false }
+                connectionsPerSession[session, default: 0] += 1
+                return true
+            }
+            guard admitted else {
+                await connection.send(.error(ErrorResponse(
+                    code: .denied,
+                    message: "Too many passstore requests from this terminal are already waiting.",
+                    reason: .rateLimited
+                )))
+                return
+            }
+        }
+        var heldScanBytes = 0
+        defer {
+            lock.withLock {
+                if let session {
+                    connectionsPerSession[session, default: 1] -= 1
+                    if connectionsPerSession[session] == 0 { connectionsPerSession[session] = nil }
+                }
+                scanBytesInFlight -= heldScanBytes
+            }
+        }
+        guard let handler else { return }
+        let id = connection.id
+        let context = IPCRequestContext(
+            connection: id,
+            peer: peer,
+            sendEvent: { kind in connection.sendWithoutWaiting(.event(Event(kind: kind))) },
+            isConnected: { connection.isPeerConnected() },
+            checkPeerBinding: { [weak self] in self?.checkBinding(binding, on: connection) ?? .broken(current: nil) }
+        )
+        defer {
+            Task { @MainActor [weak handler] in handler?.connectionFinished(id) }
+        }
+
+        // 4. The request.
+        let deadline = ContinuousClock.now + .milliseconds(Int64(configuration.requestTimeout * 1000))
         let request: IPCRequest
-        switch await readRequest(from: connection) {
+        switch await readRequest(from: connection, deadline: deadline, context: context, handler: handler, heldScanBytes: &heldScanBytes) {
         case let .success(value): request = value
         case let .failure(rejection):
-            await connection.send(.error(rejection.response))
+            await connection.send(rejection.message)
             return
         }
 
-        // 4. Describe the requester, then hand the request over while watching for the tool
-        // going away.
-        let peer = describer.describe(token)
-        guard let handler else { return }
-        let id = connection.id
+        // 5. The request must come from the process that was checked and is shown in the
+        // prompt. Then hand it over while watching for the tool going away.
+        switch checkBinding(binding, on: connection) {
+        case .intact: break
+        case .peerGone: return
+        case let .broken(current):
+            await reportBrokenBinding(id, inspected: peer, current: current, verb: Self.verb(of: request))
+            return
+        }
         let watch = connection.watchForHangUp { [weak handler] in
             Task { @MainActor [weak handler] in handler?.cancel(id) }
         }
-        let context = IPCRequestContext(connection: id, peer: peer, sendEvent: { kind in
-            connection.sendWithoutWaiting(.event(Event(kind: kind)))
-        })
         let response = await handler.handle(request, context: context)
         watch.stop()
-        await connection.send(response)
+        // 6. Nothing goes out unless the same process is still the one on the connection.
+        switch checkBinding(binding, on: connection) {
+        case .intact: await connection.send(response)
+        case .peerGone: return
+        case let .broken(current):
+            await reportBrokenBinding(id, inspected: peer, current: current, verb: Self.verb(of: request))
+        }
     }
 
-    private func readRequest(from connection: IPCConnection) async -> Result<IPCRequest, IPCRejection> {
+    /// Re-reads the peer token and holds it to the captured one and to the code requirement.
+    private func checkBinding(_ binding: PeerBinding, on connection: IPCConnection) -> PeerBindingCheck {
+        switch binding.reverify(socket: connection.descriptor, requirement: verifier.verify) {
+        case .intact:
+            return .intact
+        case let .changed(current):
+            return .broken(current: describer.describe(current))
+        case .tokenUnavailable, .requirementNotSatisfied(.processGone):
+            // Disconnected, or the inspected process exited without anyone else using the
+            // socket since: nothing to answer, nothing to report.
+            return .peerGone
+        case .requirementNotSatisfied:
+            return .broken(current: nil)
+        }
+    }
+
+    private func reportBrokenBinding(_ id: IPCConnectionID, inspected: PeerDescription?, current: PeerDescription?, verb: AccessVerb?) async {
+        guard let handler else { return }
+        await handler.peerBindingBroken(id, inspected: inspected, current: current, verb: verb)
+    }
+
+    static func verb(of request: IPCRequest) -> AccessVerb {
+        switch request {
+        case .status: .status
+        case .list: .list
+        case .get: .get
+        case .copy: .copy
+        case .run: .run
+        case let .scan(begin, _): begin.mode == .staged ? .scanStaged : .scanPaths
+        }
+    }
+
+    /// What is left of `deadline`, but never more than the idle timeout.
+    private func nextFrameTimeout(_ deadline: ContinuousClock.Instant) -> TimeInterval {
+        let remaining = deadline - ContinuousClock.now
+        let seconds = Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1e18
+        return max(0, min(configuration.idleTimeout, seconds))
+    }
+
+    private func readRequest(
+        from connection: IPCConnection,
+        deadline: ContinuousClock.Instant,
+        context: IPCRequestContext,
+        handler: any IPCRequestHandling,
+        heldScanBytes: inout Int
+    ) async -> Result<IPCRequest, IPCRejection> {
         let message: ClientMessage
         do {
-            let payload = try await connection.readFrame(timeout: configuration.idleTimeout)
+            let payload = try await connection.readFrame(timeout: nextFrameTimeout(deadline))
             message = try MessageCodec.decodeClientMessage(payload)
             try MessageValidator.validate(message)
         } catch {
@@ -364,18 +565,27 @@ nonisolated final class IPCServer: @unchecked Sendable {
         case let .get(request): return .success(.get(request))
         case let .copy(request): return .success(.copy(request))
         case let .run(request): return .success(.run(request))
-        case let .scanBegin(begin): return await readScanUpload(begin, from: connection)
+        case let .scanBegin(begin):
+            if let answer = await handler.preflightScan(begin, context: context) {
+                return .failure(IPCRejection(message: answer))
+            }
+            return await readScanUpload(begin, from: connection, deadline: deadline, heldScanBytes: &heldScanBytes)
         case .hello, .scanChunk, .scanEnd, .unknown:
             return .failure(IPCRejection(ErrorResponse(code: .unsupportedRequest, message: "This PassStore does not serve that request here.")))
         }
     }
 
-    private func readScanUpload(_ begin: ScanBegin, from connection: IPCConnection) async -> Result<IPCRequest, IPCRejection> {
+    private func readScanUpload(
+        _ begin: ScanBegin,
+        from connection: IPCConnection,
+        deadline: ContinuousClock.Instant,
+        heldScanBytes: inout Int
+    ) async -> Result<IPCRequest, IPCRejection> {
         var accumulator = ScanUploadAccumulator()
         while true {
             let message: ClientMessage
             do {
-                let payload = try await connection.readFrame(timeout: configuration.idleTimeout)
+                let payload = try await connection.readFrame(timeout: nextFrameTimeout(deadline))
                 message = try MessageCodec.decodeClientMessage(payload)
                 try MessageValidator.validate(message)
             } catch {
@@ -383,6 +593,18 @@ nonisolated final class IPCServer: @unchecked Sendable {
             }
             switch message {
             case let .scanChunk(chunk):
+                let cost = ScanLimits.accountedLength(of: chunk)
+                let reserved = lock.withLock {
+                    guard scanBytesInFlight + cost <= configuration.maximumScanBytesInFlight else { return false }
+                    scanBytesInFlight += cost
+                    return true
+                }
+                guard reserved else {
+                    return .failure(IPCRejection(ErrorResponse(
+                        code: .denied, message: "PassStore is busy checking other uploads; try again shortly.", reason: .rateLimited
+                    )))
+                }
+                heldScanBytes += cost
                 do {
                     try accumulator.add(chunk)
                 } catch {

@@ -14,6 +14,14 @@ public protocol ProcessInfoSource: Sendable {
     func executablePath(pid: pid_t) -> Observed<String>
     /// Keyed by pid only.
     func workingDirectory(pid: pid_t) -> Observed<String>
+    /// Keyed by pid only: the inspector brackets it with start-time reads.
+    func codeIdentity(pid: pid_t) -> Observed<CodeIdentity>
+}
+
+extension ProcessInfoSource {
+    /// Sources that cannot look code up by pid report nothing, so no ancestor counts as a
+    /// verified app.
+    public func codeIdentity(pid: pid_t) -> Observed<CodeIdentity> { .notDetermined(.notInspected) }
 }
 
 /// Describes the process at the other end of a socket from its audit token.
@@ -117,11 +125,18 @@ public struct PeerInspector: Sendable {
                 return (ancestors, .parentExited)
             }
             let path = source.executablePath(pid: parentPID)
+            // Only an app's main executable is worth the code lookup: it decides whether the
+            // request counts as coming from that app.
+            let identity: Observed<CodeIdentity> = path.value.map(OriginClassifier.isApplicationMainExecutable) == true
+                ? source.codeIdentity(pid: parentPID)
+                : .notDetermined(.notInspected)
             guard case let .observed(second) = source.processRecord(pid: parentPID),
                   second.startTime == first.startTime
             else { return (ancestors, .parentExited) }
 
-            ancestors.append(AncestorProcess(pid: parentPID, executablePath: path, startTime: first.startTime, terminal: first.terminal))
+            ancestors.append(AncestorProcess(
+                pid: parentPID, executablePath: path, startTime: first.startTime, terminal: first.terminal, codeIdentity: identity
+            ))
             child = first
         }
     }
@@ -141,6 +156,10 @@ public struct SystemProcessInfoSource: ProcessInfoSource {
 
     public func codeIdentity(of token: PeerAuditToken) -> Observed<CodeIdentity> {
         CodeSigning.identity(of: token)
+    }
+
+    public func codeIdentity(pid: pid_t) -> Observed<CodeIdentity> {
+        CodeSigning.identity(ofPID: pid)
     }
 
     /// `proc_pidinfo(PROC_PIDTBSDINFO)`, falling back to `sysctl(KERN_PROC_PID)` when it is

@@ -420,6 +420,12 @@ enum VaultSheet: Identifiable {
     case environmentMatrix(UUID)
     /// Sending a secret into another environment, and choosing how much of it comes across.
     case copyToEnvironment
+    /// Sending items to a contact, encrypted so only they can open them.
+    case shareItems
+    /// Opening a `.pshare` file or pasted share text.
+    case openSharedSecrets
+    /// What an opened share contains and how it will be merged, before anything is written.
+    case sharedSecretsPreview
 
     var id: String {
         switch self {
@@ -441,6 +447,9 @@ enum VaultSheet: Identifiable {
         case let .envDiscovery(id): "env-discovery-\(id.uuidString)"
         case let .environmentMatrix(id): "environment-matrix-\(id.uuidString)"
         case .copyToEnvironment: "copy-to-environment"
+        case .shareItems: "share-items"
+        case .openSharedSecrets: "open-shared-secrets"
+        case .sharedSecretsPreview: "shared-secrets-preview"
         }
     }
 }

@@ -117,7 +117,7 @@ final class TerminalAccessController {
     @ObservationIgnored private let sessionManager: VaultSessionManager
     @ObservationIgnored private let itemRepository: SecretItemRepository
     @ObservationIgnored private let clipboard: ClipboardService
-    @ObservationIgnored private let monitor = SystemSessionMonitor()
+    @ObservationIgnored private let monitor: SystemSessionMonitor
     @ObservationIgnored private let makeSetup: () -> Result<TerminalAccessSetup, TerminalAccessUnavailable>
     @ObservationIgnored private let makePresenter: () -> any ApprovalPresenting
     @ObservationIgnored private let makeAuthenticator: () -> any ApprovalAuthenticating
@@ -132,8 +132,10 @@ final class TerminalAccessController {
         makeSetup: @escaping () -> Result<TerminalAccessSetup, TerminalAccessUnavailable> = TerminalAccessSetupResolver.live,
         makePresenter: @escaping @MainActor () -> any ApprovalPresenting = { ApprovalPanelPresenter() },
         makeAuthenticator: @escaping @MainActor () -> any ApprovalAuthenticating = { LocalAuthenticationApprovalAuthenticator() },
-        describer: any IPCPeerDescribing = PeerInspector()
+        describer: any IPCPeerDescribing = PeerInspector(),
+        readSessionState: @escaping () -> SystemSessionState = SystemSessionMonitor.currentSessionState
     ) {
+        self.monitor = SystemSessionMonitor(readState: readSessionState)
         self.settings = settings
         self.sessionManager = sessionManager
         self.itemRepository = itemRepository

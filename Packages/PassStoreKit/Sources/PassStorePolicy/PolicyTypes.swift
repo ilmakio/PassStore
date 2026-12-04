@@ -30,6 +30,8 @@ public enum WindowKind: String, Hashable, Codable, CaseIterable, Sendable {
     case run
     /// `list` and completions.
     case metadata
+    /// Kept so access-log entries and settings from earlier builds decode. The engine never
+    /// opens one: staged scans are approved per request.
     case stagedScan
     /// SSH authentication and SSHSIG signatures.
     case sshSign

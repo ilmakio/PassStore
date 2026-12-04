@@ -18,15 +18,23 @@ struct SystemSessionState: Equatable, Sendable {
 /// 1. **Locked vault.** The policy is asked about the request as far as it can be known without
 ///    the vault (who is asking, from where, how often). Remote, headless and rate-limited
 ///    requests are denied here. `scan --staged` fails open at once (D10: the tool decides,
-///    with `--strict`, whether that fails the commit). Anything else waits for the person to
-///    unlock PassStore themselves (an `awaitingUnlock` event, and the panel saying so); the
-///    vault is never unlocked implicitly. No unlock within the timeout is `lockedTimeout`.
-/// 2. **Resolution.** References are resolved against the vault's metadata. A reference that
-///    does not resolve is reported only to a requester the policy would have let ask.
-/// 3. **Policy.** Denied, covered by a window, or a prompt. A prompt (`awaitingApproval`) is
-///    approved only with Touch ID, an Apple Watch, or, under D3, the login password.
-/// 4. **Values** are read only now, from the vault as it is after the approval, into wipeable
-///    buffers. A one-time-code field yields the current code, never its seed.
+///    with `--strict`, whether that fails the commit); for a scan this happens before its
+///    upload is accepted (`preflightScan`). Anything else waits for the person to unlock
+///    PassStore themselves (an `awaitingUnlock` event, and the panel saying so); the vault is
+///    never unlocked implicitly. No unlock within the timeout is `lockedTimeout`.
+/// 2. **Resolution** against the vault's metadata. Whether a reference resolves is never told
+///    to a requester before an approval: a reference that does not resolve gets the same prompt
+///    flow, showing the reference exactly as typed, and its error (not found, ambiguous with
+///    candidates, defined twice) is the answer to an approved prompt.
+/// 3. **Policy.** Denied, covered by a window, or a prompt (`awaitingApproval`) for this one
+///    requester, approved only with Touch ID, an Apple Watch, or, under D3, the login password.
+/// 4. **After an approval**, the request is served only if nothing happened in between: no
+///    lock, sleep, screen lock or session switch, the requester still connected, the vault
+///    still unlocked.
+/// 5. **Values** are read only now, from the vault as it is, into wipeable buffers. A
+///    one-time-code field yields the current code, never its seed. A scan runs off the main
+///    actor on a snapshot of the secrets, bounded and cancellable, and reports where a line
+///    matched a stored secret, never which one.
 ///
 /// Every outcome is recorded as an `AccessLogEntry` (IDs, field keys, the requester, argv as
 /// a digest; never a value).
@@ -36,6 +44,8 @@ final class VaultAccessService: IPCRequestHandling {
     /// Runs after an approval: an approved prompt counts as activity for auto-lock, IPC traffic
     /// alone does not (§3.2).
     var onApprovedInteraction: () -> Void = {}
+    /// Lines × secrets one scan may compare: a few seconds of work off the main actor.
+    var scanWorkLimit = 20_000_000
 
     private let vault: any VaultAccessReading
     private var policy: PolicyEngine
@@ -46,8 +56,13 @@ final class VaultAccessService: IPCRequestHandling {
     private let clock: any PolicyClock
     private let formatter: PeerDescriptionFormatter
 
-    /// Connections whose requester went away before their request reached a wait.
+    /// Connections whose requester went away. Cleared when the server says the connection is
+    /// finished.
     private var cancelledConnections: Set<IPCConnectionID> = []
+    /// Bumped by every lock, sleep, screen lock, session switch and quit. A request approved
+    /// before one and served after it would outlive the event.
+    private var eventGeneration: UInt64 = 0
+    private var runningScans: [IPCConnectionID: Task<ScanOutcome, Never>] = [:]
 
     init(
         vault: any VaultAccessReading,
@@ -84,10 +99,12 @@ final class VaultAccessService: IPCRequestHandling {
 
     // MARK: - Events
 
-    /// Ends every window and voids every prompt and unlock wait.
+    /// Ends every window, voids every prompt and unlock wait, and stops every scan.
     func handle(_ event: PolicyEvent) {
+        eventGeneration &+= 1
         policy.handle(event)
         approvals.expireAll()
+        for task in runningScans.values { task.cancel() }
     }
 
     func vaultDidUnlock() {
@@ -97,26 +114,93 @@ final class VaultAccessService: IPCRequestHandling {
     /// Live windows, for Settings.
     func activeWindows() -> [ApprovalWindow] { policy.activeWindows() }
 
+    /// Scans running off the main actor.
+    var runningScanCount: Int { runningScans.count }
+
     func cancel(_ connection: IPCConnectionID) {
         // Recorded even before `handle` has started for this connection: the hang-up can
-        // reach the main actor first. Connection IDs are never reused.
+        // reach the main actor first.
         cancelledConnections.insert(connection)
         approvals.cancel(connection)
+        runningScans[connection]?.cancel()
+    }
+
+    func connectionFinished(_ connection: IPCConnectionID) {
+        cancelledConnections.remove(connection)
+        brokenBindings.remove(connection)
+    }
+
+    /// Connections caught with another process talking than the one inspected.
+    private var brokenBindings: Set<IPCConnectionID> = []
+
+    /// Another process is using the connection than the one inspected at connect: whatever it
+    /// asked is cancelled, it counts as a denial for the session it was attributed to (and for
+    /// the impostor's own, when it has one), and it is logged. Once per connection.
+    func peerBindingBroken(_ connection: IPCConnectionID, inspected: PeerDescription?, current: PeerDescription?, verb: AccessVerb?) {
+        guard brokenBindings.insert(connection).inserted else { return }
+        cancelledConnections.insert(connection)
+        approvals.cancel(connection)
+        runningScans[connection]?.cancel()
+        let sessions = [inspected, current].compactMap { $0 }
+        var counted: Set<SessionAnchor> = []
+        for peer in sessions {
+            guard let session = OriginClassifier.classify(peer).sessionAnchor, counted.insert(session).inserted else { continue }
+            policy.recordRefusal(from: peer)
+        }
+        guard let requester = current ?? inspected else { return }
+        auditLog.record(AccessLogEntry(
+            time: clock.now(), verb: verb ?? AccessVerb(rawValue: "handshake"), outcome: .denied, reason: Self.peerChangedReason,
+            targets: AccessLogEntry.Targets(), requester: AccessLogEntry.Requester(requester)
+        ))
+    }
+
+    /// The access-log reason for a connection whose peer changed.
+    static let peerChangedReason = "peerChanged"
+
+    /// Immediately before anything is released: the process on the connection must still be the
+    /// one inspected and shown.
+    private func peerIsStillTheRequester(_ context: IPCRequestContext, verb: AccessVerb) -> Bool {
+        guard !brokenBindings.contains(context.connection) else { return false }
+        switch context.checkPeerBinding() {
+        case .intact:
+            return true
+        case .peerGone:
+            return false
+        case let .broken(current):
+            peerBindingBroken(context.connection, inspected: context.peer, current: current, verb: verb)
+            return false
+        }
     }
 
     // MARK: - Handling
 
-    func handle(_ request: IPCRequest, context: IPCRequestContext) async -> ServerMessage {
-        let connection = context.connection
-        defer { cancelledConnections.remove(connection) }
-        let peer = context.peer
+    func preflightScan(_ begin: ScanBegin, context: IPCRequestContext) -> ServerMessage? {
+        let placeholder = Self.lockedPlaceholder(for: .scan(begin, []))
+        let decision = policy.evaluate(placeholder, from: context.peer, environment: environment())
+        switch decision {
+        case .deny:
+            auditLog.record(lockedEntry(placeholder, peer: context.peer, decision: decision))
+            return .error(Self.errorResponse(for: decision))
+        case .failOpen:
+            auditLog.record(lockedEntry(placeholder, peer: context.peer, decision: decision))
+            return Self.stagedScanSkipped
+        case let .needsApproval(prompt):
+            _ = policy.resolve(prompt, outcome: .cancelled)
+            return nil
+        case .allow, .needsUnlock:
+            return nil
+        }
+    }
 
+    func handle(_ request: IPCRequest, context: IPCRequestContext) async -> ServerMessage {
+        let peer = context.peer
         if case .status = request {
             let decision = policy.evaluate(.status, from: peer, environment: environment())
             auditLog.record(AccessLogEntry(time: clock.now(), request: .status, peer: peer, decision: decision))
             guard case .allow = decision else { return .error(Self.errorResponse(for: decision)) }
             return .status(StatusResult(isLocked: !vault.isUnlocked))
         }
+        guard !cancelledConnections.contains(context.connection) else { return Self.cancelledResponse }
 
         if !vault.isUnlocked {
             if let response = await waitWhileLocked(request, context: context) { return response }
@@ -134,9 +218,7 @@ final class VaultAccessService: IPCRequestHandling {
         switch decision {
         case .deny, .failOpen:
             auditLog.record(lockedEntry(placeholder, peer: peer, decision: decision))
-            if case .failOpen = decision {
-                return .error(ErrorResponse(code: .lockedTimeout, message: "PassStore is locked; the staged files were not checked."))
-            }
+            if case .failOpen = decision { return Self.stagedScanSkipped }
             return .error(Self.errorResponse(for: decision))
         case let .needsApproval(prompt):
             // The real prompt is built once the vault can say what the request is about.
@@ -146,6 +228,7 @@ final class VaultAccessService: IPCRequestHandling {
         }
 
         guard !cancelledConnections.contains(context.connection) else { return Self.cancelledResponse }
+        let generation = eventGeneration
         context.sendEvent(.awaitingUnlock)
         let model = UnlockRequestModel(id: context.connection, summary: Self.summary(of: request), requester: formatter.present(peer))
         let result = await approvals.waitForUnlock(model)
@@ -154,10 +237,10 @@ final class VaultAccessService: IPCRequestHandling {
         let response: ServerMessage
         switch result {
         case .unlocked:
-            if vault.isUnlocked { return nil }
-            outcome = .lockedTimeout
-            reason = nil
-            response = .error(ErrorResponse(code: .lockedTimeout, message: "PassStore was locked again before the request could be answered."))
+            if vault.isUnlocked, generation == eventGeneration, isStillWanted(context) { return nil }
+            outcome = .cancelled
+            reason = "expired"
+            response = Self.cancelledResponse
         case .timedOut:
             outcome = .lockedTimeout
             reason = "timeout"
@@ -184,18 +267,18 @@ final class VaultAccessService: IPCRequestHandling {
         return entry
     }
 
-    /// What the policy can be told about a request without the vault. Item names are unknown,
-    /// so a value request names no item.
+    /// What the policy can be told about a request without resolving it. Item names are
+    /// unknown, so a value request names the reference exactly as it was typed.
     static func lockedPlaceholder(for request: IPCRequest) -> AccessRequest {
         switch request {
         case .status:
             return .status
         case let .list(list):
             return .list(listFilter(list))
-        case .get:
-            return .get(ValueAccess(target: ItemFieldReference(itemID: Self.unknownItem), itemTitle: "", fieldLabel: ""))
-        case .copy:
-            return .copy(ValueAccess(target: ItemFieldReference(itemID: Self.unknownItem), itemTitle: "", fieldLabel: ""))
+        case let .get(value):
+            return .get(unresolvedAccess(value.reference))
+        case let .copy(value):
+            return .copy(unresolvedAccess(value.reference))
         case let .run(run):
             return .run(RunAccess(
                 executablePath: run.executablePath,
@@ -210,6 +293,21 @@ final class VaultAccessService: IPCRequestHandling {
             }
             return .scanPaths
         }
+    }
+
+    /// A value request before resolution: the reference as typed stands in for the item, and
+    /// the item ID is the nil UUID.
+    private static func unresolvedAccess(_ wire: WireReference) -> ValueAccess {
+        var withoutField = wire
+        withoutField.field = nil
+        let reference = cappedText(literal(withoutField), limit: 200)
+        let field = wire.field.map { cappedText($0, limit: 100) } ?? "its sensitive field"
+        return ValueAccess(target: ItemFieldReference(itemID: unknownItem), itemTitle: reference, fieldLabel: field)
+    }
+
+    /// A reference as the requester wrote it.
+    static func literal(_ wire: WireReference) -> String {
+        (try? wire.itemReference())?.description ?? "an item"
     }
 
     private static func lockedTargets(_ placeholder: AccessRequest) -> AccessLogEntry.Targets {
@@ -245,20 +343,25 @@ final class VaultAccessService: IPCRequestHandling {
         case let .success(value):
             resolved = value
         case let .failure(rejection):
-            let error = rejection.response
-            // A reference that does not resolve is reported only to a requester that could
-            // have asked; anyone else learns nothing about what the vault holds.
-            let decision = policy.evaluate(Self.lockedPlaceholder(for: request), from: peer, environment: environment())
+            // Whether a reference matches anything is itself vault content: the answer goes
+            // only to a requester whose prompt was approved.
+            let placeholder = Self.lockedPlaceholder(for: request)
+            let decision = policy.evaluate(placeholder, from: peer, environment: environment())
             switch decision {
-            case .deny:
-                auditLog.record(lockedEntry(Self.lockedPlaceholder(for: request), peer: peer, decision: decision))
+            case .deny, .failOpen, .needsUnlock:
+                auditLog.record(lockedEntry(placeholder, peer: peer, decision: decision))
                 return .error(Self.errorResponse(for: decision))
+            case .allow:
+                auditLog.record(lockedEntry(placeholder, peer: peer, decision: decision))
+                return rejection.message
             case let .needsApproval(prompt):
-                _ = policy.resolve(prompt, outcome: .cancelled)
-            default:
-                break
+                let lines = Self.requestedLines(request) + ["PassStore says whether this matches anything only if you allow it."]
+                switch await approve(prompt, request: placeholder, logTargets: Self.lockedTargets(placeholder),
+                                     context: context, extraLines: lines, allowsWindow: false) {
+                case .granted: return rejection.message
+                case let .finished(response): return response
+                }
             }
-            return .error(error)
         }
 
         let accessRequest = resolved.request
@@ -266,36 +369,76 @@ final class VaultAccessService: IPCRequestHandling {
         switch decision {
         case .allow:
             auditLog.record(AccessLogEntry(time: clock.now(), request: accessRequest, peer: peer, decision: decision))
-            return serve(resolved, catalog: VaultAccessCatalog(vault: vault))
+            return await serve(resolved, context: context, generation: eventGeneration)
         case .deny, .failOpen, .needsUnlock:
             auditLog.record(AccessLogEntry(time: clock.now(), request: accessRequest, peer: peer, decision: decision))
             return .error(Self.errorResponse(for: decision))
         case let .needsApproval(prompt):
-            guard !cancelledConnections.contains(context.connection) else {
-                _ = policy.resolve(prompt, outcome: .cancelled)
-                return Self.cancelledResponse
-            }
-            context.sendEvent(.awaitingApproval)
-            guard let resolution = await approvals.requestApproval(prompt, for: context.connection) else {
-                _ = policy.resolve(prompt, outcome: .cancelled)
-                auditLog.record(AccessLogEntry(
-                    time: clock.now(), verb: accessRequest.verb, outcome: .rateLimited, reason: "queueFull",
-                    targets: AccessLogEntry.Targets(accessRequest), requester: AccessLogEntry.Requester(peer)
-                ))
-                return .error(ErrorResponse(code: .denied, message: "Too many requests are waiting in PassStore.", reason: .rateLimited))
-            }
-            auditLog.record(AccessLogEntry(time: clock.now(), request: accessRequest, peer: peer, prompt: prompt, resolution: resolution))
-            switch resolution {
-            case .granted:
-                onApprovedInteraction()
-                guard vault.isUnlocked else {
-                    return .error(ErrorResponse(code: .lockedTimeout, message: "PassStore locked before the value could be read."))
-                }
-                return serve(resolved, catalog: VaultAccessCatalog(vault: vault))
-            case let .refused(reason):
-                return .error(Self.refusalResponse(reason))
+            switch await approve(prompt, request: accessRequest, logTargets: AccessLogEntry.Targets(accessRequest),
+                                 context: context, extraLines: Self.extraLines(for: resolved), allowsWindow: true) {
+            case .granted: return await serve(resolved, context: context, generation: eventGeneration)
+            case let .finished(response): return response
             }
         }
+    }
+
+    private enum ApprovalStep {
+        case granted
+        case finished(ServerMessage)
+    }
+
+    /// Shows `prompt` to the person for this requester alone and waits. Granted only if, once
+    /// approved, nothing happened in between (`isStillWanted`, no system event).
+    private func approve(
+        _ prompt: ApprovalPrompt,
+        request: AccessRequest,
+        logTargets: AccessLogEntry.Targets,
+        context: IPCRequestContext,
+        extraLines: [String],
+        allowsWindow: Bool
+    ) async -> ApprovalStep {
+        let peer = context.peer
+        func record(_ resolution: ApprovalResolution) {
+            var entry = AccessLogEntry(time: clock.now(), request: request, peer: peer, prompt: prompt, resolution: resolution)
+            entry.targets = logTargets
+            auditLog.record(entry)
+        }
+        guard !cancelledConnections.contains(context.connection) else {
+            // Gone before the prompt: counted like a denial.
+            _ = policy.resolve(prompt, outcome: .denied)
+            record(.refused(.cancelled))
+            return .finished(Self.cancelledResponse)
+        }
+        let generation = eventGeneration
+        context.sendEvent(.awaitingApproval)
+        guard let resolution = await approvals.requestApproval(
+            prompt, for: context.connection, extraLines: extraLines, allowsWindow: allowsWindow
+        ) else {
+            _ = policy.resolve(prompt, outcome: .cancelled)
+            var entry = AccessLogEntry(time: clock.now(), verb: request.verb, outcome: .rateLimited, reason: "queueFull",
+                                       targets: logTargets, requester: AccessLogEntry.Requester(peer))
+            entry.targets = logTargets
+            auditLog.record(entry)
+            return .finished(.error(ErrorResponse(code: .denied, message: "Too many requests are waiting in PassStore.", reason: .rateLimited)))
+        }
+        switch resolution {
+        case .granted:
+            guard generation == eventGeneration, isStillWanted(context) else {
+                record(.refused(.expired))
+                return .finished(Self.cancelledResponse)
+            }
+            record(resolution)
+            onApprovedInteraction()
+            return .granted
+        case let .refused(reason):
+            record(resolution)
+            return .finished(.error(Self.refusalResponse(reason)))
+        }
+    }
+
+    /// The vault is open and the requester is still there and still waiting.
+    private func isStillWanted(_ context: IPCRequestContext) -> Bool {
+        vault.isUnlocked && !cancelledConnections.contains(context.connection) && context.isConnected()
     }
 
     private func resolve(_ request: IPCRequest, in catalog: VaultAccessCatalog) -> Result<Resolved, IPCRejection> {
@@ -426,7 +569,9 @@ final class VaultAccessService: IPCRequestHandling {
 
     // MARK: Serving
 
-    private func serve(_ resolved: Resolved, catalog: VaultAccessCatalog) -> ServerMessage {
+    private func serve(_ resolved: Resolved, context: IPCRequestContext, generation: UInt64) async -> ServerMessage {
+        guard peerIsStillTheRequester(context, verb: resolved.request.verb) else { return Self.cancelledResponse }
+        let catalog = VaultAccessCatalog(vault: vault)
         switch resolved {
         case let .list(filter, workspace, environment):
             let items = catalog.resolver.candidates(
@@ -468,25 +613,105 @@ final class VaultAccessService: IPCRequestHandling {
             }
             return .run(RunResult(variables: values.sorted { $0.name < $1.name }))
 
-        case let .scan(_, blobs):
-            let candidates = catalog.resolver.items.filter { !$0.isTrashed }.flatMap { item -> [SecretScanCandidate] in
-                guard let entity = catalog.entity(item.id) else { return [] }
-                return entity.fields.map {
-                    SecretScanCandidate(
-                        itemID: item.id, itemTitle: item.title, fieldKey: $0.fieldKey,
-                        fieldLabel: $0.labelSnapshot, value: $0.plainValue, isSensitive: $0.isSensitive
-                    )
-                }
-            }
-            let report = SecretScanner.scan(
-                blobs: blobs.map { SecretScanBlob(path: $0.path, data: $0.data) },
-                needles: SecretScanner.needles(from: candidates)
-            )
-            return .scan(ScanResult(findings: report.findings.map {
-                ScanFinding(path: $0.relativePath, line: $0.line, itemID: $0.itemID, itemTitle: $0.itemTitle,
-                            fieldKey: $0.fieldKey, fieldLabel: $0.fieldLabel)
-            }))
+        case let .scan(request, blobs):
+            return await scan(blobs, verb: request.verb, catalog: catalog, context: context, generation: generation)
         }
+    }
+
+    enum ScanOutcome: Sendable {
+        case findings([SecretScanFinding])
+        case tooMuchWork
+        case cancelled
+    }
+
+    /// Where a line in the upload matched a stored secret. Never which secret: the item ID is
+    /// the nil UUID, the title a generic phrase, the field empty. A pre-commit hook needs the
+    /// file and line to act; naming the secret would let one approved upload of guesses learn
+    /// which guess is which item's value.
+    static let redactedFindingTitle = "a secret stored in PassStore"
+
+    private func scan(_ blobs: [ScanBlob], verb: AccessVerb, catalog: VaultAccessCatalog, context: IPCRequestContext, generation: UInt64) async -> ServerMessage {
+        // The secrets as they are now, taken on the main actor; the work happens elsewhere.
+        let candidates = catalog.resolver.items.filter { !$0.isTrashed }.flatMap { item -> [SecretScanCandidate] in
+            guard let entity = catalog.entity(item.id) else { return [] }
+            return entity.fields.map {
+                SecretScanCandidate(
+                    itemID: item.id, itemTitle: item.title, fieldKey: $0.fieldKey,
+                    fieldLabel: $0.labelSnapshot, value: $0.plainValue, isSensitive: $0.isSensitive
+                )
+            }
+        }
+        let needles = SecretScanner.needles(from: candidates)
+        let inputs = blobs.map { SecretScanBlob(path: $0.path, data: $0.data) }
+        let limit = scanWorkLimit
+        let task = Task.detached(priority: .userInitiated) { () -> ScanOutcome in
+            let lines = inputs.reduce(0) { $0 + SecretScanner.lineCount(of: $1.data) }
+            guard lines.multipliedReportingOverflow(by: max(1, needles.count)).partialValue <= limit,
+                  !lines.multipliedReportingOverflow(by: max(1, needles.count)).overflow
+            else { return .tooMuchWork }
+            let report = SecretScanner.scan(blobs: inputs, needles: needles, isCancelled: { Task.isCancelled })
+            return Task.isCancelled ? .cancelled : .findings(report.findings)
+        }
+        runningScans[context.connection] = task
+        if cancelledConnections.contains(context.connection) || generation != eventGeneration { task.cancel() }
+        let outcome = await task.value
+        runningScans[context.connection] = nil
+
+        guard generation == eventGeneration, isStillWanted(context),
+              peerIsStillTheRequester(context, verb: verb)
+        else { return Self.cancelledResponse }
+        switch outcome {
+        case .cancelled:
+            return Self.cancelledResponse
+        case .tooMuchWork:
+            return .error(ErrorResponse(code: .malformedRequest, message: "Too much to check in one go; check fewer or smaller files."))
+        case let .findings(findings):
+            var seen: Set<String> = []
+            var result: [ScanFinding] = []
+            for finding in findings where seen.insert("\(finding.line)|\(finding.relativePath)").inserted {
+                result.append(ScanFinding(
+                    path: finding.relativePath, line: finding.line, itemID: Self.unknownItem,
+                    itemTitle: Self.redactedFindingTitle, fieldKey: "", fieldLabel: ""
+                ))
+            }
+            return .scan(ScanResult(findings: result))
+        }
+    }
+
+    /// What the prompt adds for a resolved request.
+    private static func extraLines(for resolved: Resolved) -> [String] {
+        guard case let .scan(_, blobs) = resolved else { return [] }
+        let bytes = blobs.reduce(0) { $0 + $1.data.count }
+        let size = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+        return ["\(blobs.count) file\(blobs.count == 1 ? "" : "s"), \(size), checked against every stored secret"]
+    }
+
+    /// The references a request named, as typed, for a prompt about a request that did not
+    /// resolve.
+    private static func requestedLines(_ request: IPCRequest) -> [String] {
+        switch request {
+        case let .get(value), let .copy(value):
+            return ["Requested: " + cappedText(literal(value.reference), limit: 300)]
+        case let .run(run):
+            var lines: [String] = []
+            if run.workspace != nil || run.noWorkspace == true || run.environment != nil {
+                let workspace = run.noWorkspace == true ? "-" : run.workspace ?? "any workspace"
+                lines.append("Requested: .env items in " + cappedText(workspace, limit: 100) + " · " + cappedText(run.environment ?? "any environment", limit: 100))
+            }
+            for title in (run.items ?? []).prefix(20) {
+                lines.append("Requested item: " + cappedText(title, limit: 200))
+            }
+            for variable in (run.variables ?? []).prefix(20) {
+                lines.append("Requested: " + cappedText(variable.name, limit: 100) + "=" + cappedText(literal(variable.reference), limit: 200))
+            }
+            return lines
+        default:
+            return []
+        }
+    }
+
+    static func cappedText(_ text: String, limit: Int) -> String {
+        text.count > limit ? String(text.prefix(limit - 1)) + "…" : text
     }
 
     /// The field's value now, or the current code for a one-time-code field (the app's copy
@@ -538,21 +763,31 @@ final class VaultAccessService: IPCRequestHandling {
         switch request {
         case .status: return "status"
         case .list: return "list item names"
-        case let .get(value): return "get \(describe(value.reference))"
-        case let .copy(value): return "copy \(describe(value.reference))"
+        case let .get(value): return cappedText("get \(describe(value.reference))", limit: maximumSummaryLength)
+        case let .copy(value): return cappedText("copy \(describe(value.reference))", limit: maximumSummaryLength)
         case let .run(run):
-            let program = (run.executablePath as NSString).lastPathComponent
-            return "run \(([program] + run.arguments.dropFirst()).joined(separator: " "))"
+            let words = [ApprovalText.visible(run.executablePath)] + run.arguments.dropFirst().prefix(50).map(ApprovalText.visible)
+            let more = run.arguments.count > 51 ? " …" : ""
+            return cappedText("run " + words.joined(separator: " ") + more, limit: maximumSummaryLength)
         case let .scan(begin, blobs):
-            if begin.mode == .staged, let repository = begin.repositoryPath { return "check the staged files of \(repository)" }
+            if begin.mode == .staged, let repository = begin.repositoryPath {
+                return cappedText("check the staged files of \(ApprovalText.visible(repository))", limit: maximumSummaryLength)
+            }
             return "check \(blobs.count) files"
         }
     }
 
+    /// The unlock panel shows the request's own words; this bounds them.
+    static let maximumSummaryLength = 300
+
     /// Stands in for the item of a value request while the vault is locked.
-    private static let unknownItem = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
+    static let unknownItem = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
 
     private static let vanished = ErrorResponse(code: .notFound, message: "The item or field is gone, or holds no readable one-time code.")
+
+    private static let stagedScanSkipped = ServerMessage.error(ErrorResponse(
+        code: .lockedTimeout, message: "PassStore is locked; the staged files were not checked."
+    ))
 
     private static let cancelledResponse = ErrorResponse(
         code: .denied,

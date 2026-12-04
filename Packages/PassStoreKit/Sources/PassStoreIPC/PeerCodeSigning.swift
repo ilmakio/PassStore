@@ -49,6 +49,13 @@ public enum PeerCodeRequirement: Hashable, Sendable {
         }
     }
 
+    /// Added to the team requirement by release builds of the app: the peer must be signed with
+    /// a Developer ID Application certificate (not a development certificate) and must not
+    /// carry `get-task-allow`, which lets any same-user process attach to it and drive it.
+    public static let releaseDistributionClause =
+        "certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+        + " and !(entitlement[\"com.apple.security.get-task-allow\"] exists)"
+
     public var isDevelopment: Bool {
         if case .developmentCDHash = self { return true }
         return false
@@ -154,9 +161,20 @@ public enum CodeSigning {
         satisfies requirement: PeerCodeRequirement,
         expectedUID: uid_t = getuid()
     ) -> PeerRequirementResult {
+        check(token, satisfiesRequirementText: requirement.requirementText, expectedUID: expectedUID)
+    }
+
+    /// Like `check(_:satisfies:expectedUID:)`, for a requirement written out in the code
+    /// requirement language (for example a team requirement plus
+    /// `PeerCodeRequirement.releaseDistributionClause`).
+    public static func check(
+        _ token: PeerAuditToken,
+        satisfiesRequirementText text: String,
+        expectedUID: uid_t = getuid()
+    ) -> PeerRequirementResult {
         guard token.euid == expectedUID else { return .rejected(.wrongUser(euid: token.euid)) }
         var compiled: SecRequirement?
-        let compileStatus = SecRequirementCreateWithString(requirement.requirementText as CFString, [], &compiled)
+        let compileStatus = SecRequirementCreateWithString(text as CFString, [], &compiled)
         guard compileStatus == errSecSuccess, let compiled else { return .rejected(.invalidRequirement(status: compileStatus)) }
         let code: SecCode
         switch guest(for: token) {
@@ -177,6 +195,18 @@ public enum CodeSigning {
         case let .failure(error):
             .notDetermined(processGoneStatuses.contains(error.status) ? .processExited : .securityError(status: error.status))
         }
+    }
+
+    /// The signing identity of whatever process holds `pid` now. Keyed by pid only: callers
+    /// bracket it with start-time reads (`PeerInspector` does, for app ancestors).
+    public static func identity(ofPID pid: pid_t) -> Observed<CodeIdentity> {
+        var code: SecCode?
+        let attributes = [kSecGuestAttributePid: NSNumber(value: pid)] as CFDictionary
+        let status = SecCodeCopyGuestWithAttributes(nil, attributes, [], &code)
+        guard status == errSecSuccess, let code else {
+            return .notDetermined(processGoneStatuses.contains(status) ? .processExited : .securityError(status: status))
+        }
+        return identity(of: code)
     }
 
     /// This process's own signing identity.

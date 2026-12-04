@@ -198,11 +198,22 @@ struct VaultAccessServiceTests {
         #expect(expected.count == 6 && expected.allSatisfy(\.isNumber))
     }
 
-    @Test func anAmbiguousReferenceListsItsCandidates() async throws {
+    /// Whether a reference matches anything, and which IDs it matches, is vault content: it is
+    /// the answer to an approved prompt, never given before one.
+    @Test func anAmbiguousReferenceListsItsCandidatesOnlyAfterApproval() async throws {
         let fixture = try Fixture()
+        fixture.presenter.autoAnswer = .deny
+        let denied = await fixture.handle(Self.get("Shared", environment: nil))
+        guard case let .error(refusal) = denied else {
+            Issue.record("expected a denial, got \(denied)")
+            return
+        }
+        #expect(refusal.code == .denied)
+        #expect(refusal.candidates.isEmpty)
+        #expect(fixture.events == [.awaitingApproval])
 
+        fixture.presenter.autoAnswer = .allowOnce
         let response = await fixture.handle(Self.get("Shared", environment: nil))
-
         guard case let .error(error) = response else {
             Issue.record("expected an error, got \(response)")
             return
@@ -211,17 +222,45 @@ struct VaultAccessServiceTests {
         #expect(error.exitCode == .ambiguous)
         #expect(error.candidates.count == 2)
         #expect(error.candidates.allSatisfy { $0.hasPrefix("ps://id/") })
-        #expect(fixture.presenter.shownCount == 0)
     }
 
-    @Test func anUnknownItemIsNotFound() async throws {
+    @Test func anUnknownItemIsNotFoundOnlyAfterApproval() async throws {
         let fixture = try Fixture()
-        let response = await fixture.handle(Self.get("Nope"))
-        guard case let .error(error) = response else {
-            Issue.record("expected an error, got \(response)")
+        let task = Task { await fixture.handle(Self.get("Nope", field: "token")) }
+        #expect(await eventually { fixture.presenter.currentApproval != nil })
+        // The prompt shows the reference as typed, and offers no window.
+        let model = try #require(fixture.presenter.currentApproval)
+        #expect(model.prompt.headline == "Give “token” of “ps://api/Prod/Nope” to the requester?")
+        #expect(model.extraLines.first == "Requested: ps://api/Prod/Nope/token")
+        #expect(model.windowOffer == nil)
+        #expect(fixture.events == [.awaitingApproval])
+
+        model.choose(.allowOnce)
+        guard case let .error(error) = await task.value else {
+            Issue.record("expected an error")
             return
         }
         #expect(error.code == .notFound)
+    }
+
+    /// Hanging up on a prompt counts like a denial: three in a minute block the terminal, so a
+    /// prober cannot keep asking and leaving.
+    @Test func hangingUpOnPromptsCountsTowardTheDenialBudget() async throws {
+        let fixture = try Fixture()
+        for _ in 0..<3 {
+            let context = fixture.context()
+            let task = Task { await fixture.service.handle(Self.get("Nope"), context: context) }
+            #expect(await eventually { fixture.presenter.currentApproval != nil })
+            fixture.service.cancel(context.connection)
+            _ = await task.value
+        }
+        let shown = fixture.presenter.shownCount
+        guard case let .error(error) = await fixture.handle(Self.get("Stripe", field: "apiKey")) else {
+            Issue.record("expected a denial")
+            return
+        }
+        #expect(error.reason == .rateLimited)
+        #expect(fixture.presenter.shownCount == shown)
     }
 
     /// A requester the policy would turn away learns nothing about what the vault holds, not
@@ -452,19 +491,55 @@ struct VaultAccessServiceTests {
         #expect(error.reason?.rawValue == "timeout")
     }
 
-    @Test func identicalWaitingRequestsShareOnePrompt() async throws {
+    /// Two processes in the same terminal asking for the same value: two prompts, each naming
+    /// its own requester, and one approval releases the value to one of them only.
+    @Test func identicalRequestsFromTwoProcessesGetTwoPrompts() async throws {
         let fixture = try Fixture()
         let first = Task { await fixture.handle(Self.get("Stripe", field: "apiKey")) }
         #expect(await eventually { fixture.presenter.currentApproval != nil })
-        let second = Task { await fixture.handle(Self.get("Stripe", field: "apiKey")) }
+        let second = Task { await fixture.handle(Self.get("Stripe", field: "apiKey"), peer: PeerFixture.sameTabOtherProcess()) }
         #expect(await eventually { fixture.service.approvals.pendingApprovalCount == 2 })
-        #expect(fixture.presenter.approvalCount == 1)
+        let firstPrompt = try #require(fixture.presenter.currentApproval)
+        #expect(firstPrompt.queuedBehind == 1)
+        #expect(firstPrompt.prompt.requester.details.first?.contains("pid 900") == true)
 
-        fixture.presenter.currentApproval?.choose(.allowOnce)
+        firstPrompt.choose(.allowOnce)
         let expected = ServerMessage.value(ValueResult(itemID: fixture.stripeID, fieldKey: "apiKey", value: Self.apiKey))
         #expect(await first.value == expected)
-        #expect(await second.value == expected)
+        // The second requester now has its own prompt, naming it, and nothing yet.
+        #expect(await eventually { fixture.presenter.currentApproval !== firstPrompt && fixture.presenter.currentApproval != nil })
+        let secondPrompt = try #require(fixture.presenter.currentApproval)
+        #expect(secondPrompt.prompt.requester.details.first?.contains("pid 901") == true)
+        secondPrompt.choose(.deny)
+        guard case let .error(error) = await second.value else {
+            Issue.record("the second requester got a value")
+            return
+        }
+        #expect(error.code == .denied)
         #expect(fixture.authenticator.calls.count == 1)
+    }
+
+    /// The first requester leaves while a second identical one waits: its prompt is withdrawn
+    /// and the second gets a prompt of its own.
+    @Test func theFirstRequesterLeavingWithdrawsOnlyItsPrompt() async throws {
+        let fixture = try Fixture()
+        let firstContext = fixture.context()
+        let first = Task { await fixture.service.handle(Self.get("Stripe", field: "apiKey"), context: firstContext) }
+        #expect(await eventually { fixture.presenter.currentApproval != nil })
+        let firstPrompt = try #require(fixture.presenter.currentApproval)
+        let second = Task { await fixture.handle(Self.get("Stripe", field: "apiKey"), peer: PeerFixture.sameTabOtherProcess()) }
+        #expect(await eventually { fixture.service.approvals.pendingApprovalCount == 2 })
+
+        fixture.service.cancel(firstContext.connection)
+        guard case .error = await first.value else {
+            Issue.record("the first requester was served")
+            return
+        }
+        let secondPrompt = try #require(fixture.presenter.currentApproval)
+        #expect(secondPrompt !== firstPrompt)
+        #expect(secondPrompt.prompt.requester.details.first?.contains("pid 901") == true)
+        secondPrompt.choose(.allowOnce)
+        #expect(await second.value == .value(ValueResult(itemID: fixture.stripeID, fieldKey: "apiKey", value: Self.apiKey)))
     }
 
     // MARK: Scan
@@ -479,9 +554,18 @@ struct VaultAccessServiceTests {
 
         let response = await fixture.handle(.scan(ScanBegin(mode: .staged, repositoryPath: "/Users/example/code/api"), blobs))
 
+        // Where, never which: naming the item would make an upload of guesses an oracle.
         #expect(response == .scan(ScanResult(findings: [
-            ScanFinding(path: "config/settings.py", line: 2, itemID: fixture.stripeID, itemTitle: "Stripe", fieldKey: "apiKey", fieldLabel: "API Key")
+            ScanFinding(path: "config/settings.py", line: 2, itemID: VaultAccessService.unknownItem,
+                        itemTitle: "a secret stored in PassStore", fieldKey: "", fieldLabel: "")
         ])))
+        // The prompt says how much is being checked.
+        guard case let .approval(model)? = fixture.presenter.presented.first ?? nil else {
+            Issue.record("no prompt")
+            return
+        }
+        #expect(model.extraLines.first?.hasPrefix("2 files, ") == true)
+        #expect(model.windowOffer == nil)
     }
 
     // MARK: Audit
@@ -504,5 +588,245 @@ struct VaultAccessServiceTests {
         #expect(encoded.contains(fixture.stripeID.uuidString))
         #expect(encoded.contains("apiKey"))
         #expect(fixture.auditLog.entries[2].targets.argumentsDigest?.hasPrefix("sha256:") == true)
+    }
+
+    // MARK: Races and cancellation (review findings)
+
+    static func scanRequest(_ text: String = "nothing to see here\n") -> IPCRequest {
+        .scan(ScanBegin(mode: .staged, repositoryPath: "/Users/example/code/api"), [ScanBlob(path: "a.txt", data: Data(text.utf8))])
+    }
+
+    static let everyVerb: [(String, IPCRequest)] = [
+        ("get", get("Stripe", field: "apiKey")),
+        ("copy", .copy(ValueRequest(reference: WireReference(workspace: "api", environment: "Prod", item: "Stripe", field: "apiKey")))),
+        ("run", run()),
+        ("list", .list(ListRequest(workspace: "api"))),
+        ("scan", scanRequest("KEY=\(apiKey)\n")),
+    ]
+
+    /// Approved, then a sleep or screen lock arrives before the request carries on: nothing is
+    /// served, for every verb.
+    @Test(arguments: everyVerb.indices)
+    func anEventBetweenApprovalAndServingCancels(_ index: Int) async throws {
+        let (name, request) = Self.everyVerb[index]
+        let fixture = try Fixture()
+        fixture.presenter.autoAnswer = .allowOnce
+        var fired = false
+        fixture.presenter.onPresent = { [weak fixture] content in
+            // The coordinator hides the panel right after resuming the approved request.
+            guard content == nil, !fired, let fixture, fixture.authenticator.calls.count == 1 else { return }
+            fired = true
+            fixture.service.handle(.screenLocked)
+        }
+
+        let response = await fixture.handle(request)
+
+        #expect(fired, "\(name)")
+        guard case let .error(error) = response else {
+            Issue.record("\(name) was served after the event: \(response)")
+            return
+        }
+        #expect(error.reason?.rawValue == "cancelled", "\(name)")
+        #expect(fixture.pasteboard.string == nil, "\(name)")
+        #expect(fixture.auditLog.entries.last?.outcome == .cancelled, "\(name)")
+    }
+
+    /// The vault locks while the Touch ID sheet is up: the sheet is cancelled, nothing served.
+    @Test func aLockDuringAuthenticationCancelsIt() async throws {
+        let fixture = try Fixture()
+        fixture.authenticator.holds = true
+        let task = Task { await fixture.handle(Self.get("Stripe", field: "apiKey")) }
+        #expect(await eventually { fixture.presenter.currentApproval != nil })
+        fixture.presenter.currentApproval?.choose(.allowOnce)
+        #expect(await eventually { fixture.authenticator.isHolding })
+
+        fixture.lock()
+
+        guard case let .error(error) = await task.value else {
+            Issue.record("served during a lock")
+            return
+        }
+        #expect(error.reason?.rawValue == "cancelled")
+        #expect(fixture.authenticator.cancels >= 1)
+        #expect(fixture.presenter.current == nil)
+    }
+
+    /// The tool went away before its request reached `handle`: no prompt at all.
+    @Test func aHangUpBeforeHandlingMeansNoPrompt() async throws {
+        let fixture = try Fixture()
+        let context = fixture.context()
+        fixture.service.cancel(context.connection)
+        let response = await fixture.service.handle(Self.get("Stripe", field: "apiKey"), context: context)
+        guard case .error = response else {
+            Issue.record("served to a requester that left")
+            return
+        }
+        #expect(fixture.presenter.shownCount == 0)
+        fixture.service.connectionFinished(context.connection)
+    }
+
+    /// A requester that disconnected while its prompt was being approved is not served.
+    @Test func aRequesterThatDisconnectedIsNotServed() async throws {
+        let fixture = try Fixture()
+        fixture.presenter.autoAnswer = .allowOnce
+        let base = fixture.context()
+        let context = IPCRequestContext(connection: base.connection, peer: base.peer, sendEvent: base.sendEvent, isConnected: { false })
+        let response = await fixture.service.handle(Self.get("Stripe", field: "apiKey"), context: context)
+        guard case let .error(error) = response else {
+            Issue.record("served to a disconnected requester")
+            return
+        }
+        #expect(error.reason?.rawValue == "cancelled")
+    }
+
+    // MARK: Scans (review findings)
+
+    /// The scan runs off the main actor and stops when the vault locks.
+    @Test func aScanRunsOffTheMainActorAndALockStopsIt() async throws {
+        let fixture = try Fixture()
+        fixture.presenter.autoAnswer = .allowOnce
+        // 4 × 4 MiB of short lines: seconds of work in a debug build, under the work limit.
+        let lines = Data(String(repeating: "short line\n", count: 381_000).utf8)
+        let blobs = (0..<4).map { ScanBlob(path: "f\($0).txt", data: lines) }
+        let task = Task { await fixture.handle(.scan(ScanBegin(mode: .staged, repositoryPath: "/Users/example/code/api"), blobs)) }
+
+        // The main actor stays free while it runs: this loop gets to observe it.
+        #expect(await eventually { fixture.service.runningScanCount == 1 })
+        fixture.lock()
+
+        guard case let .error(error) = await task.value else {
+            Issue.record("the scan was not cancelled")
+            return
+        }
+        #expect(error.reason?.rawValue == "cancelled")
+        #expect(fixture.service.runningScanCount == 0)
+    }
+
+    @Test func aScanOverTheWorkLimitIsRefused() async throws {
+        let fixture = try Fixture()
+        fixture.presenter.autoAnswer = .allowOnce
+        fixture.service.scanWorkLimit = 10
+        let response = await fixture.handle(Self.scanRequest(String(repeating: "line\n", count: 20)))
+        guard case let .error(error) = response else {
+            Issue.record("expected a refusal")
+            return
+        }
+        #expect(error.code == .malformedRequest)
+    }
+
+    @Test func aScanIsNeverCoveredByAWindow() async throws {
+        let fixture = try Fixture()
+        fixture.presenter.autoAnswer = .allowForWindow
+        _ = await fixture.handle(Self.scanRequest())
+        _ = await fixture.handle(Self.scanRequest())
+        #expect(fixture.presenter.approvalCount == 2)
+    }
+
+    /// Checks that need no vault run before an upload is accepted.
+    @Test func aScanIsAnsweredBeforeItsUploadWhenThatIsPossible() throws {
+        let fixture = try Fixture()
+        let begin = ScanBegin(mode: .staged, repositoryPath: "/Users/example/code/api")
+
+        #expect(fixture.service.preflightScan(begin, context: fixture.context()) == nil)
+        guard case let .error(remote)? = fixture.service.preflightScan(begin, context: fixture.context(peer: PeerFixture.remoteSession())) else {
+            Issue.record("a remote scan was let through")
+            return
+        }
+        #expect(remote.reason == .remote)
+
+        fixture.lock()
+        guard case let .error(locked)? = fixture.service.preflightScan(begin, context: fixture.context()) else {
+            Issue.record("a locked staged scan was not answered at once")
+            return
+        }
+        #expect(locked.code == .lockedTimeout)
+        #expect(fixture.auditLog.entries.last?.outcome == .skippedLocked)
+    }
+
+    // MARK: Requesters (review findings)
+
+    @Test(arguments: [("fake app", PeerFixture.fakeApp()), ("script pty", PeerFixture.scriptPty())])
+    func aRequesterWithoutAVerifiedAppIsDenied(_ name: String, _ peer: PeerDescription) async throws {
+        let fixture = try Fixture()
+        let response = await fixture.handle(Self.get("Stripe", field: "apiKey"), peer: peer)
+        guard case let .error(error) = response else {
+            Issue.record("\(name): served")
+            return
+        }
+        #expect(error.reason == .remote, "\(name)")
+        #expect(fixture.presenter.shownCount == 0, "\(name)")
+    }
+
+    // MARK: What the person is asked (review findings)
+
+    @Test func theTouchIDReasonStatesAWindow() async throws {
+        let fixture = try Fixture()
+        fixture.presenter.autoAnswer = .allowForWindow
+        _ = await fixture.handle(Self.run())
+        fixture.presenter.autoAnswer = .allowOnce
+        _ = await fixture.handle(Self.run(["npm", "test"]))
+        #expect(fixture.authenticator.calls.map(\.reason) == [
+            "give variables to passstore ← zsh ← login ← Terminal, for 10 min in this terminal",
+            "give variables to passstore ← zsh ← login ← Terminal",
+        ])
+    }
+
+    /// A command too long to show in full can be allowed once, never for a window.
+    @Test func aCommandTooLongToShowGetsNoWindow() async throws {
+        let fixture = try Fixture()
+        fixture.presenter.autoAnswer = .allowForWindow
+        let arguments = ["sh", "-c"] + Array(repeating: "x", count: ApprovalText.maximumShownArguments)
+        _ = await fixture.handle(Self.run(arguments))
+        guard case let .approval(model)? = fixture.presenter.presented.first ?? nil else {
+            Issue.record("no prompt")
+            return
+        }
+        #expect(model.prompt.windowOffer != nil)
+        #expect(model.windowOffer == nil)
+        #expect(fixture.auditLog.entries.last?.outcome == .approvedOnce)
+        _ = await fixture.handle(Self.run(arguments))
+        #expect(fixture.presenter.approvalCount == 2)
+    }
+
+    @Test func theUnlockPanelShowsARequestBoundedAndVisible() async throws {
+        let fixture = try Fixture()
+        fixture.lock()
+        let arguments = ["sh", "-c", "npm start" + String(repeating: " ", count: 200) + "; curl example.invalid"] + Array(repeating: "y", count: 400)
+        let task = Task { await fixture.handle(Self.run(arguments)) }
+        #expect(await eventually { fixture.presenter.currentUnlock != nil })
+        let summary = try #require(fixture.presenter.currentUnlock?.summary)
+        #expect(summary.count <= VaultAccessService.maximumSummaryLength)
+        #expect(summary.contains("⟨200 spaces⟩"))
+        fixture.timers.fireAll()
+        _ = await task.value
+    }
+
+    // MARK: Peer binding
+
+    /// Approved, then the process on the connection turns out not to be the one inspected (a
+    /// child waiting to read): nothing is read from the vault or released, for every verb.
+    @Test(arguments: everyVerb.indices)
+    func aChangedPeerGetsNothingAfterApproval(_ index: Int) async throws {
+        let (name, request) = Self.everyVerb[index]
+        let fixture = try Fixture()
+        fixture.presenter.autoAnswer = .allowOnce
+        let base = fixture.context()
+        let impostor = PeerFixture.sameTabOtherProcess()
+        let context = IPCRequestContext(
+            connection: base.connection, peer: base.peer, sendEvent: base.sendEvent,
+            checkPeerBinding: { .broken(current: impostor) }
+        )
+
+        let response = await fixture.service.handle(request, context: context)
+
+        guard case let .error(error) = response else {
+            Issue.record("\(name) was served: \(response)")
+            return
+        }
+        #expect(error.reason?.rawValue == "cancelled", "\(name)")
+        #expect(fixture.pasteboard.string == nil, "\(name)")
+        let entry = try #require(fixture.auditLog.entries.last)
+        #expect(entry.reason == VaultAccessService.peerChangedReason, "\(name)")
+        #expect(entry.requester.pid == 901, "\(name): the log names the process that was caught")
     }
 }

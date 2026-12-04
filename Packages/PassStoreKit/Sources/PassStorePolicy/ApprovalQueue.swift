@@ -1,8 +1,12 @@
-/// One prompt at a time, first in first out, with identical waiting requests coalesced (§3.6).
+/// One prompt at a time, first in first out (§3.6).
 ///
-/// The server enqueues each `needsApproval` decision with a ticket for its connection. A
-/// request identical to one already queued (same `PromptCoalescingKey`) joins it and receives
-/// the same answer instead of producing a second prompt.
+/// The server enqueues each `needsApproval` decision with a ticket for its connection. By
+/// default every request gets its own prompt: a prompt describes exactly one requester and one
+/// request, and one approval serves only that requester. Coalescing (a request identical to one
+/// already queued, by `PromptCoalescingKey`, joins it and receives the same answer) is opt-in,
+/// and only for callers whose answer releases nothing to the requester: the key names the
+/// session, not the process, so a second process in the same terminal would otherwise receive
+/// what was approved for the first.
 public struct ApprovalQueue<Ticket: Hashable & Sendable>: Sendable {
     public enum Admission: Hashable, Sendable {
         /// Show this prompt now.
@@ -22,8 +26,11 @@ public struct ApprovalQueue<Ticket: Hashable & Sendable>: Sendable {
     /// Bounds memory if a client floods (the engine's rate limits apply first).
     public let capacity: Int
 
-    public init(capacity: Int = 64) {
+    public let coalescesIdenticalRequests: Bool
+
+    public init(capacity: Int = 64, coalescesIdenticalRequests: Bool = false) {
         self.capacity = max(1, capacity)
+        self.coalescesIdenticalRequests = coalescesIdenticalRequests
     }
 
     public var isEmpty: Bool { entries.isEmpty }
@@ -33,7 +40,7 @@ public struct ApprovalQueue<Ticket: Hashable & Sendable>: Sendable {
 
     /// `nil` when the queue is full: deny the request.
     public mutating func enqueue(_ prompt: ApprovalPrompt, ticket: Ticket) -> Admission? {
-        if let index = entries.firstIndex(where: { $0.prompt.coalescingKey == prompt.coalescingKey }) {
+        if coalescesIdenticalRequests, let index = entries.firstIndex(where: { $0.prompt.coalescingKey == prompt.coalescingKey }) {
             entries[index].tickets.append(ticket)
             return .joined(entries[index].prompt.id)
         }

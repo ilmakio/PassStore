@@ -972,6 +972,10 @@ nonisolated struct VaultSnapshot: Codable, Sendable {
     /// 1.2 migrate builds that wrote these values outside the vault.
     var privateSidebarTagsOrder: [String]?
     var privateSidebarEnvironmentsOrder: [String]?
+    /// Added for sharing: this vault's sharing identity and its contacts. Nil — so the key is
+    /// absent and the vault encodes exactly as before — until sharing is first used. PassStore
+    /// 1.4.x and earlier ignore the key and drop it the next time they save the vault.
+    var sharing: VaultSharingState?
 
     static let empty = VaultSnapshot(
         workspaces: [],
@@ -988,7 +992,8 @@ nonisolated struct VaultSnapshot: Codable, Sendable {
         customTemplates: [TemplateSnapshot],
         masterPasswordHistory: [MasterPasswordChangeEntry] = [],
         privateSidebarTagsOrder: [String]? = [],
-        privateSidebarEnvironmentsOrder: [String]? = []
+        privateSidebarEnvironmentsOrder: [String]? = [],
+        sharing: VaultSharingState? = nil
     ) {
         self.workspaces = workspaces
         self.items = items
@@ -996,6 +1001,7 @@ nonisolated struct VaultSnapshot: Codable, Sendable {
         self.masterPasswordHistory = masterPasswordHistory
         self.privateSidebarTagsOrder = privateSidebarTagsOrder
         self.privateSidebarEnvironmentsOrder = privateSidebarEnvironmentsOrder
+        self.sharing = sharing
     }
 
     init(from decoder: Decoder) throws {
@@ -1006,6 +1012,7 @@ nonisolated struct VaultSnapshot: Codable, Sendable {
         masterPasswordHistory = try container.decodeIfPresent([MasterPasswordChangeEntry].self, forKey: .masterPasswordHistory) ?? []
         privateSidebarTagsOrder = try container.decodeIfPresent([String].self, forKey: .privateSidebarTagsOrder)
         privateSidebarEnvironmentsOrder = try container.decodeIfPresent([String].self, forKey: .privateSidebarEnvironmentsOrder)
+        sharing = try container.decodeIfPresent(VaultSharingState.self, forKey: .sharing)
     }
 }
 
