@@ -33,22 +33,6 @@ jobs:
 
       - name: Run unit tests (unsigned)
         run: |
-          mkdir -p "$RUNNER_TEMP/diagnostics"
-          date -u '+%Y-%m-%d %H:%M:%S' > "$RUNNER_TEMP/diagnostics/test-start.txt"
-          # TEMPORARY (flake hunt): sample the test host's threads during its first minute.
-          (
-            for _ in $(seq 1 600); do
-              pid=$(pgrep -x PassStore | head -1)
-              [ -n "$pid" ] && break
-              sleep 0.2
-            done
-            [ -z "$pid" ] && exit 0
-            for t in 5 15 30 45 60; do
-              sleep_for=$(( t - ${last:-0} )); last=$t
-              sleep "$sleep_for"
-              sudo -n sample "$pid" 2 -mayDie -file "$RUNNER_TEMP/diagnostics/sample-${t}s.txt" >/dev/null 2>&1 || true
-            done
-          ) &
           xcodebuild test-without-building \
             -project PassStore.xcodeproj \
             -scheme PassStore \
@@ -66,21 +50,13 @@ jobs:
           [ -d "$bundle" ] || exit 0
           xcrun xcresulttool get test-results summary --path "$bundle" \
             | jq -r '.testFailures[]? | "\(.testIdentifierString): \(.failureText)"'
-          # TEMPORARY (flake hunt): what XPC and the code-signing helper logged meanwhile.
-          start=$(cat "$RUNNER_TEMP/diagnostics/test-start.txt")
-          log show --start "$start" --style compact --info --debug \
-            --predicate 'process == "CodeSigningHelper" OR process == "trustd" OR process == "syspolicyd" OR (process == "PassStore" AND (subsystem == "com.apple.xpc" OR subsystem BEGINSWITH "com.apple.security" OR category == "codesigning"))' \
-            > "$RUNNER_TEMP/diagnostics/log.txt" 2>&1 || true
-          wc -l "$RUNNER_TEMP/diagnostics/log.txt"
 
       - name: Upload unit test results
-        if: always()
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: unit-test-results-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/UnitTests.xcresult
-            ${{ runner.temp }}/diagnostics
+          path: ${{ runner.temp }}/UnitTests.xcresult
           retention-days: 5
 
       - name: Test PassStoreKit package
