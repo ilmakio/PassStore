@@ -14,7 +14,9 @@ import XPC
 /// The checks go through `com.apple.CodeSigningHelper`: inside a command sandbox that blocks
 /// it every message is dropped, so these tests need an unrestricted process, as on CI.
 @MainActor
-@Suite(.serialized, .timeLimit(.minutes(1)))
+// The limit only catches hangs. A loaded CI runner has stalled the first test of a
+// suite for a full minute before it ran a line, so it leaves room for that.
+@Suite(.serialized, .timeLimit(.minutes(3)))
 struct XPCTerminalServerTests {
     private let app = BuildIdentity(version: "2.0.0", build: "1")
 
@@ -735,7 +737,9 @@ private extension ServerMessage {
 /// The real `VaultAccessService` behind the XPC server. Only the approval panel, Touch ID and
 /// the requester description are stand-ins.
 @MainActor
-@Suite(.serialized, .timeLimit(.minutes(1)))
+// The limit only catches hangs. A loaded CI runner has stalled the first test of a
+// suite for a full minute before it ran a line, so it leaves room for that.
+@Suite(.serialized, .timeLimit(.minutes(3)))
 struct XPCTerminalAccessIntegrationTests {
     @MainActor
     final class Fixture {
