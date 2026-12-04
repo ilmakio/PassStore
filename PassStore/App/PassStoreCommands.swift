@@ -362,6 +362,13 @@ struct PassStoreCommands: Commands {
                 .disabled(isLocked)
 
                 Button {
+                    viewModel.beginKeyPairGeneration()
+                } label: {
+                    Label("Generate Key Pair…", systemImage: "key.2.on.ring")
+                }
+                .disabled(!viewModel.canGenerateKeyPair)
+
+                Button {
                     viewModel.activeSheet = .vaultHealth
                 } label: {
                     Label("Vault Health…", systemImage: "checkmark.shield")

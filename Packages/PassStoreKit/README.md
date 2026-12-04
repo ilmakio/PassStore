@@ -2,7 +2,8 @@
 
 Code shared by PassStore.app and the future `passstore` command-line tool. It has no
 persistence, keychain or app types, so the tool can link it without being able to read a vault.
-Nothing in the app uses it yet.
+The app links all three libraries for its `cli.sock` server (`PassStore/App/IPC`,
+`PassStore/Data/Access`).
 
 ```
 swift test --package-path Packages/PassStoreKit

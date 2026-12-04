@@ -99,6 +99,8 @@ struct AppView: View {
                 SecretScanSheet(viewModel: viewModel)
             case .newItemFlow:
                 ItemCreationFlowSheet(viewModel: viewModel)
+            case .newKeyPair:
+                ItemCreationFlowSheet(viewModel: viewModel, itemType: .keyPair)
             case let .editItem(itemID):
                 // The id in the case is what is edited. It used to be ignored in favour of
                 // whatever happened to be selected, which is the same thing right up until
@@ -2312,6 +2314,10 @@ private struct ItemDetailView: View {
                         VStack(alignment: .leading, spacing: VaultSpacing.xl) {
                             LinkedFileSection(viewModel: viewModel, item: item)
 
+                            if item.type == .keyPair {
+                                KeyPairDetailSection(viewModel: viewModel, item: item)
+                            }
+
                             if !viewModel.detailSelectedFields.isEmpty {
                                 VaultSection("Fields", systemImage: "list.bullet") {
                                     fieldsSectionContent(for: item)
@@ -2383,6 +2389,10 @@ private struct ItemDetailView: View {
                         .accessibilityIdentifier("toolbar-detail-edit")
 
                         Menu {
+                            if item.type == .keyPair {
+                                KeyPairCopyMenuItems(viewModel: viewModel, item: item)
+                            }
+
                             Button("Copy as .env", systemImage: "doc.on.doc") {
                                 viewModel.copyEnv()
                             }

@@ -13,6 +13,8 @@ final class AppContainer {
     let linkedFiles: LinkedFileService
     let envDiscovery: EnvFileDiscoveryService
     let memoryStore: VaultMemoryStore
+    /// The `passstore` command-line server. Idle unless `labs.terminalAccess` is on.
+    let terminalAccess: TerminalAccessController
 
     let workspaceRepository: WorkspaceRepository
     let itemRepository: SecretItemRepository
@@ -68,9 +70,21 @@ final class AppContainer {
         self.workspaceRepository = WorkspaceRepository(store: memoryStore)
         self.itemRepository = SecretItemRepository(store: memoryStore, settings: settings)
         self.templateRepository = TemplateRepository(store: memoryStore)
+        let terminalAccess = TerminalAccessController(
+            settings: settings,
+            sessionManager: sessionManager,
+            itemRepository: itemRepository,
+            clipboard: clipboard
+        )
+        self.terminalAccess = terminalAccess
 
-        sessionManager.onLock = { [clipboard] in
+        sessionManager.onLock = { [clipboard, weak terminalAccess] in
             clipboard.resetSessionState()
+            terminalAccess?.vaultDidLock()
+        }
+        // Previews and tests never open a socket.
+        if !inMemory {
+            terminalAccess.activate()
         }
     }
 
@@ -78,6 +92,7 @@ final class AppContainer {
     /// left on the clipboard — the timer that would have cleared it dies with the process.
     /// Something copied from another app since is left alone.
     func prepareForTermination() {
+        terminalAccess.shutdown()
         memoryStore.flushPendingPersist()
         clipboard.resetSessionState()
     }

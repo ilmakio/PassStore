@@ -259,7 +259,7 @@ struct CopyFormatter {
     /// Field keys are user-editable and can arrive from an imported backup. Keep normal
     /// dotenv identifiers unchanged, but replace line breaks, `=` and other syntax so a field
     /// key can never inject an additional assignment or shell statement into a linked file.
-    private static func safeEnvKey(_ raw: String) -> String {
+    static func safeEnvKey(_ raw: String) -> String {
         let scalars = raw.unicodeScalars.map { scalar -> Character in
             if CharacterSet.alphanumerics.contains(scalar) || scalar == "_" || scalar == "." {
                 return Character(String(scalar))
