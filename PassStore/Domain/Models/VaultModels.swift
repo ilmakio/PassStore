@@ -1258,16 +1258,25 @@ struct VaultHealthFinding: Identifiable, Hashable {
         /// Inside `VaultHealthFinding.expiryWarningWindow` of that date.
         case expiring
         case stale
+        /// No encrypted backup yet, or the last one is older than the owner's threshold and the
+        /// vault has changed since. About the whole vault, not about an item.
+        case backupOverdue
 
         /// Lower sorts first. An expired credential outranks everything: it has already stopped
         /// working, so it is the only finding that is a fact rather than a judgement.
+        ///
+        /// A missing or old backup comes straight after it. It is a fact too — there is no copy to
+        /// go back to — and it puts every secret in the vault at risk at once, where a reused or
+        /// weak value puts one at risk. It stays below expiry because an expired credential is
+        /// already broken, while a missing backup only matters on the day something goes wrong.
         var severity: Int {
             switch self {
             case .expired: 0
-            case .reused: 1
-            case .weak: 2
-            case .expiring: 3
-            case .stale: 4
+            case .backupOverdue: 1
+            case .reused: 2
+            case .weak: 3
+            case .expiring: 4
+            case .stale: 5
             }
         }
 
@@ -1278,6 +1287,7 @@ struct VaultHealthFinding: Identifiable, Hashable {
             case .expired: "Expired"
             case .expiring: "Expiring"
             case .stale: "Stale"
+            case .backupOverdue: "Backup"
             }
         }
 
@@ -1288,6 +1298,7 @@ struct VaultHealthFinding: Identifiable, Hashable {
             case .expired: "calendar.badge.exclamationmark"
             case .expiring: "calendar.badge.clock"
             case .stale: "clock.badge.exclamationmark"
+            case .backupOverdue: "externaldrive.badge.exclamationmark"
             }
         }
 
@@ -1297,15 +1308,20 @@ struct VaultHealthFinding: Identifiable, Hashable {
         /// exactly until that date is moved.
         var isAboutADate: Bool {
             switch self {
-            case .expired, .expiring, .stale: true
+            case .expired, .expiring, .stale, .backupOverdue: true
             case .reused, .weak: false
             }
         }
+
+        /// True for findings about the vault as a whole. They have no item to reveal and nothing
+        /// on an item to record a dismissal against; the backup reminder has its own setting.
+        var isVaultWide: Bool { self == .backupOverdue }
     }
 
     let id: String
     let kind: Kind
-    let itemID: UUID
+    /// The item this finding is about; nil for a vault-wide finding such as `.backupOverdue`.
+    let itemID: UUID?
     let itemTitle: String
     /// Human-readable explanation. Never contains a secret value.
     let detail: String
@@ -1321,7 +1337,7 @@ struct VaultHealthFinding: Identifiable, Hashable {
     init(
         id: String,
         kind: Kind,
-        itemID: UUID,
+        itemID: UUID?,
         itemTitle: String,
         detail: String,
         fieldKey: String = "",
