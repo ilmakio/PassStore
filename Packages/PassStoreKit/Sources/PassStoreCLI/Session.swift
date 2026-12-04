@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import PassStoreIPC
+import Security
 
 /// Everything a connection needs to know.
 public struct ConnectionSettings: Sendable {
@@ -20,26 +21,46 @@ public struct ConnectionSettings: Sendable {
     }
 }
 
-/// An open, verified connection after a successful handshake.
+/// An open connection to PassStore after a successful handshake, bound to the process that was
+/// checked when it connected.
+///
+/// ## Who is answering
+///
+/// The kernel's audit token for the other end names whoever used that socket last, in the image
+/// it runs now, not the process that listened. A listener can therefore pass a check made once
+/// (fork a child that keeps the socket, `exec` a genuinely signed program in the parent) and let
+/// the child answer. So the token is captured at connect (`PeerBinding`) and re-checked after
+/// **every** frame received, before anything in it is used: it must be byte-identical (same pid
+/// and pid version) and still satisfy `ServerTrust`.
+///
+/// The app closes the connection right after its last frame, and a closed socket has no token
+/// any more. After the final frame (a result or an error), "the app has already closed" is
+/// therefore accepted, never after `hello` or an event, when the app always keeps the connection
+/// open. By then the `hello` reply has proven that the checked image itself is talking; only a
+/// process the app shares its descriptor with could write the final frame instead, and the app
+/// opens its connections close-on-exec and never forks with them.
 public final class Session {
     public let client: SocketClient
     public let serverHello: ServerHello
     public let settings: ConnectionSettings
+    let binding: PeerBinding
 
-    init(client: SocketClient, serverHello: ServerHello, settings: ConnectionSettings) {
+    init(client: SocketClient, serverHello: ServerHello, settings: ConnectionSettings, binding: PeerBinding) {
         self.client = client
         self.serverHello = serverHello
         self.settings = settings
+        self.binding = binding
     }
 
-    /// Opens a connection: connect, check that the listener is PassStore, then the version
-    /// handshake. A build mismatch inside the protocol range is reported through `onWarning`.
+    /// Opens a connection: the checked way to the socket, connect, check that the listener is
+    /// PassStore, then the version handshake. A build mismatch inside the protocol range is
+    /// reported through `onWarning`.
     public static func open(
         _ settings: ConnectionSettings,
         onWarning: (String) -> Void
     ) throws(CLIFailure) -> Session {
         let trust = settings.trust
-        guard let requirement = trust.requirement else {
+        guard trust.requirement != nil else {
             if case let .unverifiable(message) = trust { throw CLIFailure(.appUnavailable, message) }
             throw CLIFailure(.internalError, "No server requirement.")
         }
@@ -52,22 +73,23 @@ public final class Session {
             throw failure(for: error)
         }
 
-        // The other end must be PassStore, checked through the kernel's token for the listener
-        // before a byte is sent.
-        let token: PeerAuditToken
+        // The other end must be PassStore, checked through the kernel's token before a byte is
+        // sent, and bound so that later checks can tell whether someone else took over.
+        let binding: PeerBinding
         do {
-            token = try client.peerToken()
+            binding = try PeerBinding.capture(socket: client.descriptor)
         } catch {
             throw CLIFailure(.appUnavailable, "Could not identify the process on PassStore's socket.")
         }
-        switch CodeSigning.check(token, satisfies: requirement) {
-        case .satisfied:
-            break
-        case let .rejected(rejection):
+        if case let .rejected(rejection) = trust.check(binding.token) {
             throw CLIFailure(.appUnavailable, "The process listening on PassStore's socket is not PassStore (\(describe(rejection))). Nothing was sent to it.")
         }
 
-        let hello = ClientHello(cliVersion: settings.identity.version, cliBuild: settings.identity.build)
+        // A fresh nonce the reply must echo: a hello written before this one was sent (by a
+        // listener that then exec'd a signed program, which the token would credit with it)
+        // cannot carry it.
+        let nonce = Self.freshNonce()
+        let hello = ClientHello(cliVersion: settings.identity.version, cliBuild: settings.identity.build, nonce: nonce)
         // If the send fails, the app may already have refused this tool and closed: read why.
         let sent = (try? client.send(.hello(hello))) != nil
         let deadline = ContinuousClock.now + .milliseconds(Int64((sent ? settings.handshakeTimeout : 2) * 1000))
@@ -79,35 +101,57 @@ public final class Session {
         }
         switch reply {
         case let .hello(serverHello):
-            switch Handshake.evaluate(serverHello, for: hello) {
+            let outcome = Handshake.evaluate(serverHello, for: hello)
+            switch binding.verify(client, trust: trust, final: false) {
+            case .intact:
+                break
+            case .closed:
+                // The app answers an incompatible tool with hello, an error, and a close. The
+                // versions are only shown; nothing else is used.
+                if case let .incompatible(mismatch) = outcome { throw CLIFailure(mismatch.exitCode, mismatch.message) }
+                throw peerChanged("the connection closed before its first answer could be checked")
+            case let .broken(reason):
+                throw peerChanged(reason)
+            }
+            guard serverHello.nonce == nonce else {
+                throw peerChanged("its hello does not answer this connection's nonce")
+            }
+            switch outcome {
             case let .incompatible(mismatch):
                 throw CLIFailure(mismatch.exitCode, mismatch.message)
             case let .compatible(_, _, warning):
                 if let warning { onWarning(TerminalText.clean(warning.message, limit: 300).replacingOccurrences(of: "warning: ", with: "")) }
-                return Session(client: client, serverHello: serverHello, settings: settings)
+                return Session(client: client, serverHello: serverHello, settings: settings, binding: binding)
             }
         case let .error(response):
+            // The app refused this tool before the handshake: a final frame.
+            try binding.require(client, trust: trust, final: true)
             throw CLIFailure.from(response)
         case .unknown:
+            try binding.require(client, trust: trust, final: true)
             throw CLIFailure(.appUnavailable, "PassStore answered with a message this passstore does not know. Use the passstore inside the running PassStore.app.")
         default:
+            try binding.require(client, trust: trust, final: true)
             throw CLIFailure(.internalError, "PassStore answered the handshake out of order.")
         }
     }
 
     /// Sends `messages` (a request, or a scan upload) and returns the result. Events go to
-    /// `onEvent`. An `error` result becomes a `CLIFailure`.
+    /// `onEvent`, which may end the wait by throwing. An `error` result becomes a `CLIFailure`.
+    ///
+    /// The app may answer before an upload is complete (a refusal that needs no vault, or a
+    /// locked vault): the tool stops sending as soon as anything arrives, and still reads the
+    /// answer when a write fails because the app has already closed.
     public func request(
         _ messages: [ClientMessage],
-        onEvent: (EventKind) -> Void
+        onEvent: (EventKind) throws(CLIFailure) -> Void
     ) throws(CLIFailure) -> ServerMessage {
         var sendFailed = false
-        for message in messages {
+        for (index, message) in messages.enumerated() {
+            if index > 0, client.hasPendingInput { break }
             do {
                 try client.send(message)
             } catch {
-                // The app may have answered and closed (for example, an upload over its
-                // limits). Read what it said.
                 sendFailed = true
                 break
             }
@@ -122,10 +166,15 @@ public final class Session {
             } catch {
                 throw Self.failure(for: error, during: "the request", lastEvent: lastEvent)
             }
+            if case .event = message {
+                try binding.require(client, trust: settings.trust, final: false)
+            } else {
+                try binding.require(client, trust: settings.trust, final: true)
+            }
             switch message {
             case let .event(event):
                 lastEvent = event.kind
-                onEvent(event.kind)
+                try onEvent(event.kind)
             case let .error(response):
                 throw CLIFailure.from(response)
             case .unknown:
@@ -142,10 +191,26 @@ public final class Session {
         client.close()
     }
 
+    /// 32 random bytes.
+    static func freshNonce() -> Data {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        precondition(status == errSecSuccess, "no random bytes")
+        return Data(bytes)
+    }
+
     // MARK: Failures
 
     /// Nothing listens on the socket.
     public static let notListening = CLIFailure(.appUnavailable, "PassStore is not running, or its terminal access is off.")
+
+    static func peerChanged(_ reason: String) -> CLIFailure {
+        CLIFailure(
+            .appUnavailable,
+            "The process answering on PassStore's socket is not the process that was checked (\(reason)). Nothing it sent was used.",
+            details: ["Another program may be posing as PassStore. Quit it, reopen PassStore, and try again."]
+        )
+    }
 
     static func failure(for error: ConnectError) -> CLIFailure {
         switch error {
@@ -153,6 +218,8 @@ public final class Session {
             notListening
         case .permissionDenied:
             CLIFailure(.appUnavailable, "Permission denied on PassStore's socket.")
+        case let .unsafePath(problem):
+            CLIFailure(.appUnavailable, "Refusing to connect: \(problem).", details: ["The socket must be reached only through your own folders. Run 'passstore status' for the checks."])
         case let .system(call, value):
             CLIFailure(.appUnavailable, "Could not connect to PassStore (\(call): \(String(cString: strerror(value)))).")
         }
@@ -165,9 +232,9 @@ public final class Session {
             case EventKind.awaitingUnlock?:
                 return CLIFailure(.lockedTimeout, "Timed out: PassStore stayed locked.", details: ["Unlock PassStore, then run the command again."])
             case EventKind.awaitingApproval?:
-                return CLIFailure(.denied, "Timed out: the request was not approved in PassStore.")
+                return CLIFailure(.denied, "Timed out: the request was not approved in PassStore.", reason: .timeout)
             default:
-                return CLIFailure(.appUnavailable, "Timed out: PassStore did not answer during \(phase).")
+                return CLIFailure(.appUnavailable, "Timed out: PassStore did not answer during \(phase).", reason: .timeout)
             }
         case .closed:
             return CLIFailure(.appUnavailable, "PassStore closed the connection during \(phase).")
@@ -189,6 +256,43 @@ public final class Session {
         case .codeUnavailable: "its code signature could not be read"
         case .invalidRequirement: "the expected signature could not be expressed"
         case .requirementNotSatisfied: "its code signature does not match"
+        }
+    }
+}
+
+/// The outcome of re-checking the binding after a frame.
+enum BindingCheck: Equatable {
+    case intact
+    /// The app closed the connection; acceptable only after a final frame.
+    case closed
+    case broken(String)
+}
+
+extension PeerBinding {
+    func verify(_ client: SocketClient, trust: ServerTrust, final: Bool) -> BindingCheck {
+        switch reverify(socket: client.descriptor, requirement: trust.check) {
+        case .intact:
+            return .intact
+        case .tokenUnavailable(.systemError(errno: ENOTCONN)):
+            return .closed
+        case .tokenUnavailable:
+            return .broken("its identity could not be read again")
+        case let .changed(current):
+            return .broken(current.pid == token.pid
+                ? "process \(current.pid) is now running another program"
+                : "process \(current.pid) is using the socket, not \(token.pid)")
+        case let .requirementNotSatisfied(rejection):
+            return .broken(Session.describe(rejection))
+        }
+    }
+
+    /// Throws unless the binding is intact, or (`final` only) the app has closed.
+    func require(_ client: SocketClient, trust: ServerTrust, final: Bool) throws(CLIFailure) {
+        switch verify(client, trust: trust, final: final) {
+        case .intact: return
+        case .closed where final: return
+        case .closed: throw Session.peerChanged("the connection closed before the answer could be checked")
+        case let .broken(reason): throw Session.peerChanged(reason)
         }
     }
 }

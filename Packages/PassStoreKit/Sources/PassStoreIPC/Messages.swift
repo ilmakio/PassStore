@@ -217,11 +217,17 @@ public struct ClientHello: Codable, Hashable, Sendable {
     public var proto: Int
     public var cliVersion: String
     public var cliBuild: String
+    /// Fresh random bytes the app must echo in its `hello` (`ServerHello.nonce`). Optional and
+    /// additive: an app that does not know the field ignores it. A reply that does not echo it
+    /// was not written in answer to this connection's `hello` (for example, written in advance
+    /// by a listener that then `exec`'d a signed program), and the tool refuses it.
+    public var nonce: Data?
 
-    public init(proto: Int = ProtocolVersion.current, cliVersion: String, cliBuild: String) {
+    public init(proto: Int = ProtocolVersion.current, cliVersion: String, cliBuild: String, nonce: Data? = nil) {
         self.proto = proto
         self.cliVersion = cliVersion
         self.cliBuild = cliBuild
+        self.nonce = nonce
     }
 }
 
@@ -356,14 +362,17 @@ public struct ServerHello: Codable, Hashable, Sendable {
     public var maxProto: Int
     /// Optional features this app serves within the negotiated version. Empty in version 1.
     public var capabilities: [String]
+    /// `ClientHello.nonce`, echoed. Absent when the tool sent none.
+    public var nonce: Data?
 
-    public init(proto: Int, appVersion: String, appBuild: String, minProto: Int, maxProto: Int, capabilities: [String] = []) {
+    public init(proto: Int, appVersion: String, appBuild: String, minProto: Int, maxProto: Int, capabilities: [String] = [], nonce: Data? = nil) {
         self.proto = proto
         self.appVersion = appVersion
         self.appBuild = appBuild
         self.minProto = minProto
         self.maxProto = maxProto
         self.capabilities = capabilities
+        self.nonce = nonce
     }
 
     public init(from decoder: Decoder) throws {
@@ -374,6 +383,7 @@ public struct ServerHello: Codable, Hashable, Sendable {
         minProto = try container.decode(Int.self, forKey: .minProto)
         maxProto = try container.decode(Int.self, forKey: .maxProto)
         capabilities = try container.decodeIfPresent([String].self, forKey: .capabilities) ?? []
+        nonce = try container.decodeIfPresent(Data.self, forKey: .nonce)
     }
 }
 

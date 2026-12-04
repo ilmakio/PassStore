@@ -5,26 +5,54 @@ import PassStoreIPC
 /// tool's side of the mutual check).
 ///
 /// - A tool signed by a developer team holds the listener to `identifier "app.makio.PassStore"`
-///   signed by the *same* team. A development pin never weakens this.
+///   signed by the *same* team. A release build of the tool also requires what the app requires
+///   of the tool: a Developer ID Application signature
+///   (`PeerCodeRequirement.releaseDistributionClause`), no `get-task-allow`, and the hardened
+///   runtime. A development pin never weakens any of this.
 /// - An unsigned or ad-hoc tool cannot know which team to expect. It refuses to connect unless
 ///   a DEBUG build is given an explicit development pin (`PASSSTORE_DEV_APP_CDHASH`), and then it
 ///   warns on every connection that the app's signature is not verified.
+///
+/// The check runs at connect and again after every message received (`Session`), through a
+/// `PeerBinding`: a process cannot pass it once and then hand the socket to another.
 public enum ServerTrust: Hashable, Sendable {
-    case verified(PeerCodeRequirement)
+    /// `distribution`: the release clause and the hardened runtime are required too.
+    case verified(PeerCodeRequirement, distribution: Bool)
     case development(PeerCodeRequirement)
     case unverifiable(String)
 
     public var requirement: PeerCodeRequirement? {
         switch self {
-        case let .verified(requirement), let .development(requirement): requirement
+        case let .verified(requirement, _), let .development(requirement): requirement
         case .unverifiable: nil
+        }
+    }
+
+    /// Holds the process `token` names to this trust.
+    public func check(_ token: PeerAuditToken) -> PeerRequirementResult {
+        switch self {
+        case .unverifiable:
+            return .rejected(.invalidRequirement(status: errSecCSReqFailed))
+        case let .development(requirement), let .verified(requirement, false):
+            return CodeSigning.check(token, satisfies: requirement)
+        case let .verified(requirement, true):
+            let text = requirement.requirementText + " and " + PeerCodeRequirement.releaseDistributionClause
+            let result = CodeSigning.check(token, satisfiesRequirementText: text)
+            guard result.isSatisfied else { return result }
+            guard CodeSigning.identity(of: token).value?.isHardenedRuntime == true else {
+                return .rejected(.requirementNotSatisfied(status: errSecCSReqFailed))
+            }
+            return .satisfied
         }
     }
 
     /// One line for `status`.
     public var summary: String {
         switch self {
-        case let .verified(.teamAndIdentifier(team, _)): "verified (PassStore signed by team \(team))"
+        case let .verified(.teamAndIdentifier(team, _), distribution):
+            distribution
+                ? "verified: PassStore signed with Developer ID by team \(team), hardened, not debuggable"
+                : "verified: PassStore signed by team \(team) (development build of passstore)"
         case .verified: "verified"
         case .development: "NOT verified: unsigned development build, PassStore pinned by cdhash"
         case .unverifiable: "cannot be verified: this passstore is not signed"
@@ -36,7 +64,8 @@ public enum ServerTrust: Hashable, Sendable {
     public static func resolve(
         ownIdentity: Observed<CodeIdentity>,
         pinSetting: String?,
-        enclosingAppBundle: String?
+        enclosingAppBundle: String?,
+        requireDistribution: Bool = !BuildInfo.isDevelopmentBuild
     ) -> ServerTrust {
         var pin: DevelopmentPin?
         if let pinSetting {
@@ -51,7 +80,7 @@ public enum ServerTrust: Hashable, Sendable {
             developmentPin: pin
         ) {
         case let .success(requirement):
-            return requirement.isDevelopment ? .development(requirement) : .verified(requirement)
+            return requirement.isDevelopment ? .development(requirement) : .verified(requirement, distribution: requireDistribution)
         case .failure:
             var message = "This passstore is not signed by a developer team, so it cannot verify that the process on cli.sock is PassStore. Use the passstore inside a signed PassStore.app."
             if BuildInfo.isDevelopmentBuild {

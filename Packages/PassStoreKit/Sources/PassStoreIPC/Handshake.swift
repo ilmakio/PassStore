@@ -94,7 +94,8 @@ public enum Handshake {
             appBuild: app.build,
             minProto: supported.lowerBound,
             maxProto: supported.upperBound,
-            capabilities: accepted ? capabilities.sorted() : []
+            capabilities: accepted ? capabilities.sorted() : [],
+            nonce: hello.nonce
         )
         guard !accepted else { return .accept(reply) }
         let mismatch: VersionMismatch = hello.proto > supported.upperBound

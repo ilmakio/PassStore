@@ -33,20 +33,16 @@ public enum AppLauncher {
         return plist["CFBundleIdentifier"] as? String == PassStoreSigningIdentifier.app
     }
 
-    /// Opens `bundle` without bringing it to the front. Returns whether `open` succeeded.
+    /// Opens `bundle` without bringing it to the front (`open -g`, started through
+    /// `ChildProcess`, so it inherits nothing). Returns whether `open` succeeded.
     public static func open(_ bundle: String) -> Bool {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-g", bundle]
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-        } catch {
+        guard let child = try? ChildProcess.spawn("/usr/bin/open", arguments: ["-g", bundle], environment: ["PATH": "/usr/bin:/bin"]) else {
             return false
         }
-        process.waitUntilExit()
-        return process.terminationStatus == 0
+        guard let status = child.wait(timeout: 15) else {
+            child.kill()
+            return false
+        }
+        return ChildProcess.exitCode(status) == 0
     }
 }
