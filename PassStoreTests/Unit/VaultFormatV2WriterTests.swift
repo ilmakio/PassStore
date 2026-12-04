@@ -220,18 +220,35 @@ struct VaultFormatV2WriterTests {
         #expect(session.localState.seenRecord(for: opened.header.vaultID)?.generation == 2)
     }
 
-    @Test func whatExistsForFormatOneOnlyIsRefusedRatherThanMisreported() async throws {
+    /// Part 7 made the rollback copy and the password change work for a session that writes
+    /// format 2 (`VaultFormatV2RotationTests`). With the flag off the session only reads, and
+    /// each of them is refused without touching the folder.
+    @Test func withTheFlagOffTheRollbackCopyAndThePasswordChangeAreRefused() async throws {
         let directory = try Self.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let session = Self.makeSession(directory: directory)
+        let defaults = Self.defaults()
+        let session = Self.makeSession(directory: directory, defaults: defaults)
         session.manager.createVaultSynchronously(password: V2Fixtures.password)
-        let before = try Self.read("vault.v2", in: directory)
-        #expect(throws: VaultCryptoError.unavailableInVaultFormatV2) { try session.manager.writeRollbackCopy() }
-        #expect(throws: VaultCryptoError.unavailableInVaultFormatV2) { try session.manager.restoreRollbackCopy() }
-        await #expect(throws: VaultCryptoError.unavailableInVaultFormatV2) {
+        try session.manager.writeRollbackCopy()
+        session.manager.lock()
+        let before = try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
+        let vaultFile = try Self.read("vault.v2", in: directory)
+        let rollback = try Self.read("vault.v2.rollback", in: directory)
+
+        defaults.set(false, forKey: AppSettingsStore.vaultFormatV2Key)
+        #expect(session.manager.unlockWithPasswordSynchronously(V2Fixtures.password))
+        #expect(!session.manager.canRotateVaultKey)
+        let readOnly = VaultCryptoError.vaultIsReadOnly(featureName: "vault format 2", minimumAppVersion: "2.0")
+        #expect(throws: readOnly) { try session.manager.writeRollbackCopy() }
+        #expect(throws: readOnly) { try session.manager.restoreRollbackCopy() }
+        #expect(throws: readOnly) { try session.manager.discardRollbackCopy() }
+        await #expect(throws: readOnly) {
             try await session.manager.changeMasterPassword(current: V2Fixtures.password, to: "another-master-password")
         }
-        #expect(try Self.read("vault.v2", in: directory) == before)
+        await #expect(throws: readOnly) { try await session.manager.rotateVaultKey(password: V2Fixtures.password) }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted() == before)
+        #expect(try Self.read("vault.v2", in: directory) == vaultFile)
+        #expect(try Self.read("vault.v2.rollback", in: directory) == rollback)
         #expect(session.manager.lockState == .unlocked)
     }
 
@@ -497,7 +514,8 @@ struct VaultFormatV2WriterTests {
         #expect(!parallel.possiblePowerLoss)
         session.manager.declineOfferedVaultVersion()
 
-        // This Mac has accepted epoch 2; a copy from epoch 1 can only be declined.
+        // This Mac has accepted epoch 2; a copy from epoch 1 can be used only by rotating again
+        // (`VaultFormatV2RotationTests`). Declining it leaves everything as it was.
         let rotated = try V2.rotate(
             vault, currentPassword: V2Fixtures.password, newPassword: V2Fixtures.password,
             newEpoch: 2, policy: V2Fixtures.policy
@@ -514,12 +532,12 @@ struct VaultFormatV2WriterTests {
         #expect(!session.manager.unlockWithPasswordSynchronously(V2Fixtures.password))
         let olderKey = try #require(session.manager.pendingVersionDecision)
         #expect(olderKey.kind == .olderKey)
-        #expect(!olderKey.canUseIt)
-        session.manager.useOfferedVaultVersion()
+        #expect(olderKey.rotates)
+        session.manager.declineOfferedVaultVersion()
         #expect(session.manager.lockState == .locked)
         #expect(session.localState.seenRecord(for: vault.key.vaultID)?.epoch == 2)
-        session.manager.declineOfferedVaultVersion()
         #expect(session.manager.pendingVersionDecision == nil)
+        #expect(try Self.read("vault.v2", in: directory) == mine)
     }
 
     @Test func withTheFlagOffAnOlderVersionStillOpensReadOnly() throws {

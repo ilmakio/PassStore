@@ -3374,7 +3374,9 @@ private struct MasterPasswordSection: View {
 
             lastChangedRow
 
-            Text("Your master password unwraps the vault key. Changing it does not re-encrypt your secrets and does not affect Touch ID.")
+            Text(sessionManager.canRotateVaultKey
+                ? "Your master password protects the vault key. Changing it also gives the vault a new key, so copies of the vault folder from before stop opening what you save afterwards."
+                : "Your master password unwraps the vault key. Changing it does not re-encrypt your secrets and does not affect Touch ID.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -3384,6 +3386,10 @@ private struct MasterPasswordSection: View {
                 isExpanded = true
             }
             .accessibilityIdentifier("settings-change-master-password")
+
+            if sessionManager.canRotateVaultKey {
+                RotateVaultKeyControls(sessionManager: sessionManager)
+            }
 
             if history.count > 1 {
                 Button(isHistoryExpanded ? "Hide history" : "Show history (\(history.count))") {

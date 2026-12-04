@@ -1701,6 +1701,8 @@ final class VaultViewModel {
         pendingExportData = nil
         exportFileDocument = nil
         isPresentingExportFileExporter = false
+        locksAfterBackupExport = false
+        isEnteringChangedVaultPassword = false
         pendingImportFileData = nil
         importExportSelectedFileName = nil
         stagedImport = nil
@@ -3941,16 +3943,21 @@ final class VaultViewModel {
     /// than the one this Mac last opened is offered for confirmation first
     /// (`vaultVersionDecision`).
     func reloadVaultFromDisk() {
-        do {
-            try container.sessionManager.reloadFromDisk()
-            guard container.sessionManager.pendingVersionDecision == nil else { return }
-            reload()
-            lastActionMessage = "Reloaded the vault from disk."
-        } catch {
-            // A failure that locked the vault takes its contents with it; one that did not
-            // (a damaged or missing file) leaves the session, and this window, as they were.
-            if container.sessionManager.lockState != .unlocked { clearUnlockedState() }
-            presentFailure("Couldn’t Reload Vault", message: error.localizedDescription)
+        Task {
+            do {
+                // The other version is read and decrypted off the main actor.
+                try await container.sessionManager.reloadFromDiskInBackground()
+                guard container.sessionManager.pendingVersionDecision == nil else { return }
+                reload()
+                lastActionMessage = "Reloaded the vault from disk."
+            } catch is CancellationError {
+                // The vault locked, or changed, meanwhile.
+            } catch {
+                // A failure that locked the vault takes its contents with it; one that did not
+                // (a damaged or missing file) leaves the session, and this window, as they were.
+                if container.sessionManager.lockState != .unlocked { clearUnlockedState() }
+                presentFailure("Couldn’t Reload Vault", message: error.localizedDescription)
+            }
         }
     }
 
@@ -3983,12 +3990,47 @@ final class VaultViewModel {
 
     /// Keeps this session's edits and writes over the version on disk.
     func overwriteVaultOnDisk() {
-        do {
-            try container.sessionManager.overwriteForeignChange()
-            lastActionMessage = "Your version of the vault was saved."
-        } catch {
-            presentFailure("Couldn’t Save Vault", message: error.localizedDescription)
+        Task {
+            do {
+                // The other version is authenticated off the main actor.
+                try await container.sessionManager.overwriteForeignChangeInBackground()
+                lastActionMessage = "Your version of the vault was saved."
+            } catch is CancellationError {
+                // The vault locked, or changed, meanwhile.
+            } catch {
+                presentFailure("Couldn’t Save Vault", message: error.localizedDescription)
+            }
         }
+    }
+
+    // MARK: - The key changed on another Mac (P2)
+
+    /// Shows the sheet that asks for the vault's current master password ("Enter New Password…").
+    var isEnteringChangedVaultPassword = false
+
+    /// Opens the folder's version with `password`; this session moves to its key and the
+    /// conflict alert follows. Nil on success, otherwise what to show in the sheet.
+    func submitChangedVaultPassword(_ password: String) async -> String? {
+        do {
+            try await container.sessionManager.adoptFormatV2KeyChangedElsewhere(password: password)
+            isEnteringChangedVaultPassword = false
+            return nil
+        } catch is CancellationError {
+            isEnteringChangedVaultPassword = false
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    /// Set by "Save My Changes as a Backup…": the vault locks once the backup file is written.
+    @ObservationIgnored private var locksAfterBackupExport = false
+
+    /// "Save My Changes as a Backup…": the usual encrypted `.pstore` export, which needs no vault
+    /// key, then Lock once it is saved (design §4).
+    func saveChangesAsBackupThenLock() {
+        locksAfterBackupExport = true
+        activeSheet = .export
     }
 
     // MARK: - Importing from developer tools
@@ -4401,7 +4443,10 @@ final class VaultViewModel {
 
     /// Run after the export SwiftUI sheet dismisses; presents the system save UI via SwiftUI `fileExporter` (works with App Sandbox write entitlement).
     func completeExportAfterSheetDismissed() {
-        guard let data = pendingExportData else { return }
+        guard let data = pendingExportData else {
+            locksAfterBackupExport = false
+            return
+        }
         pendingExportData = nil
         exportFileDocument = JSONExportDocument(data: data)
         isPresentingExportFileExporter = true
@@ -4410,10 +4455,13 @@ final class VaultViewModel {
     func handleExportFileCompletion(_ result: Result<URL, Error>) {
         exportFileDocument = nil
         isPresentingExportFileExporter = false
+        let locksNow = locksAfterBackupExport
+        locksAfterBackupExport = false
         switch result {
         case .success:
             // The file is on disk: the only moment a backup has actually been made.
             backup.recordSuccessfulExport()
+            if locksNow { container.sessionManager.lock() }
         case let .failure(error):
             let ns = error as NSError
             if ns.domain == NSCocoaErrorDomain, ns.code == NSUserCancelledError { return }

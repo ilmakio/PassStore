@@ -62,8 +62,9 @@ enum VaultCryptoError: LocalizedError, Equatable {
     /// A new vault was not written: a vault file appeared in the folder while it was being
     /// created, and was left alone.
     case vaultCreatedElsewhere
-    /// The operation exists for format 1 vaults only so far (rollback copy, password change).
-    case unavailableInVaultFormatV2
+    /// The vault file in the folder is another vault, or a copy older than the one this Mac last
+    /// opened: no way forward for the changes of the session that found it.
+    case vaultReplacedInFolder
 
     var errorDescription: String? {
         switch self {
@@ -129,8 +130,8 @@ enum VaultCryptoError: LocalizedError, Equatable {
             "The vault's password settings changed on another Mac. Unlock with your master password."
         case .vaultCreatedElsewhere:
             "Another vault appeared in this folder while yours was being created, so nothing was written over it. Unlock that vault, or choose another folder."
-        case .unavailableInVaultFormatV2:
-            "This is not available yet for a vault in the PassStore 2 format."
+        case .vaultReplacedInFolder:
+            "The vault file in the folder is another vault, or a copy older than the one this Mac last opened. Nothing was changed. Save your changes as a backup, or lock."
         }
     }
 }
@@ -2003,6 +2004,77 @@ extension FileEncryptedVaultStore: FormatV2VaultSource {
             throw VaultCryptoError.vaultChangedElsewhere
         }
         try fileSystem.writeDurably(bytes, to: primaryPackageURL, exclusively: expected == .absent)
+    }
+
+    // MARK: Format 2 rollback copy and recovery
+
+    private func formatV2RollbackURL(pending: Bool) -> URL {
+        directoryURL.appendingPathComponent(VaultFolderClassifier.rollbackName(pending: pending), isDirectory: false)
+    }
+
+    func formatV2RollbackDate() -> Date? {
+        fileSystem.modificationDate(at: formatV2RollbackURL(pending: false))
+    }
+
+    func writeFormatV2Rollback(_ bytes: Data, pending: Bool) throws {
+        try fileSystem.writeDurably(bytes, to: formatV2RollbackURL(pending: pending))
+    }
+
+    func promotePendingFormatV2Rollback() throws {
+        try fileSystem.rename(formatV2RollbackURL(pending: true), to: formatV2RollbackURL(pending: false))
+        _ = try? fileSystem.synchronizeDirectory(at: directoryURL, .full)
+    }
+
+    func synchronizeFormatV2Folder() -> Bool {
+        (try? fileSystem.synchronizeDirectory(at: directoryURL, .full)) == true
+    }
+
+    func removeFormatV2Rollback(pending: Bool) throws {
+        try removeExistingFiles([formatV2RollbackURL(pending: pending)])
+    }
+
+    func tidyFormatV2Folder(openedWith header: VaultFormatV2.Header) {
+        let classifier = folderClassifier()
+        let pendingURL = formatV2RollbackURL(pending: true)
+        let preV2URL = directoryURL.appendingPathComponent(VaultArtifacts.preV2Copy, isDirectory: false)
+        // R3–R5: a staged copy under the vault's own key is the one a committed rotation could not
+        // move into place yet; any other belongs to a rotation that never committed.
+        var promotesPending = false
+        if fileSystem.linkStatus(at: pendingURL) != nil {
+            if let staged = classifier.probeRollbackPreamble(pending: true), Self.isUnderKey(of: header, staged) {
+                promotesPending = true
+            } else {
+                try? removeFormatV2Rollback(pending: true)
+            }
+        }
+        // A copy of this vault under an earlier key can never be restored (a restore needs the
+        // session's key), and it still opens for whoever holds the retired one. A copy of another
+        // vault, or one that does not parse, is not this session's to judge.
+        let retiredCopy = !promotesPending && classifier.probeRollbackPreamble(pending: false).map {
+            $0.vaultID == header.vaultID && $0.keyEpoch < header.keyEpoch
+        } == true
+        // R7: the format 1 copy kept from before the upgrade opens with the password of that time.
+        // Once the key has been rotated since, that password may be a retired one.
+        let retiredPreV2 = header.migratedFrom.map { header.keyEpoch > $0.migrationEpoch } == true
+            && fileSystem.linkStatus(at: preV2URL) != nil
+        // Each of these is right only for the `vault.v2` just opened, which a crash may not have let
+        // reach the disk yet: a power cut could then keep the cleanup and lose that file. So the
+        // folder is flushed first, and nothing happens unless that worked.
+        if promotesPending || retiredCopy || retiredPreV2, synchronizeFormatV2Folder() {
+            if promotesPending { try? promotePendingFormatV2Rollback() }
+            if retiredCopy { try? removeFormatV2Rollback(pending: false) }
+            if retiredPreV2 { try? removeExistingFiles([preV2URL]) }
+        }
+        // Interrupted format 2 writes. Only names a format 2 write gives its temporary files, and
+        // only old ones: a fresh one may be another Mac's save in progress.
+        let leftovers = leftoverTemporaryFiles(olderThan: Self.staleTemporaryFileAge)
+            .filter { VaultArtifacts.isFormatV2TemporaryFile($0.lastPathComponent) }
+        try? removeExistingFiles(leftovers)
+    }
+
+    private static func isUnderKey(of header: VaultFormatV2.Header, _ preamble: VaultFormatV2.Preamble) -> Bool {
+        preamble.vaultID == header.vaultID && preamble.keyEpoch == header.keyEpoch
+            && VaultFormatV2.constantTimeEquals(preamble.keyID, header.keyID)
     }
 }
 

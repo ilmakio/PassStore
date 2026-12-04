@@ -266,6 +266,8 @@ struct AppView: View {
         case .useOtherVersion: viewModel.reloadVaultFromDisk()
         case .lock: viewModel.lockAfterForeignVaultChange()
         case .decideLater: viewModel.dismissForeignVaultChangeNotice()
+        case .enterNewPassword: viewModel.isEnteringChangedVaultPassword = true
+        case .saveBackupThenLock: viewModel.saveChangesAsBackupThenLock()
         case .useThisVersion: viewModel.useOfferedVaultVersion()
         case .decline: viewModel.declineOfferedVaultVersion()
         }
@@ -4153,6 +4155,10 @@ private struct VaultFileAlerts: ViewModifier {
                 }
             } message: { decision in
                 Text(decision.message)
+            }
+            // P2 "Enter New Password…".
+            .sheet(isPresented: $viewModel.isEnteringChangedVaultPassword) {
+                ChangedVaultPasswordSheet(viewModel: viewModel)
             }
     }
 }

@@ -14,6 +14,7 @@ import Foundation
 final class VaultFormatV2LocalState {
     static let seenKey = "vault.v2.seen"
     static let touchIDKey = "vault.v2.touchID"
+    static let keyChangeKey = "vault.v2.keyChange"
     static let maximumSeenRecords = 16
     static let maximumTouchIDFlags = 16
     /// Far above 16 records of at most 32 identities; a larger value is not ours.
@@ -38,10 +39,12 @@ final class VaultFormatV2LocalState {
 
     /// Records `header` as the version this Mac now holds. Call only with an authenticated header
     /// that the owner has accepted (`freshness == .accept`, or a prompt answered).
-    func recordAccepted(_ header: VaultFormatV2.Header, at date: Date = .now) {
+    /// `parentEpoch`: the epoch of the version `header` replaced, when it is not `header`'s own
+    /// (the first write under a new key).
+    func recordAccepted(_ header: VaultFormatV2.Header, parentEpoch: UInt32? = nil, at date: Date = .now) {
         var records = loadSeen()
         let key = header.vaultID.v2LowercaseHex
-        records[key] = VaultFormatV2SeenRecord(accepting: header, at: date, previous: records[key])
+        records[key] = VaultFormatV2SeenRecord(accepting: header, at: date, previous: records[key], parentEpoch: parentEpoch)
         while records.count > Self.maximumSeenRecords,
               let oldest = records.min(by: { $0.value.acceptedAt < $1.value.acceptedAt })?.key {
             records.removeValue(forKey: oldest)
@@ -139,9 +142,32 @@ final class VaultFormatV2LocalState {
         (defaults.dictionary(forKey: Self.touchIDKey) ?? [:]).compactMapValues { $0 as? Data }
     }
 
+    // MARK: Key change journal (design §4 R2)
+
+    /// The rotation this Mac started and has not finished, if any. One at a time.
+    var keyChangeJournal: VaultFormatV2KeyChangeJournal? {
+        guard let data = defaults.data(forKey: Self.keyChangeKey), data.count <= 1_024,
+              let journal = try? JSONDecoder().decode(VaultFormatV2KeyChangeJournal.self, from: data),
+              journal.vaultID.count == VaultFormatV2.identifierLength,
+              journal.fromKeyID.count == VaultFormatV2.identifierLength,
+              journal.toKeyID.count == VaultFormatV2.identifierLength else { return nil }
+        return journal
+    }
+
+    func beginKeyChange(_ journal: VaultFormatV2KeyChangeJournal) {
+        guard let data = try? JSONEncoder().encode(journal) else { return }
+        defaults.set(data, forKey: Self.keyChangeKey)
+    }
+
+    func endKeyChange(for vaultID: Data) {
+        guard keyChangeJournal.map({ $0.vaultID == vaultID }) ?? true else { return }
+        defaults.removeObject(forKey: Self.keyChangeKey)
+    }
+
     /// Erase: forgets everything this Mac kept about the vault.
     func forget(vaultID: Data) {
         removeSeenRecord(for: vaultID)
         removeTouchIDFlag(for: vaultID)
+        endKeyChange(for: vaultID)
     }
 }
