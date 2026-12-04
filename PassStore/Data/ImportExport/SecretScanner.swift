@@ -281,8 +281,14 @@ nonisolated enum SecretScanner {
     /// same binary test, the same line matching. Nothing touches the file system; `path` is only
     /// a label, reported as both the relative and the absolute path.
     ///
-    /// What to do when the vault is locked (fail open or strict) is the caller's concern.
-    static func scan(blobs: [SecretScanBlob], needles: [SecretScanNeedle]) -> SecretScanReport {
+    /// What to do when the vault is locked (fail open or strict) is the caller's concern, and so
+    /// is running it off the main actor: it is as slow as the folder scan. `isCancelled` is
+    /// checked between files and every few thousand lines.
+    static func scan(
+        blobs: [SecretScanBlob],
+        needles: [SecretScanNeedle],
+        isCancelled: () -> Bool = { false }
+    ) -> SecretScanReport {
         guard !needles.isEmpty else {
             return SecretScanReport(root: "", findings: [], filesScanned: 0, secretsChecked: 0, wasTruncated: false)
         }
@@ -290,11 +296,12 @@ nonisolated enum SecretScanner {
         var filesScanned = 0
         var truncated = false
         for blob in blobs {
+            if isCancelled() { truncated = true; break }
             guard blob.data.count <= maximumFileBytes else { continue }
             guard filesScanned < maximumFilesScanned else { truncated = true; break }
             filesScanned += 1
             guard let contents = textContents(of: blob.data) else { continue }
-            findings += Self.findings(in: contents, relativePath: blob.path, absolutePath: blob.path, needles: needles)
+            findings += Self.findings(in: contents, relativePath: blob.path, absolutePath: blob.path, needles: needles, isCancelled: isCancelled)
         }
         return SecretScanReport(
             root: "",
@@ -310,10 +317,12 @@ nonisolated enum SecretScanner {
         in contents: String,
         relativePath: String,
         absolutePath: String,
-        needles: [SecretScanNeedle]
+        needles: [SecretScanNeedle],
+        isCancelled: () -> Bool = { false }
     ) -> [SecretScanFinding] {
         var findings: [SecretScanFinding] = []
         for (index, line) in contents.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+            if index % 4_096 == 4_095, isCancelled() { break }
             guard line.count >= minimumNeedleLength else { continue }
             let haystack = String(line)
             for needle in needles where haystack.contains(needle.value) {
@@ -331,6 +340,15 @@ nonisolated enum SecretScanner {
             }
         }
         return findings
+    }
+
+    /// Lines in `data`, as the line matching splits them: line breaks plus one.
+    static func lineCount(of data: Data) -> Int {
+        data.withUnsafeBytes { bytes in
+            var count = 1
+            for byte in bytes where byte == 0x0A { count += 1 }
+            return count
+        }
     }
 
     private static func sorted(_ findings: [SecretScanFinding]) -> [SecretScanFinding] {

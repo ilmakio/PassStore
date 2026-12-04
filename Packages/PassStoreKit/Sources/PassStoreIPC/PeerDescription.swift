@@ -172,12 +172,29 @@ public struct AncestorProcess: Hashable, Sendable {
     public var executablePath: Observed<String>
     public var startTime: ProcessStartTime
     public var terminal: ControllingTerminal
+    /// Read (by pid, between the two start-time reads) only for an app's main executable:
+    /// whether an app ancestor is really that app decides whether a request counts as coming
+    /// from it. `.notInspected` for every other ancestor.
+    public var codeIdentity: Observed<CodeIdentity>
 
-    public init(pid: pid_t, executablePath: Observed<String>, startTime: ProcessStartTime, terminal: ControllingTerminal) {
+    public init(
+        pid: pid_t,
+        executablePath: Observed<String>,
+        startTime: ProcessStartTime,
+        terminal: ControllingTerminal,
+        codeIdentity: Observed<CodeIdentity> = .notDetermined(.notInspected)
+    ) {
         self.pid = pid
         self.executablePath = executablePath
         self.startTime = startTime
         self.terminal = terminal
+        self.codeIdentity = codeIdentity
+    }
+
+    /// An app's main executable whose signature chains to Apple or a developer team.
+    public var isVerifiedApplication: Bool {
+        guard let path = executablePath.value, OriginClassifier.isApplicationMainExecutable(path) else { return false }
+        return codeIdentity.value?.isAttested ?? false
     }
 }
 

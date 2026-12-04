@@ -51,7 +51,7 @@ struct ApprovalPromptTests {
             == "Allow completing item names in items without a workspace, archived included?")
         #expect(try prompt(Requests.list).windowOffer?.label == "Allow for 15 min in this terminal")
         #expect(try prompt(Requests.scanStaged).headline == "Allow checking the staged files of /Users/example/code/api for vault secrets?")
-        #expect(try prompt(Requests.scanStaged, from: Peers.ide).windowOffer?.label == "Allow for 1 h in this app")
+        #expect(try prompt(Requests.scanStaged, from: Peers.ide).windowOffer == nil)
         #expect(try prompt(Requests.scanPaths).headline == "Allow checking files for vault secrets?")
     }
 
@@ -82,14 +82,14 @@ struct ApprovalPromptTests {
     }
 
     @Test func notesForUnusualRequesters() throws {
-        let tmux = Peers.make(terminal: .device(0x1000003, name: "ttys003"), ancestors: [
+        let adHoc = Peers.make(terminal: .device(0x1000003, name: "ttys003"), ancestors: [
             Peers.ancestor(800, "/bin/zsh", terminal: .device(0x1000003, name: "ttys003"), offset: 1),
-            Peers.ancestor(600, "/opt/homebrew/bin/tmux", offset: 50),
+            Peers.ancestor(500, "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal", offset: 5000),
             Peers.launchd,
         ], identity: .observed(CodeIdentity(signingIdentifier: "passstore", teamIdentifier: nil, validityError: nil, anchor: .adHoc,
                                             isPlatformBinary: false, isHardenedRuntime: false, cdhash: Data(count: 20))))
-        let value = try prompt(Requests.list, from: tmux)
-        #expect(value.notes == [.terminalWithoutApplication, .requesterNotAttested])
+        let value = try prompt(Requests.list, from: adHoc)
+        #expect(value.notes == [.requesterNotAttested])
         #expect(value.requester.identityLine == "Ad-hoc signed (no developer identity); claims to be “passstore”.")
     }
 
@@ -118,11 +118,22 @@ struct ApprovalQueueTests {
         return (first, duplicate, other)
     }
 
+    /// The default: one prompt per request, even an identical one from the same terminal.
+    @Test func identicalRequestsAreNotMergedByDefault() throws {
+        let (first, duplicate, _) = try prompts()
+        var queue = ApprovalQueue<Int>()
+        do { let result = queue.enqueue(first, ticket: 1); #expect(result == .present) }
+        do { let result = queue.enqueue(duplicate, ticket: 2); #expect(result == .queued(position: 1)) }
+        #expect(queue.completeCurrent().answered == [1])
+        #expect(queue.current?.id == duplicate.id)
+        #expect(queue.completeCurrent().answered == [2])
+    }
+
     @Test func fifoWithCoalescing() throws {
         let (first, duplicate, other) = try prompts()
         #expect(first.id != duplicate.id)
         #expect(first.coalescingKey == duplicate.coalescingKey)
-        var queue = ApprovalQueue<Int>()
+        var queue = ApprovalQueue<Int>(coalescesIdenticalRequests: true)
         do { let result = queue.enqueue(first, ticket: 1); #expect(result == .present) }
         do { let result = queue.enqueue(other, ticket: 2); #expect(result == .queued(position: 1)) }
         do { let result = queue.enqueue(duplicate, ticket: 3); #expect(result == .joined(first.id)) }
@@ -147,7 +158,7 @@ struct ApprovalQueueTests {
 
     @Test func withdrawingAndCapacity() throws {
         let (first, duplicate, other) = try prompts()
-        var queue = ApprovalQueue<Int>(capacity: 2)
+        var queue = ApprovalQueue<Int>(capacity: 2, coalescesIdenticalRequests: true)
         _ = queue.enqueue(first, ticket: 1)
         _ = queue.enqueue(duplicate, ticket: 2)
         _ = queue.enqueue(other, ticket: 3)

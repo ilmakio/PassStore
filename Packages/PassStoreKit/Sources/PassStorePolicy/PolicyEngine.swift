@@ -176,8 +176,11 @@ public struct PolicyEngine: Sendable {
                 variables: Set(run.variables.map { VariableBinding(name: $0.name, source: $0.source) }),
                 allowReserved: run.allowReserved
             )
-        case let .scanStaged(scan):
-            return .stagedScan(session: session, repositoryPath: scan.repositoryPath)
+        case .scanStaged:
+            // No window: the repository path is only what the client claims, and each scan is
+            // a match/no-match test of uploaded text against every stored secret. A window would
+            // turn one approval into an unlimited guessing oracle.
+            return nil
         case let .sshSign(sign):
             guard sign.forwarding != .forwarded else { return nil }
             switch sign.purpose {

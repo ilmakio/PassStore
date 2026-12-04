@@ -105,7 +105,7 @@ private struct ApprovalRequestView: View {
                 }
             }
 
-            let lines = ApprovalText.subjectLines(prompt.subject)
+            let lines = ApprovalText.subjectLines(prompt.subject) + model.extraLines.map(ApprovalText.clean)
             if !lines.isEmpty {
                 VStack(alignment: .leading, spacing: VaultSpacing.hair) {
                     ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
@@ -114,6 +114,27 @@ private struct ApprovalRequestView: View {
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                }
+            }
+
+            // The whole command, one argument per line: the headline above is shortened, and
+            // a window binds to exactly this.
+            if case let .run(run) = prompt.subject {
+                let command = ApprovalText.commandLines(run)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: VaultSpacing.hair) {
+                        ForEach(Array(command.lines.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.vaultValueSmall)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .frame(maxHeight: 180)
+                if command.isTruncated {
+                    VaultNote(text: "The command is too long to show in full, so it can only be allowed once.", tone: .warning)
                 }
             }
 
@@ -148,7 +169,7 @@ private struct ApprovalRequestView: View {
                     .buttonStyle(VaultButtonStyle(.secondary))
                     .keyboardShortcut(.cancelAction)
                 Spacer(minLength: 0)
-                if let offer = prompt.windowOffer {
+                if let offer = model.windowOffer {
                     Button(offer.label) { model.choose(.allowForWindow) }
                         .buttonStyle(VaultButtonStyle(.secondary))
                 }
@@ -208,15 +229,15 @@ private struct UnlockRequestView: View {
 /// The panel's wording. Requester-supplied text (argv, paths, references) is cleaned of control
 /// and bidirectional-formatting characters, so it cannot make the panel read differently from
 /// what is asked.
-enum ApprovalText {
+nonisolated enum ApprovalText {
     static func subjectLines(_ subject: PromptSubject) -> [String] {
         switch subject {
         case let .value(access, _):
             return ["Item: \(clean(access.itemTitle))", "Field: \(clean(access.fieldLabel))"]
         case let .run(run):
             var lines = [
-                "Command: \(clean(run.executablePath))",
-                "In: \(clean(run.workingDirectory))"
+                "Program: \(visible(run.executablePath))",
+                "In: \(visible(run.workingDirectory))"
             ]
             let names = run.variables.map(\.name).sorted()
             if !names.isEmpty { lines.append("Variables: \(clean(names.joined(separator: ", ")))") }
@@ -241,6 +262,86 @@ enum ApprovalText {
         case .requesterNotAttested:
             "The requester's code signature is not vouched for by Apple or a developer team."
         }
+    }
+
+    // MARK: Showing a command exactly
+
+    /// Arguments shown before the list is cut.
+    static let maximumShownArguments = 100
+    /// Characters of one argument's visible form shown before it is cut.
+    static let maximumShownArgumentLength = 1_000
+
+    /// Every argument on its own line (`[0] npm`), shell-quoted where needed, with whitespace
+    /// runs and invisible characters spelled out (`visible(_:)`). `isTruncated` is true when
+    /// anything was left out; the panel then says so and offers no window.
+    static func commandLines(_ run: RunAccess) -> (lines: [String], isTruncated: Bool) {
+        var lines: [String] = []
+        var truncated = false
+        for (index, argument) in run.arguments.prefix(maximumShownArguments).enumerated() {
+            var shown = visible(argument)
+            if shown.count > maximumShownArgumentLength {
+                shown = String(shown.prefix(maximumShownArgumentLength)) + " … (cut)"
+                truncated = true
+            }
+            lines.append("[\(index)] \(shown)")
+        }
+        if run.arguments.count > maximumShownArguments {
+            let hidden = run.arguments.count - maximumShownArguments
+            lines.append("… \(hidden) more argument\(hidden == 1 ? "" : "s") not shown")
+            truncated = true
+        }
+        return (lines, truncated)
+    }
+
+    static func isCommandTruncated(_ subject: PromptSubject) -> Bool {
+        guard case let .run(run) = subject else { return false }
+        return commandLines(run).isTruncated
+    }
+
+    /// One argument as it can be read unambiguously: bare if it is plain, otherwise in single
+    /// quotes (`'\''` for a quote). Inside, a run of two or more spaces reads `⟨3 spaces⟩`, a tab
+    /// `⟨tab⟩`, a line break `⟨newline⟩`, and any other control, formatting, bidirectional,
+    /// non-ASCII space, private-use or unassigned character `⟨U+202E⟩`. `⟨` and `⟩` themselves
+    /// are escaped, so the notation cannot be forged.
+    static func visible(_ argument: String) -> String {
+        let plain = !argument.isEmpty && argument.unicodeScalars.allSatisfy { scalar in
+            scalar.isASCII && (CharacterSet.alphanumerics.contains(scalar) || "-_./:=@%+,".unicodeScalars.contains(scalar))
+        }
+        if plain { return argument }
+
+        var body = ""
+        var spaces = 0
+        func flushSpaces() {
+            if spaces == 1 { body += " " } else if spaces > 1 { body += "⟨\(spaces) spaces⟩" }
+            spaces = 0
+        }
+        for scalar in argument.unicodeScalars {
+            if scalar == " " {
+                spaces += 1
+                continue
+            }
+            flushSpaces()
+            switch scalar {
+            case "\t": body += "⟨tab⟩"
+            case "\n": body += "⟨newline⟩"
+            case "'": body += "'\\''"
+            case "⟨", "⟩": body += codePoint(scalar)
+            default:
+                switch scalar.properties.generalCategory {
+                case .control, .format, .lineSeparator, .paragraphSeparator, .spaceSeparator,
+                     .privateUse, .unassigned, .surrogate:
+                    body += codePoint(scalar)
+                default:
+                    body.unicodeScalars.append(scalar)
+                }
+            }
+        }
+        flushSpaces()
+        return "'" + body + "'"
+    }
+
+    private static func codePoint(_ scalar: Unicode.Scalar) -> String {
+        "⟨U+" + String(format: "%04X", scalar.value) + "⟩"
     }
 
     static func clean(_ text: String) -> String {

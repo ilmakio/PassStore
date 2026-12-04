@@ -137,6 +137,20 @@ final class ScriptedHandler: IPCRequestHandling {
         held.removeValue(forKey: connection)?.resume()
     }
 
+    /// The answer to every `scanBegin` before its upload, if any.
+    var preflightAnswer: ServerMessage?
+    private(set) var preflights = 0
+    private(set) var finished: [IPCConnectionID] = []
+
+    func preflightScan(_ begin: ScanBegin, context: IPCRequestContext) -> ServerMessage? {
+        preflights += 1
+        return preflightAnswer
+    }
+
+    func connectionFinished(_ connection: IPCConnectionID) {
+        finished.append(connection)
+    }
+
     func releaseAll() {
         let waiting = held
         held = [:]
@@ -150,6 +164,9 @@ final class ScriptedHandler: IPCRequestHandling {
 final class RecordingPresenter: ApprovalPresenting {
     /// Answer every approval prompt this way, as a person clicking would.
     var autoAnswer: ApprovalChoice?
+    /// Runs synchronously inside every `present`, for races: the coordinator calls `present`
+    /// right after it resumes the request it just answered, before that request runs on.
+    var onPresent: ((ApprovalPanelContent?) -> Void)?
     private(set) var presented: [ApprovalPanelContent?] = []
 
     var approvalCount: Int {
@@ -173,6 +190,7 @@ final class RecordingPresenter: ApprovalPresenting {
 
     func present(_ content: ApprovalPanelContent?) {
         presented.append(content)
+        onPresent?(content)
         if case let .approval(model)? = content, let autoAnswer {
             Task { @MainActor in model.choose(autoAnswer) }
         }
@@ -182,15 +200,32 @@ final class RecordingPresenter: ApprovalPresenting {
 @MainActor
 final class FakeAuthenticator: ApprovalAuthenticating {
     var results: [ApprovalAuthenticationResult] = []
+    /// Keep each evaluation waiting until `finishHeld` or `cancel`, like a sheet left open.
+    var holds = false
     private(set) var calls: [(reason: String, allowsPasswordFallback: Bool)] = []
     private(set) var cancels = 0
+    private var held: CheckedContinuation<ApprovalAuthenticationResult, Never>?
+
+    var isHolding: Bool { held != nil }
 
     func authenticate(reason: String, allowsPasswordFallback: Bool) async -> ApprovalAuthenticationResult {
         calls.append((reason, allowsPasswordFallback))
+        if holds {
+            return await withCheckedContinuation { held = $0 }
+        }
         return results.isEmpty ? .success : results.removeFirst()
     }
 
-    func cancel() { cancels += 1 }
+    func finishHeld(_ result: ApprovalAuthenticationResult = .success) {
+        held?.resume(returning: result)
+        held = nil
+    }
+
+    /// Like `LAContext.invalidate()`: the sheet goes away as cancelled.
+    func cancel() {
+        cancels += 1
+        finishHeld(.cancelled)
+    }
 }
 
 @MainActor
@@ -282,16 +317,30 @@ enum PeerFixture {
     static let start = ProcessStartTime(seconds: 1_800_000_000, microseconds: 0)
     static let tty = ControllingTerminal.device(0x1000003, name: "ttys003")
 
-    static func ancestor(_ pid: pid_t, _ path: String, terminal: ControllingTerminal = .none, offset: UInt64) -> AncestorProcess {
-        AncestorProcess(
+    /// App-shaped ancestors are signed (Apple for `/System/…`, a developer team otherwise)
+    /// unless `verified` is false: a fake `.app` someone put in a cache folder.
+    static func ancestor(_ pid: pid_t, _ path: String, terminal: ControllingTerminal = .none, offset: UInt64, verified: Bool = true) -> AncestorProcess {
+        var identity: Observed<CodeIdentity> = .notDetermined(.notInspected)
+        if OriginClassifier.isApplicationMainExecutable(path) {
+            let isApple = path.hasPrefix("/System/")
+            identity = .observed(CodeIdentity(
+                signingIdentifier: isApple ? "com.apple.Terminal" : "com.example.app",
+                teamIdentifier: verified && !isApple ? "ABCDE12345" : nil,
+                validityError: nil,
+                anchor: verified ? (isApple ? .apple : .developerTeam) : .adHoc,
+                isPlatformBinary: isApple, isHardenedRuntime: true, cdhash: Data(count: 20)
+            ))
+        }
+        return AncestorProcess(
             pid: pid,
             executablePath: .observed(path),
             startTime: ProcessStartTime(seconds: start.seconds - offset, microseconds: 0),
-            terminal: terminal
+            terminal: terminal,
+            codeIdentity: identity
         )
     }
 
-    static func peer(ancestors: [AncestorProcess], pid: pid_t = 900) -> PeerDescription {
+    static func peer(ancestors: [AncestorProcess], pid: pid_t = 900, terminal: ControllingTerminal = tty) -> PeerDescription {
         PeerDescription(
             pid: pid,
             pidVersion: 77,
@@ -299,7 +348,7 @@ enum PeerFixture {
             executablePath: .observed("/Applications/PassStore.app/Contents/Helpers/passstore"),
             codeIdentity: .notDetermined(.notInspected),
             startTime: .observed(start),
-            terminal: .observed(tty),
+            terminal: .observed(terminal),
             workingDirectory: .observed("/Users/example/code/api"),
             ancestors: ancestors,
             ancestryEnd: .reachedLaunchd
@@ -312,6 +361,33 @@ enum PeerFixture {
             ancestor(800, "/bin/zsh", terminal: tty, offset: 10),
             ancestor(700, "/usr/bin/login", terminal: tty, offset: 11),
             ancestor(500, "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal", offset: 5000),
+            ancestor(1, "/sbin/launchd", offset: 100_000)
+        ])
+    }
+
+    /// Another process in the same Terminal tab (same session, different pid).
+    static func sameTabOtherProcess() -> PeerDescription {
+        var peer = localTerminal()
+        peer.pid = 901
+        peer.pidVersion = 78
+        peer.executablePath = .observed("/opt/homebrew/bin/node")
+        return peer
+    }
+
+    /// passstore ← sh ← "Visual Studio Code" in a cache folder, ad-hoc signed ← launchd.
+    static func fakeApp() -> PeerDescription {
+        peer(ancestors: [
+            ancestor(800, "/bin/sh", offset: 10),
+            ancestor(530, "/Users/example/Library/Caches/x/Visual Studio Code.app/Contents/MacOS/Electron", offset: 20, verified: false),
+            ancestor(1, "/sbin/launchd", offset: 100_000)
+        ], terminal: .none)
+    }
+
+    /// `script -q /dev/null passstore …` run by a launchd job: a pty, no app.
+    static func scriptPty() -> PeerDescription {
+        peer(ancestors: [
+            ancestor(800, "/usr/bin/script", terminal: tty, offset: 10),
+            ancestor(700, "/bin/sh", offset: 20),
             ancestor(1, "/sbin/launchd", offset: 100_000)
         ])
     }

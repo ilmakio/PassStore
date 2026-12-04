@@ -25,15 +25,28 @@ final class ApprovalRequestModel: Identifiable {
     }
 
     let prompt: ApprovalPrompt
+    /// What the app adds to the prompt: the reference exactly as typed when it did not resolve,
+    /// the size of a scan upload.
+    let extraLines: [String]
+    /// False when the panel cannot show the whole request (a command too long to display) or
+    /// the request did not resolve: then no window is offered, whatever the policy allows.
+    let allowsWindow: Bool
     var phase: Phase = .waiting
-    /// Other prompts waiting behind this one.
+    /// Other requests waiting behind this one. Each has its own prompt.
     var queuedBehind = 0
     @ObservationIgnored fileprivate var onChoice: ((ApprovalChoice) -> Void)?
 
     var id: PromptID { prompt.id }
 
-    init(prompt: ApprovalPrompt) {
+    /// The "Allow for N min" option, when there is one to show.
+    var windowOffer: WindowOffer? {
+        allowsWindow && !ApprovalText.isCommandTruncated(prompt.subject) ? prompt.windowOffer : nil
+    }
+
+    init(prompt: ApprovalPrompt, extraLines: [String] = [], allowsWindow: Bool = true) {
         self.prompt = prompt
+        self.extraLines = extraLines
+        self.allowsWindow = allowsWindow
     }
 
     func choose(_ choice: ApprovalChoice) {
@@ -133,8 +146,16 @@ final class ApprovalCoordinator {
     /// The policy engine's verdict on an answered prompt. Called once per prompt shown.
     private let resolve: (ApprovalPrompt, ApprovalOutcome) -> ApprovalResolution
 
-    private var queue = ApprovalQueue<IPCConnectionID>()
+    /// Never coalesced: a prompt describes, and one approval serves, exactly one requester.
+    private var queue = ApprovalQueue<IPCConnectionID>(coalescesIdenticalRequests: false)
     private var waiters: [IPCConnectionID: CheckedContinuation<ApprovalResolution?, Never>] = [:]
+    private struct Pending {
+        let prompt: ApprovalPrompt
+        let extraLines: [String]
+        let allowsWindow: Bool
+    }
+
+    private var pending: [IPCConnectionID: Pending] = [:]
     private var current: (model: ApprovalRequestModel, timer: (any ApprovalTimerToken)?)?
 
     private struct UnlockWait {
@@ -164,14 +185,21 @@ final class ApprovalCoordinator {
 
     // MARK: Approvals
 
-    /// Waits for the answer to `prompt`. `nil` when the queue is full.
-    func requestApproval(_ prompt: ApprovalPrompt, for ticket: IPCConnectionID) async -> ApprovalResolution? {
+    /// Waits for the answer to `prompt`, shown for `ticket`'s requester only. `nil` when the
+    /// queue is full.
+    func requestApproval(
+        _ prompt: ApprovalPrompt,
+        for ticket: IPCConnectionID,
+        extraLines: [String] = [],
+        allowsWindow: Bool = true
+    ) async -> ApprovalResolution? {
         await withCheckedContinuation { continuation in
             guard waiters[ticket] == nil, let admission = queue.enqueue(prompt, ticket: ticket) else {
                 continuation.resume(returning: nil)
                 return
             }
             waiters[ticket] = continuation
+            pending[ticket] = Pending(prompt: prompt, extraLines: extraLines, allowsWindow: allowsWindow)
             if case .present = admission {
                 showCurrent()
             } else {
@@ -180,16 +208,18 @@ final class ApprovalCoordinator {
         }
     }
 
-    /// The requester went away.
+    /// The requester went away. Its prompt is withdrawn, and the hang-up counts toward the
+    /// session's denial budget like a denial: otherwise a prober could send a request, see it
+    /// reach a prompt, and leave without ever being counted.
     func cancel(_ ticket: IPCConnectionID) {
         if waiters[ticket] != nil {
             let withdrewCurrent = queue.withdraw(ticket)
+            if let entry = pending[ticket] { _ = resolve(entry.prompt, .denied) }
             resume(ticket, with: .refused(.cancelled))
             if withdrewCurrent, let shown = current {
                 current = nil
                 shown.timer?.cancel()
                 if shown.model.phase == .authenticating { authenticator.cancel() }
-                _ = resolve(shown.model.prompt, .cancelled)
                 showCurrent()
             } else {
                 refreshCounts()
@@ -229,7 +259,12 @@ final class ApprovalCoordinator {
             presentUnlockHeadOrNothing()
             return
         }
-        let model = ApprovalRequestModel(prompt: prompt)
+        let ticket = pending.first { $0.value.prompt.id == prompt.id }?.value
+        let model = ApprovalRequestModel(
+            prompt: prompt,
+            extraLines: ticket?.extraLines ?? [],
+            allowsWindow: ticket?.allowsWindow ?? false
+        )
         model.onChoice = { [weak self, weak model] choice in
             guard let self, let model else { return }
             self.choose(choice, on: model)
@@ -249,11 +284,10 @@ final class ApprovalCoordinator {
             finishCurrent(.denied)
             return
         }
-        let outcome: ApprovalOutcome = choice == .allowForWindow && model.prompt.windowOffer != nil
-            ? .approvedForWindow
-            : .approvedOnce
+        let window = choice == .allowForWindow ? model.windowOffer : nil
+        let outcome: ApprovalOutcome = window != nil ? .approvedForWindow : .approvedOnce
         model.phase = .authenticating
-        let reason = Self.authenticationReason(for: model.prompt)
+        let reason = Self.authenticationReason(for: model.prompt, window: window)
         let allowsFallback = allowsPasswordFallback()
         Task { [weak self] in
             guard let self else { return }
@@ -283,6 +317,7 @@ final class ApprovalCoordinator {
     }
 
     private func resume(_ ticket: IPCConnectionID, with resolution: ApprovalResolution?) {
+        pending.removeValue(forKey: ticket)
         waiters.removeValue(forKey: ticket)?.resume(returning: resolution)
     }
 
@@ -293,10 +328,18 @@ final class ApprovalCoordinator {
         }
     }
 
-    /// "approve a request from passstore ← zsh ← Terminal": LocalAuthentication prefixes it
-    /// with "PassStore is trying to".
-    static func authenticationReason(for prompt: ApprovalPrompt) -> String {
-        let chain = prompt.requester.requesterLine.components(separatedBy: " · ").first ?? ""
+    /// The longest requester text the system sheet gets.
+    static let maximumReasonRequesterLength = 80
+
+    /// "give a value to passstore ← zsh ← Terminal", and "for 10 min in this terminal" when a
+    /// window was chosen, so the sheet says what the finger approves even if the click that led
+    /// to it was not the person's. LocalAuthentication prefixes it with "PassStore is trying to".
+    /// Requester text is cleaned like the panel's and capped.
+    static func authenticationReason(for prompt: ApprovalPrompt, window: WindowOffer?) -> String {
+        var chain = ApprovalText.clean(prompt.requester.requesterLine.components(separatedBy: " · ").first ?? "")
+        if chain.count > maximumReasonRequesterLength {
+            chain = String(chain.prefix(maximumReasonRequesterLength - 1)) + "…"
+        }
         let verb: String = switch prompt.verb {
         case .get: "give a value to"
         case .copy: "copy a value for"
@@ -305,7 +348,12 @@ final class ApprovalCoordinator {
         case .scanStaged, .scanPaths: "check files for"
         default: "answer"
         }
-        return "\(verb) \(chain.isEmpty ? "a terminal request" : chain)"
+        var reason = "\(verb) \(chain.isEmpty ? "a terminal request" : chain)"
+        if let window {
+            // "Allow for 10 min in this terminal" → "for 10 min in this terminal".
+            reason += ", " + window.label.replacingOccurrences(of: "Allow ", with: "")
+        }
+        return reason
     }
 
     // MARK: Waiting for an unlock

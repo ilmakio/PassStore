@@ -23,11 +23,35 @@ struct PeerOriginTests {
         ("Terminal.app → login → zsh", F.localTerminal(), .terminal(anchorPID: 700, app: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal")),
         ("iTerm2 without login", F.peer(ancestors: [F.ancestor(800, "/bin/zsh", terminal: tty, offset: 1), iTerm, F.launchd]),
          .terminal(anchorPID: 800, app: "/Applications/iTerm.app/Contents/MacOS/iTerm2")),
+        // No verified app above the shell: indistinguishable from a background job that opened
+        // a pty (`script -q /dev/null passstore …`), so it is not a local session.
         ("tmux server reparented to launchd", F.peer(ancestors: [
             F.ancestor(800, "/bin/zsh", terminal: tty, offset: 1),
             F.ancestor(600, "/opt/homebrew/bin/tmux", offset: 50),
             F.launchd,
-        ]), .terminal(anchorPID: 800, app: nil)),
+        ]), .headless(pid: 1)),
+        ("a pty made by script under a launchd job", F.peer(ancestors: [
+            F.ancestor(800, "/usr/bin/script", terminal: tty, offset: 1),
+            F.ancestor(700, "/bin/sh", offset: 2),
+            F.launchd,
+        ]), .headless(pid: 1)),
+        ("a fake app in a cache folder", F.peer(terminal: .observed(.none), ancestors: [
+            F.ancestor(800, "/bin/sh", offset: 1),
+            F.ancestor(530, "/Users/example/Library/Caches/x/Visual Studio Code.app/Contents/MacOS/Electron", offset: 2, verified: false),
+            F.launchd,
+        ]), .headless(pid: 530)),
+        ("a fake terminal app with a pty", F.peer(ancestors: [
+            F.ancestor(800, "/bin/zsh", terminal: tty, offset: 1),
+            F.ancestor(530, "/tmp/Terminal.app/Contents/MacOS/Terminal", offset: 2, verified: false),
+            F.launchd,
+        ]), .headless(pid: 530)),
+        ("an app whose signature could not be read", F.peer(terminal: .observed(.none), ancestors: [
+            F.ancestor(800, "/usr/bin/git", offset: 1),
+            AncestorProcess(pid: 520, executablePath: .observed("/Applications/Visual Studio Code.app/Contents/MacOS/Electron"),
+                            startTime: ProcessStartTime(seconds: F.start.seconds - 6000, microseconds: 0), terminal: .none,
+                            codeIdentity: .notDetermined(.permissionDenied)),
+            F.launchd,
+        ]), .headless(pid: 520)),
         ("IDE without a terminal", F.peer(terminal: .observed(.none), ancestors: [F.ancestor(800, "/usr/bin/git", offset: 1), code, F.launchd]),
          .application(pid: 520)),
         ("ssh login session", F.peer(ancestors: [
@@ -128,7 +152,10 @@ struct PeerPresentationTests {
     @Test func localTerminal() {
         let text = formatter.present(F.localTerminal())
         #expect(text.requesterLine == "passstore ← zsh ← login ← Terminal · ttys003 · ~/code/api")
-        #expect(text.details == ["Requester: /Applications/PassStore.app/Contents/Helpers/passstore (pid 900)"])
+        #expect(text.details == [
+            "Requester: /Applications/PassStore.app/Contents/Helpers/passstore (pid 900)",
+            "App: /System/Applications/Utilities/Terminal.app (pid 500). Apple-signed, part of macOS (com.apple.Terminal).",
+        ])
         #expect(text.identityLine == "Code signature could not be checked (not inspected).")
     }
 
@@ -144,9 +171,22 @@ struct PeerPresentationTests {
         #expect(text.requesterLine == "unknown process (pid 900) ← unknown process (pid 800) ← (parent exited) · terminal unknown")
         #expect(text.details == [
             "The requester's executable could not be determined (permission denied); pid 900.",
+            "No signed app was found above the requester.",
             "The terminal could not be determined (permission denied).",
             "The working directory could not be determined (the process changed while being inspected).",
         ])
+    }
+
+    /// An app is named by its bundle only when its signature backs the name.
+    @Test func anUnverifiedAppIsShownByItsPath() {
+        let peer = F.peer(terminal: .observed(.none), ancestors: [
+            F.ancestor(800, "/bin/sh", offset: 1),
+            F.ancestor(530, "/Users/example/Library/Caches/x/Visual Studio Code.app/Contents/MacOS/Electron", offset: 2, verified: false),
+            F.launchd,
+        ], workingDirectory: .observed("/tmp"))
+        let text = formatter.present(peer)
+        #expect(text.requesterLine == "passstore ← sh ← unverified app at ~/Library/Caches/x/Visual Studio Code.app · no terminal · /tmp")
+        #expect(text.details[1] == "App: ~/Library/Caches/x/Visual Studio Code.app (pid 530). Ad-hoc signed (no developer identity); claims to be “com.example.app”.")
     }
 
     @Test func longChainsAreCut() {

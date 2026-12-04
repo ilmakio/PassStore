@@ -49,9 +49,12 @@ No signing and no host app are needed.
   child and did not change between two reads, otherwise the chain ends as "(parent exited)".
 - **Never guessed**: every probe is `Observed<T>` (`.observed` or `.notDetermined(reason)`), and
   the formatter says "claims to be" for an identifier no certificate vouches for.
-- **Origin** (`OriginClassifier`): an SSH server in the lineage is remote; cron/at, or launchd
-  with neither a terminal nor an app, is headless; an unknown lineage is undetermined. All
-  three are denied without a prompt.
+- **Origin** (`OriginClassifier`): an SSH server in the lineage is remote; cron/at is
+  headless; an unknown lineage is undetermined. Otherwise the nearest app ancestor must be a
+  *verified* app (its signature, read by pid between two start-time reads, chains to Apple or
+  a developer team); without one the request is headless. A terminal alone proves nothing
+  (`script` gives any background job a pty), so a detached tmux or screen server counts as
+  headless too. Remote, headless and undetermined are denied without a prompt.
 
 ## Policy
 
@@ -61,7 +64,7 @@ No signing and no host app are needed.
 | `get`, `copy` | every time | never | — |
 | `list`, completions | yes | ≤ 15 min | session + filter |
 | `run` | yes | ≤ 10 min | session + argv digest + executable + cwd + variables |
-| `scan --staged` | yes (locked: skipped, or denied with `--strict`) | ≤ 60 min | session + repository |
+| `scan --staged` | every time (locked: skipped, or denied with `--strict`) | never | — |
 | `scan <path>` | every time | never | — |
 | SSH identities | none while unlocked; unlock while locked | — | — |
 | SSH sign | yes | ≤ 10 min, ≤ 50 uses | session + key + host key, or key + SSHSIG namespace |
@@ -69,7 +72,9 @@ No signing and no host app are needed.
 A session is a terminal (its tty and top-most process on it) or, without one, the nearest app.
 Every window ends on lock, sleep, screen lock, session switch, biometric change, quit,
 revocation and settings change. Three denials in a minute from one session block it for five
-minutes; at most 30 requests a minute are evaluated overall.
+minutes; at most 30 requests a minute are evaluated overall. Every request gets its own prompt:
+`ApprovalQueue` merges identical requests only when asked to, because a merged approval would
+serve a second process the prompt never named.
 
 ## SSH agent protocol (`SSHAgentCore`)
 

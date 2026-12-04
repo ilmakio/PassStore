@@ -126,6 +126,21 @@ nonisolated final class IPCConnection: @unchecked Sendable {
         HangUpWatch(descriptor: descriptor, onHangUp: onHangUp)
     }
 
+    /// Whether the peer is still there, without waiting: false once it has closed its end.
+    func isPeerConnected() -> Bool {
+        guard !lock.withLock({ isClosed }) else { return false }
+        var poller = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+        guard poll(&poller, 1, 0) >= 0 else { return false }
+        if poller.revents & Int16(POLLHUP | POLLERR | POLLNVAL) != 0 { return false }
+        if poller.revents & Int16(POLLIN) != 0 {
+            var byte: UInt8 = 0
+            // 0: end of stream. More data after the request is a protocol violation, and the
+            // hang-up watch cancels the request for it.
+            return recv(descriptor, &byte, 1, MSG_PEEK | MSG_DONTWAIT) > 0
+        }
+        return true
+    }
+
     // MARK: Closing
 
     /// Ends the connection in both directions. A read or a hang-up watch in progress returns at

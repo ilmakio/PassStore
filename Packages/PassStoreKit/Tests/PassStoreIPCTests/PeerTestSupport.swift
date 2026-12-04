@@ -90,14 +90,30 @@ func realPath(_ path: String) -> String {
 enum PeerFixture {
     static let start = ProcessStartTime(seconds: 1_800_000_000, microseconds: 0)
 
-    static func ancestor(_ pid: pid_t, _ path: String?, terminal: ControllingTerminal = .none, offset: UInt64 = 0) -> AncestorProcess {
+    static func ancestor(_ pid: pid_t, _ path: String?, terminal: ControllingTerminal = .none, offset: UInt64 = 0, verified: Bool = true) -> AncestorProcess {
         AncestorProcess(
             pid: pid,
             executablePath: path.map { .observed($0) } ?? .notDetermined(.permissionDenied),
             startTime: ProcessStartTime(seconds: start.seconds - offset, microseconds: 0),
-            terminal: terminal
+            terminal: terminal,
+            codeIdentity: path.map { appIdentity(for: $0, verified: verified) } ?? .notDetermined(.notInspected)
         )
     }
+
+    /// What a signed app reports. App-shaped ancestors get it unless `verified` is false (a
+    /// fake `.app` someone put in a cache folder).
+    static func appIdentity(for path: String, verified: Bool) -> Observed<CodeIdentity> {
+        guard OriginClassifier.isApplicationMainExecutable(path) else { return .notDetermined(.notInspected) }
+        let isApple = path.hasPrefix("/System/")
+        return .observed(CodeIdentity(
+            signingIdentifier: isApple ? "com.apple.Terminal" : "com.example.app",
+            teamIdentifier: isApple || !verified ? nil : "ABCDE12345",
+            validityError: nil,
+            anchor: verified ? (isApple ? .apple : .developerTeam) : .adHoc,
+            isPlatformBinary: isApple, isHardenedRuntime: true, cdhash: Data(count: 20)
+        ))
+    }
+
 
     static func peer(
         path: String? = "/Applications/PassStore.app/Contents/Helpers/passstore",

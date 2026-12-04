@@ -244,19 +244,20 @@ struct ApprovalWindowTests {
         #expect(policy.evaluate(.list(ListFilter(workspace: "Work", environment: "Prod", includeArchived: true)), from: Peers.terminal(), environment: .unlocked).prompt != nil)
     }
 
-    @Test func stagedScanWindowIsBoundToTheRepository() throws {
+    /// Each scan matches uploaded text against every stored secret; a window would make one
+    /// approval an unlimited guessing oracle.
+    @Test func stagedScansAreApprovedPerRequest() throws {
         var policy = engine()
-        let id = try openWindow(&policy, Requests.scanStaged)
-        #expect(policy.evaluate(Requests.scanStaged, from: Peers.terminal(), environment: .unlocked) == .allow(.window(id)))
-        #expect(policy.evaluate(.scanStaged(StagedScanAccess(repositoryPath: "/Users/example/code/web")), from: Peers.terminal(), environment: .unlocked).prompt != nil)
-        // From a GUI git client the app is the session.
-        let fromIDE = try openWindow(&policy, Requests.scanStaged, from: Peers.ide)
-        #expect(policy.evaluate(Requests.scanStaged, from: Peers.ide, environment: .unlocked) == .allow(.window(fromIDE)))
+        let prompt = try #require(policy.evaluate(Requests.scanStaged, from: Peers.terminal(), environment: .unlocked).prompt)
+        #expect(prompt.windowOffer == nil)
+        #expect(policy.resolve(prompt, outcome: .approvedForWindow) == .granted(window: nil))
+        #expect(policy.evaluate(Requests.scanStaged, from: Peers.terminal(), environment: .unlocked).prompt != nil)
+        #expect(PolicyEngine.windowScope(for: Requests.scanStaged, session: try #require(OriginClassifier.classify(Peers.terminal()).sessionAnchor)) == nil)
     }
 
     // MARK: Expiry
 
-    @Test(arguments: WindowKind.allCases)
+    @Test(arguments: WindowKind.allCases.filter { $0 != .stagedScan })
     func windowsExpireAtTheirDuration(_ kind: WindowKind) throws {
         let request: AccessRequest = switch kind {
         case .run: Requests.run()
