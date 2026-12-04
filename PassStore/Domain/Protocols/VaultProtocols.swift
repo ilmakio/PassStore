@@ -30,6 +30,19 @@ nonisolated protocol VaultKeyStore: AnyObject, Sendable {
     func clearLegacySecrets() throws
 }
 
+/// The Touch ID items of format 2 vaults: one per vault, each holding that vault's key `K_v`
+/// behind biometric access control (design §2.5). Separate from `VaultKeyStore`, whose single
+/// item belongs to the format 1 vault.
+nonisolated protocol VaultFormatV2KeyStore: AnyObject, Sendable {
+    var isBiometricHardwareAvailable: Bool { get }
+    /// Replaces the item for `vaultID` with `key` (32 bytes).
+    func saveFormatV2Key(_ key: Data, vaultID: Data) throws
+    /// Raises the Touch ID prompt. Throws `VaultKeyStoreError.itemNotFound` when there is none.
+    func readFormatV2Key(vaultID: Data, prompt: String) throws -> Data
+    /// No item is not an error.
+    func deleteFormatV2Key(vaultID: Data) throws
+}
+
 protocol EncryptedVaultStore: AnyObject {
     func hasVault() -> Bool
     func loadMetadata() throws -> VaultMetadata

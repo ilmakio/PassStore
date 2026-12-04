@@ -31,27 +31,30 @@ final class VaultRelocationService {
     var isUsingCustomDirectory: Bool { locationStore.isUsingCustomDirectory }
     var locationProblem: VaultLocationProblem? { locationStore.problem }
 
-    /// True when `folder` already holds a vault.
+    /// True when `folder` already holds a vault: a format 1 package, or a format 2 vault file.
     func folderHoldsVault(_ folder: URL) -> Bool {
-        FileManager.default.fileExists(
-            atPath: folder.appendingPathComponent("vault.package", isDirectory: false).path
-        )
+        let fm = FileManager.default
+        return [VaultArtifacts.package, VaultArtifacts.formatV2].contains { name in
+            fm.fileExists(atPath: folder.appendingPathComponent(name, isDirectory: false).path)
+        }
     }
 
     /// Refuses a destination that already has any vault file in it.
     ///
     /// `vault.package` alone is not enough to look for: a 1.1.1 vault is only `vault.meta` and
-    /// `vault.enc`, and a lone rollback copy would be overwritten by — or, worse, adopted as the
-    /// undo copy of — the vault being moved in.
+    /// `vault.enc`, a format 2 vault is `vault.v2`, and a lone rollback copy would be overwritten
+    /// by — or, worse, adopted as the undo copy of — the vault being moved in.
     private func requireNoVaultFiles(in folder: URL) throws {
         let fm = FileManager.default
         let has = { (name: String) in
             fm.fileExists(atPath: folder.appendingPathComponent(name, isDirectory: false).path)
         }
-        if has("vault.package") || (has("vault.meta") && has("vault.enc")) {
+        if has(VaultArtifacts.package) || has(VaultArtifacts.formatV2)
+            || (has(VaultArtifacts.mirrorMetadata) && has(VaultArtifacts.mirrorEnvelope)) {
             throw VaultCryptoError.vaultAlreadyPresentInFolder
         }
-        if FileEncryptedVaultStore.artifactFileNames.contains(where: has) {
+        let listed = (try? fm.contentsOfDirectory(atPath: folder.path)) ?? []
+        if FileEncryptedVaultStore.artifactFileNames.contains(where: has) || listed.contains(where: VaultArtifacts.isArtifact) {
             throw VaultCryptoError.vaultFilesPresentInFolder
         }
     }

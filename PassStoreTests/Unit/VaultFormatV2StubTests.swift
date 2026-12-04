@@ -112,7 +112,10 @@ struct VaultFormatV2StubTests {
         }
     }
 
-    @Test func theV1SessionRefusesTheStubWithTheNewerVersionMessage() throws {
+    /// The format 1 code still reads the stub as a version 2 package (what PassStore 1.x refuses
+    /// with "created by a newer PassStore version"). The session, which now reads format 2,
+    /// reports a stub without `vault.v2` as P5 (design §7.3) instead.
+    @Test func aStubWithoutItsDataFileIsRefusedAndNothingIsWritten() throws {
         let directory = try Self.directoryHoldingStub(Self.stub())
         defer { try? FileManager.default.removeItem(at: directory) }
         let suite = "VaultFormatV2StubTests-\(UUID().uuidString)"
@@ -130,16 +133,17 @@ struct VaultFormatV2StubTests {
                 endAccess: { _ in }
             )
         )
+        #expect(try FileEncryptedVaultStore(baseDirectory: directory).loadMetadata().version == 2)
         let session = container.sessionManager
         // A vault is there (not the setup screen), and it does not open.
         #expect(session.lockState == .locked)
         #expect(!session.unlockWithPasswordSynchronously(V2Fixtures.password))
         #expect(session.lockState == .locked)
-        #expect(session.lastErrorMessage == VaultCryptoError.unsupportedVaultVersion.errorDescription)
+        #expect(session.lastErrorMessage == VaultCryptoError.vaultDataFileMissing.errorDescription)
         // It is not counted as a wrong password: a second try gives the same message, not a
         // lockout.
         #expect(!session.unlockWithPasswordSynchronously(V2Fixtures.password))
-        #expect(session.lastErrorMessage == VaultCryptoError.unsupportedVaultVersion.errorDescription)
+        #expect(session.lastErrorMessage == VaultCryptoError.vaultDataFileMissing.errorDescription)
         // Nothing was written.
         let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
         #expect(names == [V2.Stub.fileName])

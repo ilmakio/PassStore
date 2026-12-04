@@ -25,7 +25,7 @@ enum VaultKeyStoreError: LocalizedError {
 }
 
 nonisolated final class KeychainVaultKeyStore: VaultKeyStore, @unchecked Sendable {
-    private let service: String
+    fileprivate let service: String
     private let account: String
     private let legacySecretService: String
 
@@ -135,7 +135,74 @@ nonisolated final class KeychainVaultKeyStore: VaultKeyStore, @unchecked Sendabl
     ]
 }
 
-nonisolated final class InMemoryVaultKeyStore: VaultKeyStore, @unchecked Sendable {
+// MARK: - Format 2: one Touch ID item per vault
+
+/// Service `app.makio.PassStore.vaultkey` (shared with the format 1 item), account
+/// `v2:<vaultID as 32 lowercase hex digits>`, in the data protection keychain, readable only after
+/// Touch ID with the currently enrolled fingers and only on this Mac.
+extension KeychainVaultKeyStore: VaultFormatV2KeyStore {
+    nonisolated static func formatV2Account(vaultID: Data) -> String {
+        "v2:" + vaultID.v2LowercaseHex
+    }
+
+    /// The attributes that identify one vault's item. No `kSecReturn…`, no data.
+    nonisolated func formatV2ItemQuery(vaultID: Data) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: Self.formatV2Account(vaultID: vaultID),
+            kSecUseDataProtectionKeychain as String: true
+        ]
+    }
+
+    func saveFormatV2Key(_ key: Data, vaultID: Data) throws {
+        guard key.count == VaultFormatV2.vaultKeyLength, vaultID.count == VaultFormatV2.identifierLength else {
+            throw VaultKeyStoreError.invalidData
+        }
+        try deleteFormatV2Key(vaultID: vaultID)
+        guard let accessControl = SecAccessControlCreateWithFlags(
+            nil,
+            kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            .biometryCurrentSet,
+            nil
+        ) else {
+            throw VaultKeyStoreError.invalidData
+        }
+        var query = formatV2ItemQuery(vaultID: vaultID)
+        query[kSecValueData as String] = key
+        query[kSecAttrAccessControl as String] = accessControl
+        let status = SecItemAdd(query as CFDictionary, nil)
+        guard status == errSecSuccess else { throw VaultKeyStoreError.unexpectedStatus(status) }
+    }
+
+    func readFormatV2Key(vaultID: Data, prompt: String) throws -> Data {
+        guard vaultID.count == VaultFormatV2.identifierLength else { throw VaultKeyStoreError.itemNotFound }
+        let context = LAContext()
+        context.localizedReason = prompt
+        var query = formatV2ItemQuery(vaultID: vaultID)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        query[kSecUseAuthenticationContext as String] = context
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status != errSecItemNotFound else { throw VaultKeyStoreError.itemNotFound }
+        guard status == errSecSuccess else { throw VaultKeyStoreError.unexpectedStatus(status) }
+        guard let data = result as? Data, data.count == VaultFormatV2.vaultKeyLength else {
+            throw VaultKeyStoreError.invalidData
+        }
+        return data
+    }
+
+    func deleteFormatV2Key(vaultID: Data) throws {
+        guard vaultID.count == VaultFormatV2.identifierLength else { return }
+        let status = SecItemDelete(formatV2ItemQuery(vaultID: vaultID) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw VaultKeyStoreError.unexpectedStatus(status)
+        }
+    }
+}
+
+nonisolated final class InMemoryVaultKeyStore: VaultKeyStore, VaultFormatV2KeyStore, @unchecked Sendable {
     private let lock = NSLock()
     private var biometricHardwareAvailable: Bool
     private var key: Data?
@@ -175,5 +242,32 @@ nonisolated final class InMemoryVaultKeyStore: VaultKeyStore, @unchecked Sendabl
 
     func clearLegacySecrets() throws {
         lock.withLock { legacySecretsCleared = true }
+    }
+
+    // MARK: Format 2
+
+    private var formatV2Keys: [Data: Data] = [:]
+
+    /// Test hook: how many format 2 items are held.
+    var formatV2KeyCount: Int { lock.withLock { formatV2Keys.count } }
+
+    func saveFormatV2Key(_ key: Data, vaultID: Data) throws {
+        guard key.count == VaultFormatV2.vaultKeyLength, vaultID.count == VaultFormatV2.identifierLength else {
+            throw VaultKeyStoreError.invalidData
+        }
+        lock.withLock { formatV2Keys[vaultID] = key }
+    }
+
+    func readFormatV2Key(vaultID: Data, prompt: String) throws -> Data {
+        guard let key = lock.withLock({ formatV2Keys[vaultID] }) else { throw VaultKeyStoreError.itemNotFound }
+        return key
+    }
+
+    func deleteFormatV2Key(vaultID: Data) throws {
+        lock.withLock {
+            if var key = formatV2Keys.removeValue(forKey: vaultID) {
+                SensitiveBytes.zero(&key)
+            }
+        }
     }
 }

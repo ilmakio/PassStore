@@ -48,6 +48,12 @@ enum VaultCryptoError: LocalizedError, Equatable {
     /// The item or template uses a type or field kind from a newer PassStore. Saving it here
     /// would replace what this build does not understand.
     case unsupportedRecordIsReadOnly
+    /// The vault file (format 2) is damaged, or was not written by PassStore.
+    case vaultFileDamaged
+    /// The folder's `vault.package` says the vault was upgraded, but `vault.v2` is not there (P5).
+    case vaultDataFileMissing
+    /// The Touch ID item holds a key the vault no longer uses: the key was changed on another Mac.
+    case vaultKeyChangedElsewhere
 
     var errorDescription: String? {
         switch self {
@@ -101,6 +107,12 @@ enum VaultCryptoError: LocalizedError, Equatable {
             "This vault needs PassStore \(minimumAppVersion) or later."
         case .unsupportedRecordIsReadOnly:
             "This was created by a newer PassStore version. You can view it; update PassStore to change it."
+        case .vaultFileDamaged:
+            "The vault file is damaged or was not written by PassStore. Nothing was changed."
+        case .vaultDataFileMissing:
+            "This folder's vault was upgraded on another Mac, but its data file (vault.v2) is not here. If the folder is still syncing, wait and try again."
+        case .vaultKeyChangedElsewhere:
+            "The vault key changed on another Mac. Unlock with your master password."
         }
     }
 }
@@ -1189,7 +1201,7 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
     private let managedDirectoryURL: URL
     /// Every file operation goes through here, so tests can interrupt a write sequence after any
     /// step and check that the folder still holds an openable vault.
-    private let fileSystem: VaultFileSystem
+    fileprivate let fileSystem: VaultFileSystem
     private var cachedPrimaryPackage: PrimaryPackage?
 
     /// Derived rather than stored, so moving the vault is one assignment and cannot leave one
@@ -1225,22 +1237,22 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
 
     var currentDirectory: URL { directoryURL }
 
-    /// Every file that makes up a vault, in the order they should be copied. The package is
-    /// authoritative; the rest are the downgrade mirror and the rollback copy, which are worth
-    /// bringing along but not worth failing a move over.
-    private var artifactNames: [(name: String, isRequired: Bool)] {
-        Self.artifactFileNames.map { ($0, $0 == "vault.package") }
+    /// Every vault file in `directory`, in the order they should be copied. The vault file is
+    /// required: `vault.v2` when there is one, otherwise the package. The rest (the stub or the
+    /// downgrade mirror, rollback copies, the pre-v2 and set-aside copies) are worth bringing
+    /// along but not worth failing a move over. Only the fixed names are listed when the folder
+    /// cannot be read.
+    private func artifactNames(in directory: URL) -> [(name: String, isRequired: Bool)] {
+        let names = (try? fileSystem.contentsOfDirectory(at: directory)).map(VaultArtifacts.artifacts(among:))
+        let required = names?.contains(VaultArtifacts.formatV2) == true ? VaultArtifacts.formatV2 : VaultArtifacts.package
+        var listed = names ?? VaultArtifacts.fixedNames
+        if !listed.contains(required) { listed.insert(required, at: 0) }
+        return listed.map { ($0, $0 == required) }
     }
 
-    /// Names of every file a vault of any supported format can leave in its folder.
-    static let artifactFileNames: [String] = [
-        "vault.package",
-        "vault.meta",
-        "vault.enc",
-        "vault.rollback",
-        "vault.meta.rollback",
-        "vault.enc.rollback"
-    ]
+    /// Names of every fixed-name file a vault of any supported format can leave in its folder.
+    /// Set-aside copies (`vault.package.1x-…`) carry a date; see `VaultArtifacts.isArtifact`.
+    static let artifactFileNames: [String] = VaultArtifacts.fixedNames
 
     /// Copies the vault into `destination` without touching what is already here.
     ///
@@ -1254,7 +1266,7 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
 
         var written: [URL] = []
         do {
-            for artifact in artifactNames {
+            for artifact in artifactNames(in: directoryURL) {
                 let source = directoryURL.appendingPathComponent(artifact.name, isDirectory: false)
                 guard fileSystem.fileExists(at: source) else {
                     if artifact.isRequired { throw VaultCryptoError.metadataMissing }
@@ -1285,7 +1297,7 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
         if directory.standardizedFileURL == directoryURL.standardizedFileURL {
             cachedPrimaryPackage = nil
         }
-        let urls = artifactNames.map { directory.appendingPathComponent($0.name, isDirectory: false) }
+        let urls = artifactNames(in: directory).map { directory.appendingPathComponent($0.name, isDirectory: false) }
         try fileSystem.removeDurably(urls + leftoverTemporaryFiles(in: directory))
     }
 
@@ -1298,7 +1310,7 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
         let directory = directory ?? directoryURL
         guard let names = try? fileSystem.contentsOfDirectory(at: directory) else { return [] }
         return names
-            .filter { $0.hasPrefix(".vault.") && $0.hasSuffix(".tmp") }
+            .filter(VaultArtifacts.isTemporaryFile)
             .map { directory.appendingPathComponent($0, isDirectory: false) }
             .filter { url in
                 guard let age else { return true }
@@ -1316,10 +1328,15 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
         cachedPrimaryPackage = nil
     }
 
+    /// A format 1 package or mirror pair, or a format 2 vault (whose `vault.package` is a stub,
+    /// or is missing while the folder syncs).
     func hasVault() -> Bool {
         fileSystem.fileExists(at: primaryPackageURL)
             || (fileSystem.fileExists(at: envelopeURL) && fileSystem.fileExists(at: metadataURL))
+            || fileSystem.fileExists(at: formatV2URL)
     }
+
+    private var formatV2URL: URL { directoryURL.appendingPathComponent(VaultArtifacts.formatV2, isDirectory: false) }
 
     func loadMetadata() throws -> VaultMetadata {
         if let package = try loadPrimaryPackageIfPresent() {
@@ -1641,7 +1658,8 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
     func resetSecureVault() throws {
         cachedPrimaryPackage = nil
         // Try every target even if one deletion fails, then report the first failure. Erase
-        // must not silently leave a rollback copy or half of the primary vault behind.
+        // must not silently leave a rollback copy or half of the primary vault behind — nor a
+        // format 2 vault, its rollback copies or the copies kept from before its upgrade.
         let targets = [
             envelopeURL,
             metadataURL,
@@ -1650,7 +1668,10 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
             rollbackEnvelopeURL,
             rollbackMetadataURL,
         ]
-        try removeExistingFiles(targets + leftoverTemporaryFiles())
+        let formatV2Targets = artifactNames(in: directoryURL)
+            .map { directoryURL.appendingPathComponent($0.name, isDirectory: false) }
+            .filter { !targets.contains($0) }
+        try removeExistingFiles(targets + formatV2Targets + leftoverTemporaryFiles())
     }
 
     // MARK: - Rollback copy
@@ -1909,6 +1930,18 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
     }
 }
 
+// MARK: - Format 2 reading
+
+extension FileEncryptedVaultStore: FormatV2VaultSource {
+    func inspectFolder() -> VaultFolderInspection {
+        VaultFolderClassifier(fileSystem: fileSystem, directory: currentDirectory).inspect()
+    }
+
+    func formatV2Preamble() -> VaultFormatV2.Preamble? {
+        VaultFolderClassifier(fileSystem: fileSystem, directory: currentDirectory).probeFormatV2Preamble()
+    }
+}
+
 final class InMemoryEncryptedVaultStore: EncryptedVaultStore {
     private var metadata: VaultMetadata?
     private var envelope: VaultEnvelope?
@@ -1970,6 +2003,7 @@ private extension JSONEncoder {
     }
 }
 
-private extension JSONDecoder {
+/// Also used by the format 2 reader, whose payload is the same snapshot encoding.
+extension JSONDecoder {
     nonisolated static var vaultDecoder: JSONDecoder { JSONDecoder() }
 }
