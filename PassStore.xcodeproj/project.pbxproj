@@ -13,6 +13,8 @@
 		F3CCC0032F7D580000456378 /* PassStoreRefs in Frameworks */ = {isa = PBXBuildFile; productRef = F3CCC0022F7D580000456378 /* PassStoreRefs */; };
 		F3CCC0052F7D580000456378 /* PassStoreIPC in Frameworks */ = {isa = PBXBuildFile; productRef = F3CCC0042F7D580000456378 /* PassStoreIPC */; };
 		F3CCC0072F7D580000456378 /* PassStorePolicy in Frameworks */ = {isa = PBXBuildFile; productRef = F3CCC0062F7D580000456378 /* PassStorePolicy */; };
+		F6EEE0072F7D580000456378 /* PassStoreCLI in Frameworks */ = {isa = PBXBuildFile; productRef = F6EEE0062F7D580000456378 /* PassStoreCLI */; };
+		F6EEE00E2F7D580000456378 /* passstore in Embed passstore tool */ = {isa = PBXBuildFile; fileRef = F6EEE0012F7D580000456378 /* passstore */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -30,13 +32,35 @@
 			remoteGlobalIDString = C0E0EB0C2F7D57E100456378;
 			remoteInfo = PassStore;
 		};
+		F6EEE00B2F7D580000456378 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = C0E0EB052F7D57E100456378 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = F6EEE0032F7D580000456378;
+			remoteInfo = PassStoreTool;
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		F6EEE00D2F7D580000456378 /* Embed passstore tool */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = Contents/Helpers;
+			dstSubfolderSpec = 1;
+			files = (
+				F6EEE00E2F7D580000456378 /* passstore in Embed passstore tool */,
+			);
+			name = "Embed passstore tool";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		C0E0EB0D2F7D57E100456378 /* PassStore.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PassStore.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		C0E0EB1A2F7D57E300456378 /* PassStoreTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PassStoreTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		C0E0EB242F7D57E300456378 /* PassStoreUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PassStoreUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		C0E0EC682F7F39ED00456378 /* PassStore.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = PassStore.icon; sourceTree = "<group>"; };
+		F6EEE0012F7D580000456378 /* passstore */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = passstore; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -46,6 +70,13 @@
 				Info.plist,
 			);
 			target = C0E0EB0C2F7D57E100456378 /* PassStore */;
+		};
+		F6EEE0102F7D580000456378 /* Exceptions for "PassStoreTool" folder in "PassStoreTool" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				PassStoreTool.entitlements,
+			);
+			target = F6EEE0032F7D580000456378 /* PassStoreTool */;
 		};
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
@@ -66,6 +97,14 @@
 		C0E0EB272F7D57E300456378 /* PassStoreUITests */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			path = PassStoreUITests;
+			sourceTree = "<group>";
+		};
+		F6EEE0022F7D580000456378 /* PassStoreTool */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				F6EEE0102F7D580000456378 /* Exceptions for "PassStoreTool" folder in "PassStoreTool" target */,
+			);
+			path = PassStoreTool;
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
@@ -97,6 +136,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		F6EEE0052F7D580000456378 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F6EEE0072F7D580000456378 /* PassStoreCLI in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -107,6 +154,7 @@
 				C0E0EB0F2F7D57E100456378 /* PassStore */,
 				C0E0EB1D2F7D57E300456378 /* PassStoreTests */,
 				C0E0EB272F7D57E300456378 /* PassStoreUITests */,
+				F6EEE0022F7D580000456378 /* PassStoreTool */,
 				C0E0EB0E2F7D57E100456378 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -117,6 +165,7 @@
 				C0E0EB0D2F7D57E100456378 /* PassStore.app */,
 				C0E0EB1A2F7D57E300456378 /* PassStoreTests.xctest */,
 				C0E0EB242F7D57E300456378 /* PassStoreUITests.xctest */,
+				F6EEE0012F7D580000456378 /* passstore */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -131,11 +180,14 @@
 				C0E0EB092F7D57E100456378 /* Sources */,
 				C0E0EB0A2F7D57E100456378 /* Frameworks */,
 				C0E0EB0B2F7D57E100456378 /* Resources */,
+				F6EEE00D2F7D580000456378 /* Embed passstore tool */,
 				F1BBB1012F7D590000456378 /* Resign Sparkle helpers (sandbox doc) */,
+				F6EEE00F2F7D580000456378 /* Verify embedded helpers */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				F6EEE00C2F7D580000456378 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				C0E0EB0F2F7D57E100456378 /* PassStore */,
@@ -198,6 +250,28 @@
 			productReference = C0E0EB242F7D57E300456378 /* PassStoreUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
 		};
+		F6EEE0032F7D580000456378 /* PassStoreTool */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F6EEE0082F7D580000456378 /* Build configuration list for PBXNativeTarget "PassStoreTool" */;
+			buildPhases = (
+				F6EEE0042F7D580000456378 /* Sources */,
+				F6EEE0052F7D580000456378 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				F6EEE0022F7D580000456378 /* PassStoreTool */,
+			);
+			name = PassStoreTool;
+			packageProductDependencies = (
+				F6EEE0062F7D580000456378 /* PassStoreCLI */,
+			);
+			productName = passstore;
+			productReference = F6EEE0012F7D580000456378 /* passstore */;
+			productType = "com.apple.product-type.tool";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -218,6 +292,9 @@
 					C0E0EB232F7D57E300456378 = {
 						CreatedOnToolsVersion = 26.0;
 						TestTargetID = C0E0EB0C2F7D57E100456378;
+					};
+					F6EEE0032F7D580000456378 = {
+						CreatedOnToolsVersion = 26.0;
 					};
 				};
 			};
@@ -243,6 +320,7 @@
 				C0E0EB0C2F7D57E100456378 /* PassStore */,
 				C0E0EB192F7D57E300456378 /* PassStoreTests */,
 				C0E0EB232F7D57E300456378 /* PassStoreUITests */,
+				F6EEE0032F7D580000456378 /* PassStoreTool */,
 			);
 		};
 /* End PBXProject section */
@@ -292,6 +370,25 @@
 			shellPath = /bin/bash;
 			shellScript = "cd \"$SRCROOT\" && /bin/bash scripts/xcode/resign-sparkle-after-embed.sh\n";
 		};
+		F6EEE00F2F7D580000456378 /* Verify embedded helpers */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Verify embedded helpers";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "cd \"$SRCROOT\" && /bin/bash scripts/xcode/verify-embedded-helpers.sh\n";
+		};
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -316,6 +413,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		F6EEE0042F7D580000456378 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -328,6 +432,11 @@
 			isa = PBXTargetDependency;
 			target = C0E0EB0C2F7D57E100456378 /* PassStore */;
 			targetProxy = C0E0EB252F7D57E300456378 /* PBXContainerItemProxy */;
+		};
+		F6EEE00C2F7D580000456378 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = F6EEE0032F7D580000456378 /* PassStoreTool */;
+			targetProxy = F6EEE00B2F7D580000456378 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -644,6 +753,48 @@
 			};
 			name = Release;
 		};
+		F6EEE0092F7D580000456378 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = PassStoreTool/PassStoreTool.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+				DEVELOPMENT_TEAM = AUNK4Y4APT;
+				"DEVELOPMENT_TEAM[sdk=macosx*]" = AUNK4Y4APT;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = app.makio.PassStore.cli;
+				PRODUCT_MODULE_NAME = PassStoreToolMain;
+				PRODUCT_NAME = passstore;
+				SKIP_INSTALL = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = nonisolated;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		F6EEE00A2F7D580000456378 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = PassStoreTool/PassStoreTool.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+				DEVELOPMENT_TEAM = AUNK4Y4APT;
+				"DEVELOPMENT_TEAM[sdk=macosx*]" = AUNK4Y4APT;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = app.makio.PassStore.cli;
+				PRODUCT_MODULE_NAME = PassStoreToolMain;
+				PRODUCT_NAME = passstore;
+				SKIP_INSTALL = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = nonisolated;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -679,6 +830,15 @@
 			buildConfigurations = (
 				C0E0EB352F7D57E300456378 /* Debug */,
 				C0E0EB362F7D57E300456378 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		F6EEE0082F7D580000456378 /* Build configuration list for PBXNativeTarget "PassStoreTool" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F6EEE0092F7D580000456378 /* Debug */,
+				F6EEE00A2F7D580000456378 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
@@ -736,6 +896,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = F3CCC0012F7D580000456378 /* XCLocalSwiftPackageReference "Packages/PassStoreKit" */;
 			productName = PassStorePolicy;
+		};
+		F6EEE0062F7D580000456378 /* PassStoreCLI */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = F3CCC0012F7D580000456378 /* XCLocalSwiftPackageReference "Packages/PassStoreKit" */;
+			productName = PassStoreCLI;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
