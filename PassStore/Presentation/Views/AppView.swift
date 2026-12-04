@@ -201,39 +201,9 @@ struct AppView: View {
         } message: {
             Text(viewModel.alertMessage ?? "")
         }
-        // A vault in a synced folder can be open on two Macs. Whichever saves second lands here,
-        // and gets to say which version survives — rather than finding out afterwards that it did
-        // not. A format 2 vault can also have gone, or changed key (design §5.3).
-        .alert(
-            viewModel.foreignVaultChange?.title ?? VaultForeignChange.changedElsewhere.title,
-            isPresented: Binding(
-                get: { viewModel.hasForeignVaultChange },
-                set: { if !$0 { viewModel.dismissForeignVaultChangeNotice() } }
-            ),
-            presenting: viewModel.foreignVaultChange
-        ) { change in
-            ForEach(change.actions, id: \.kind) { action in
-                Self.alertButton(action) { perform(action.kind) }
-            }
-        } message: { change in
-            Text(change.message)
-        }
-        // §5.2: a version older than, or parallel to, the one this Mac opened last. On the lock
-        // screen, or after "Use the Other Version". Declining is the default.
-        .alert(
-            viewModel.vaultVersionDecision?.title ?? "",
-            isPresented: Binding(
-                get: { viewModel.vaultVersionDecision != nil },
-                set: { if !$0 { viewModel.declineOfferedVaultVersion() } }
-            ),
-            presenting: viewModel.vaultVersionDecision
-        ) { decision in
-            ForEach(decision.actions, id: \.kind) { action in
-                Self.alertButton(action) { perform(action.kind) }
-            }
-        } message: { decision in
-            Text(decision.message)
-        }
+        // A vault in a synced folder can be open on two Macs, and a format 2 vault can have gone
+        // or changed key: see `VaultFileAlerts`. Kept out of this chain so it type-checks in time.
+        .modifier(VaultFileAlerts(viewModel: viewModel, perform: perform))
         .confirmationDialog(
             viewModel.workspacePendingDeletion.map { "Delete “\($0.name)”?" } ?? "Delete workspace?",
             isPresented: Binding(
@@ -277,7 +247,7 @@ struct AppView: View {
     /// A vault alert button. The default one gets `.defaultAction`, which SwiftUI alerts on macOS
     /// use for Return, so it does not depend on how the roles happen to be ordered.
     @ViewBuilder
-    private static func alertButton(_ action: VaultAlertAction, perform: @escaping () -> Void) -> some View {
+    fileprivate static func alertButton(_ action: VaultAlertAction, perform: @escaping () -> Void) -> some View {
         let role: ButtonRole? = switch action.role {
         case .plain: nil
         case .destructive: .destructive
@@ -4141,4 +4111,48 @@ private func uiIdentifierSlug(_ value: String) -> String {
         .replacingOccurrences(of: "[^a-zA-Z0-9]+", with: "-", options: .regularExpression)
         .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
         .lowercased()
+}
+
+/// The alerts about the vault file itself: saved somewhere else, gone, changed key (design §5.3),
+/// or an older or parallel version to decide on (§5.2).
+private struct VaultFileAlerts: ViewModifier {
+    @Bindable var viewModel: VaultViewModel
+    let perform: (VaultAlertAction.Kind) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            // A vault in a synced folder can be open on two Macs. Whichever saves second lands here,
+            // and gets to say which version survives — rather than finding out afterwards that it did
+            // not. A format 2 vault can also have gone, or changed key (design §5.3).
+            .alert(
+                viewModel.foreignVaultChange?.title ?? VaultForeignChange.changedElsewhere.title,
+                isPresented: Binding(
+                    get: { viewModel.hasForeignVaultChange },
+                    set: { if !$0 { viewModel.dismissForeignVaultChangeNotice() } }
+                ),
+                presenting: viewModel.foreignVaultChange
+            ) { change in
+                ForEach(change.actions, id: \.kind) { action in
+                    AppView.alertButton(action) { perform(action.kind) }
+                }
+            } message: { change in
+                Text(change.message)
+            }
+            // §5.2: a version older than, or parallel to, the one this Mac opened last. On the lock
+            // screen, or after "Use the Other Version". Declining is the default.
+            .alert(
+                viewModel.vaultVersionDecision?.title ?? "",
+                isPresented: Binding(
+                    get: { viewModel.vaultVersionDecision != nil },
+                    set: { if !$0 { viewModel.declineOfferedVaultVersion() } }
+                ),
+                presenting: viewModel.vaultVersionDecision
+            ) { decision in
+                ForEach(decision.actions, id: \.kind) { action in
+                    AppView.alertButton(action) { perform(action.kind) }
+                }
+            } message: { decision in
+                Text(decision.message)
+            }
+    }
 }
