@@ -74,7 +74,9 @@ final class AppContainer {
             settings: settings,
             sessionManager: sessionManager,
             itemRepository: itemRepository,
-            clipboard: clipboard
+            clipboard: clipboard,
+            // Previews and tests never reach launchd.
+            agentEnvironment: inMemory ? nil : TerminalAgentEnvironment.live(defaults: defaults)
         )
         self.terminalAccess = terminalAccess
 

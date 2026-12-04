@@ -7,6 +7,8 @@ public enum PassStoreSigningIdentifier {
     public static let app = "app.makio.PassStore"
     /// The `passstore` command-line tool.
     public static let cli = "app.makio.PassStore.cli"
+    /// PassStore Agent, the LaunchAgent that hands the tool the app's endpoint.
+    public static let agent = "app.makio.PassStore.agent"
 }
 
 /// The code a peer on `cli.sock` must be (app checks tool), or the listener must be (tool

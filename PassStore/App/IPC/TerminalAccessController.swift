@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import Observation
+import PassStoreAgentCore
 import PassStoreIPC
 import PassStorePolicy
 
@@ -102,16 +103,86 @@ enum TerminalAccessStatus: Equatable {
     case unavailable(String)
 }
 
+/// The requirements of the XPC path (protocol 3): the tool the terminal server accepts, and
+/// the agent the app registers with. Both derive from the app's own signature.
+nonisolated struct TerminalAgentRequirements: Sendable {
+    var tool: XPCPeerCodeRequirement
+    var agent: XPCPeerCodeRequirement
+
+    /// §3, X7: our team and the peer's identifier, from a verified team signature only. An
+    /// unsigned or ad-hoc build gets `.needsSignedBuild`: no pin, flag or argument can stand in.
+    static func resolve(ownIdentity: Observed<CodeIdentity>) -> Result<TerminalAgentRequirements, TerminalAccessUnavailable> {
+        guard case let .success(tool) = PeerRequirementPolicy.requirement(
+            forPeer: PassStoreSigningIdentifier.cli, ownIdentity: ownIdentity, developmentPin: nil
+        ), case let .success(agent) = PeerRequirementPolicy.requirement(
+            forPeer: PassStoreSigningIdentifier.agent, ownIdentity: ownIdentity, developmentPin: nil
+        ), let toolRequirement = try? XPCPeerCodeRequirement(tool), let agentRequirement = try? XPCPeerCodeRequirement(agent)
+        else { return .failure(.needsSignedBuild) }
+        return .success(TerminalAgentRequirements(tool: toolRequirement, agent: agentRequirement))
+    }
+}
+
+/// What the XPC path of terminal access needs from outside, so tests never reach launchd.
+struct TerminalAgentEnvironment {
+    var resolveRequirements: () -> Result<TerminalAgentRequirements, TerminalAccessUnavailable>
+    var makeServiceManager: () -> any AgentServiceManaging
+    /// A client of the agent's `….agent.app` service, holding the agent to `requirement`.
+    var makeClient: (_ requirement: XPCPeerCodeRequirement) throws -> XPCMessageClient
+    /// Where the build that registered the agent is remembered.
+    var defaults: UserDefaults
+    var retry = AgentLink.RetryPolicy()
+
+    /// PassStore Agent through launchd. `nil` in the App Store variant, which ships no agent.
+    static func live(defaults: UserDefaults) -> TerminalAgentEnvironment? {
+        #if PASSSTORE_APP_STORE
+        return nil
+        #else
+        return TerminalAgentEnvironment(
+            resolveRequirements: { TerminalAgentRequirements.resolve(ownIdentity: CodeSigning.ownIdentity()) },
+            makeServiceManager: { LaunchAgentService() },
+            makeClient: { requirement in
+                try XPCMessageClient(
+                    target: .machService(PassStoreAgentNames.appService),
+                    serverRequirement: requirement,
+                    sendPolicy: .singleExchange,
+                    maximumMessageBytes: AgentProtocol.maximumMessageBytes,
+                    label: "app.makio.PassStore.agent-link"
+                )
+            },
+            defaults: defaults
+        )
+        #endif
+    }
+}
+
+/// The XPC path of terminal access: PassStore Agent's registration and the app's link to it.
+enum TerminalAgentStatus: Equatable {
+    case off
+    case unavailable(String)
+    case active(registration: AgentRegistration.State, link: AgentLink.Status)
+}
+
 /// Owns terminal access: starts the `cli.sock` server when `labs.terminalAccess` is on, stops
 /// it (and removes the socket) when it is turned off or the app quits, and ends every
 /// connection, prompt and approval window on lock, sleep, screen lock and session switch.
+///
+/// With an agent environment (the live app, signed), the flag also starts the XPC path
+/// (protocol 3, not used by any shipped tool yet): the terminal server's anonymous listener,
+/// PassStore Agent's registration with launchd, and the app's registration with the agent.
+/// Turning the flag off unregisters the agent; quitting the app does not, so the agent can
+/// open the app for the tool (X4, X5).
 @MainActor
 @Observable
 final class TerminalAccessController {
     private(set) var status: TerminalAccessStatus = .off
+    private(set) var agentStatus: TerminalAgentStatus = .off
     @ObservationIgnored let auditLog = InMemoryAccessLog()
     @ObservationIgnored private(set) var service: VaultAccessService?
     @ObservationIgnored private(set) var server: IPCServer?
+    @ObservationIgnored private(set) var xpcServer: XPCTerminalServer?
+    @ObservationIgnored private(set) var agentLink: AgentLink?
+    @ObservationIgnored private let agentEnvironment: TerminalAgentEnvironment?
+    @ObservationIgnored private var registrationStore: AgentRegistration?
 
     @ObservationIgnored private let settings: AppSettingsStore
     @ObservationIgnored private let sessionManager: VaultSessionManager
@@ -133,8 +204,10 @@ final class TerminalAccessController {
         makePresenter: @escaping @MainActor () -> any ApprovalPresenting = { ApprovalPanelPresenter() },
         makeAuthenticator: @escaping @MainActor () -> any ApprovalAuthenticating = { LocalAuthenticationApprovalAuthenticator() },
         describer: any IPCPeerDescribing = PeerInspector(source: AppProcessInfoSource()),
-        readSessionState: @escaping () -> SystemSessionState = SystemSessionMonitor.currentSessionState
+        readSessionState: @escaping () -> SystemSessionState = SystemSessionMonitor.currentSessionState,
+        agentEnvironment: TerminalAgentEnvironment? = nil
     ) {
+        self.agentEnvironment = agentEnvironment
         self.monitor = SystemSessionMonitor(readState: readSessionState)
         self.settings = settings
         self.sessionManager = sessionManager
@@ -155,18 +228,20 @@ final class TerminalAccessController {
         refresh()
     }
 
-    /// Starts or stops the server to match the flag.
+    /// Starts or stops the server to match the flag. With the flag off, PassStore Agent is
+    /// unregistered too (if this app registered it).
     func refresh() {
         if settings.terminalAccessEnabled {
             start()
         } else {
-            stop()
+            stop(unregisteringAgent: true)
         }
     }
 
     /// The vault locked (including auto-lock): every connection, prompt and window ends.
     func vaultDidLock() {
         server?.closeAllConnections()
+        xpcServer?.closeAllConnections()
         service?.handle(.vaultLocked)
     }
 
@@ -176,23 +251,23 @@ final class TerminalAccessController {
         service?.resetRateLimits()
     }
 
-    /// The app is quitting.
+    /// The app is quitting. PassStore Agent stays registered: it opens the app for the tool.
     func shutdown() {
         service?.handle(.appWillTerminate)
-        stop()
+        stop(unregisteringAgent: false)
     }
 
     // MARK: Start and stop
 
     private func start() {
-        guard server == nil else { return }
-        let setup: TerminalAccessSetup
-        switch makeSetup() {
-        case let .success(value): setup = value
-        case let .failure(reason):
-            status = .unavailable(reason.description)
-            return
-        }
+        guard service == nil else { return }
+        let socketSetup = makeSetup()
+        let agentRequirements = agentEnvironment.map { $0.resolveRequirements() }
+        if case let .failure(reason) = socketSetup { status = .unavailable(reason.description) }
+        if case let .failure(reason)? = agentRequirements { agentStatus = .unavailable(reason.description) }
+        let socket = try? socketSetup.get()
+        let requirements = try? agentRequirements?.get()
+        guard socket != nil || requirements != nil else { return }
 
         let monitor = self.monitor
         let authenticator = makeAuthenticator()
@@ -214,37 +289,105 @@ final class TerminalAccessController {
             authenticator.onDomainStateChange = { [weak self] in self?.handleSystemEvent(.authenticationDomainChanged) }
         }
 
-        let server = IPCServer(
-            configuration: IPCServer.Configuration(socketPath: setup.socketPath, app: Self.buildIdentity()),
-            verifier: CodeRequirementPeerVerifier(requirement: setup.requirement),
+        if let setup = socket {
+            let server = IPCServer(
+                configuration: IPCServer.Configuration(socketPath: setup.socketPath, app: Self.buildIdentity()),
+                verifier: CodeRequirementPeerVerifier(requirement: setup.requirement),
+                describer: describer,
+                handler: service
+            )
+            do {
+                try server.start()
+                self.server = server
+                status = .listening(path: setup.socketPath.path)
+            } catch {
+                status = .unavailable(TerminalAccessUnavailable.server(error).description)
+            }
+        }
+        if let requirements, let agentEnvironment {
+            startAgentPath(requirements, environment: agentEnvironment, service: service)
+        }
+        guard server != nil || xpcServer != nil else { return }
+
+        self.service = service
+        monitor.onEvent = { [weak self] event in self?.handleSystemEvent(event) }
+        monitor.start()
+    }
+
+    /// The terminal server's anonymous listener, the agent's registration with launchd, and
+    /// the app's registration with the agent.
+    private func startAgentPath(
+        _ requirements: TerminalAgentRequirements,
+        environment: TerminalAgentEnvironment,
+        service: VaultAccessService
+    ) {
+        let build = Self.buildIdentity()
+        let xpcServer = XPCTerminalServer(
+            configuration: .init(app: build, peerRequirement: requirements.tool),
             describer: describer,
             handler: service
         )
+        xpcServer.start()
+        let endpoint: XPCListenerEndpoint
         do {
-            try server.start()
+            endpoint = try xpcServer.endpoint()
         } catch {
-            status = .unavailable(TerminalAccessUnavailable.server(error).description)
+            xpcServer.stop()
+            agentStatus = .unavailable(String(describing: error))
             return
         }
-        self.service = service
-        self.server = server
-        monitor.onEvent = { [weak self] event in self?.handleSystemEvent(event) }
-        monitor.start()
-        status = .listening(path: setup.socketPath.path)
+        self.xpcServer = xpcServer
+
+        let registration = agentRegistration(environment)
+        registration.turnOn()
+        let link = AgentLink(build: build.build, retry: environment.retry) {
+            try environment.makeClient(requirements.agent)
+        }
+        link.onStatusChange = { [weak self] _ in self?.updateAgentStatus() }
+        agentLink = link
+        link.start(endpoint: endpoint)
+        updateAgentStatus()
     }
 
-    private func stop() {
+    private func agentRegistration(_ environment: TerminalAgentEnvironment) -> AgentRegistration {
+        if let registrationStore { return registrationStore }
+        let registration = AgentRegistration(
+            service: environment.makeServiceManager,
+            defaults: environment.defaults,
+            build: Self.buildIdentity().build
+        )
+        registrationStore = registration
+        return registration
+    }
+
+    private func updateAgentStatus() {
+        guard let agentLink, let registrationStore else { return }
+        agentStatus = .active(registration: registrationStore.state, link: agentLink.status)
+    }
+
+    private func stop(unregisteringAgent: Bool) {
         monitor.stop()
         monitor.onEvent = nil
         server?.stop()
         server = nil
+        agentLink?.stop()
+        agentLink = nil
+        xpcServer?.stop()
+        xpcServer = nil
         service?.approvals.expireAll()
         service = nil
         status = .off
+        agentStatus = .off
+        if unregisteringAgent, let agentEnvironment {
+            if case let .failed(reason) = agentRegistration(agentEnvironment).turnOff() {
+                agentStatus = .unavailable(reason)
+            }
+        }
     }
 
     private func handleSystemEvent(_ event: PolicyEvent) {
         server?.closeAllConnections()
+        xpcServer?.closeAllConnections()
         service?.handle(event)
     }
 

@@ -111,26 +111,33 @@ public final class XPCMessageListener: @unchecked Sendable {
         public var expectedUID: uid_t
         public var maximumConnections: Int
         public var maximumMessageBytes: Int
+        /// Whether a message may carry an XPC endpoint beside its payload (`XPCEnvelope`). Off
+        /// everywhere but the agent's rendezvous, where the app hands over its listener; with
+        /// it off, an envelope carrying one is refused like any other unexpected key.
+        public var acceptsEndpoints: Bool
 
         public init(
             peerRequirement: XPCPeerCodeRequirement,
             expectedUID: uid_t = getuid(),
             maximumConnections: Int = 32,
-            maximumMessageBytes: Int = FrameLimits.cliMaximumPayloadLength
+            maximumMessageBytes: Int = FrameLimits.cliMaximumPayloadLength,
+            acceptsEndpoints: Bool = false
         ) {
             precondition(maximumConnections > 0 && maximumMessageBytes > 0)
             self.peerRequirement = peerRequirement
             self.expectedUID = expectedUID
             self.maximumConnections = maximumConnections
             self.maximumMessageBytes = maximumMessageBytes
+            self.acceptsEndpoints = acceptsEndpoints
         }
     }
 
     public enum Event: Sendable {
         /// A payload from an admitted peer. The first one is the first time the handler sees
         /// this peer. `sender` is the pid and euid XPC reported while delivering this very
-        /// message (read again for every message, unlike `XPCPeer.pid`).
-        case message(XPCPeer, [UInt8], sender: MessageSender)
+        /// message (read again for every message, unlike `XPCPeer.pid`). `endpoint` is the
+        /// endpoint the message carried; always `nil` unless `Configuration.acceptsEndpoints`.
+        case message(XPCPeer, [UInt8], sender: MessageSender, endpoint: XPCListenerEndpoint?)
         /// A peer the handler has seen ended; no more events follow for it.
         case closed(XPCPeer, XPCPeerClosure)
         /// The listener accepts no more connections. Peers still open end separately, each
@@ -330,12 +337,16 @@ extension XPCMessageListener {
                     return
                 }
             }
-            switch XPCEnvelope.payload(of: object, maximumBytes: configuration.maximumMessageBytes) {
-            case let .success(payload):
+            switch XPCEnvelope.contents(
+                of: object,
+                maximumBytes: configuration.maximumMessageBytes,
+                allowsEndpoint: configuration.acceptsEndpoints
+            ) {
+            case let .success(contents):
                 if !admitted {
                     peer.admit(pid: sender.pid, euid: sender.euid)
                 }
-                handler(.message(peer, payload, sender: sender))
+                handler(.message(peer, contents.payload, sender: sender, endpoint: contents.endpoint))
             case let .failure(error):
                 peer.cancel(because: .invalidMessage(error))
             }
@@ -394,15 +405,15 @@ public final class XPCPeer: @unchecked Sendable {
         }
     }
 
-    /// Sends one payload. It is dropped by XPC if this process does not satisfy the peer's own
-    /// requirement of us.
-    public func send(_ payload: [UInt8]) throws(XPCTransportError) {
+    /// Sends one payload, with an endpoint if given (the receiver must accept endpoints). It is
+    /// dropped by XPC if this process does not satisfy the peer's own requirement of us.
+    public func send(_ payload: [UInt8], endpoint: XPCListenerEndpoint? = nil) throws(XPCTransportError) {
         guard !payload.isEmpty else { throw .messageTooLarge(length: 0, limit: maximumMessageBytes) }
         guard payload.count <= maximumMessageBytes else {
             throw .messageTooLarge(length: payload.count, limit: maximumMessageBytes)
         }
         guard isAdmitted, !wasCancelledLocally else { throw .closed }
-        xpc_connection_send_message(connection, XPCEnvelope.message(carrying: payload))
+        xpc_connection_send_message(connection, XPCEnvelope.message(carrying: payload, endpoint: endpoint))
     }
 
     /// Closes the connection. Messages already sent are still delivered first.

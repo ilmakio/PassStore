@@ -19,6 +19,7 @@ No signing and no host app are needed.
 | `PassStoreIPC` | `cli.sock` wire protocol: framing, messages, version handshake, request validation, scan upload limits, exit codes, UNIX socket path checks. Peer inspection (`Peer*.swift`): audit token, `PeerInspector`, code-signing checks over audit tokens, origin classification, requester formatting. |
 | `PassStorePolicy` | `PolicyEngine` (deny / ask / covered by a window), approval prompt model, approval queue, `AccessLogEntry` model. Pure and clock-injected; it never touches a vault and shows no UI. |
 | `SSHAgentCore` | SSH agent protocol core: wire codec, message framing, dispatcher, session binding and forwarding refusal, classification of signed data, Ed25519/ECDSA/RSA keys and signatures, `openssh-key-v1` import. No socket server and no vault access. |
+| `PassStoreAgentCore` | PassStore Agent (the LaunchAgent at `Contents/Helpers/PassStoreAgent`): its two Mach services, the rendezvous that hands the tool the app's endpoint, the agent protocol, and where the agent finds its app. Holds no secret and links no vault code; the app links it for the protocol and its tests. |
 
 ## Wire protocol (version 2)
 
@@ -76,9 +77,9 @@ No signing and no host app are needed.
 
 ## XPC transport (`PassStoreIPC/XPC`, not used yet)
 
-The planned replacement for `cli.sock`. The app has a server for it (`XPCTerminalServer`,
-protocol 3) that nothing starts yet; terminal access stays on the socket, behind
-`labs.terminalAccess` (off).
+The planned replacement for `cli.sock`. With `labs.terminalAccess` on (off by default) and a
+team-signed build, the app also starts its server for it (`XPCTerminalServer`, protocol 3) and
+registers with PassStore Agent; no shipped tool speaks protocol 3 yet.
 
 - **Peer checks by XPC, on every message.** `XPCMessageListener` sets the peer's code
   requirement (`XPCPeerCodeRequirement`, our requirement-language text: team + identifier)
@@ -103,7 +104,9 @@ protocol 3) that nothing starts yet; terminal access stays on the socket, behind
   it. Every later message must come from the same pid and user. A refused token is counted in
   aggregate only. The tool sends nothing but its `hello` until the app's `hello` has arrived.
 - **Envelope.** A message is a dictionary with exactly `v` (envelope version, 1) and `p` (1 byte
-  to 1 MiB of payload, the JSON `MessageCodec` writes). Anything else closes the connection.
+  to 1 MiB of payload, the JSON `MessageCodec` writes). Only where the receiver asked for it
+  (`acceptsEndpoints`, the agent's rendezvous) may a third key `e` hold an XPC endpoint.
+  Anything else closes the connection.
 - **Send order (`XPCMessageClient`).** A client's requirement filters only what it receives;
   its own messages reach whoever answers. So a client sends one opening message with nothing
   sensitive in it, and nothing more until the server has answered
@@ -122,6 +125,31 @@ protocol 3) that nothing starts yet; terminal access stays on the socket, behind
 - **Tests** run both ends in the test process with a pin of its own cdhash. The checks go
   through `com.apple.CodeSigningHelper`; in a command sandbox that blocks that lookup every
   message is dropped (fail closed), so run them unrestricted, as CI does.
+
+## PassStore Agent (`PassStoreAgentCore`)
+
+A LaunchAgent the app registers with `SMAppService.agent` only while terminal access is on. It
+is the rendezvous between the `passstore` tool and the sandboxed app, which cannot host a Mach
+service itself.
+
+- **`app.makio.PassStore.agent.app`**: peers must be the app (our team). One `register {build}`
+  with the app's anonymous listener endpoint attached, answered `registered` or `refused`
+  (`unsupportedProtocol`, `otherBuild`, `missingEndpoint`). The connection then stays open
+  without traffic; when it ends, the registration ends.
+- **`app.makio.PassStore.agent.cli`**: peers must be the tool (our team). One `endpoint`
+  request, answered with the app's endpoint, or `appStarting` and later the endpoint or
+  `appUnavailable` (`timedOut`, `launchFailed`, `busy`). The tool then talks to the app
+  directly and holds it to the app's requirement: the agent sees no request and no value.
+- **App not running.** The agent opens the app it lives in (found from its own path at start,
+  never from a message) in the background with `--background-request`, once for all the tools
+  waiting together, and gives up after 10 s.
+- **Signed builds only.** Both requirements come from the agent's own team signature; an
+  unsigned agent serves nothing and exits.
+- **Lifetime.** It exits when idle for a minute and launchd starts it again on the next lookup;
+  an agent of another build than the app answers `otherBuild` and exits, so launchd starts the
+  installed one.
+- **Tests** run the agent's services on anonymous listeners in the test process
+  (`AgentServiceTests`); nothing registers with launchd.
 
 ## Policy
 

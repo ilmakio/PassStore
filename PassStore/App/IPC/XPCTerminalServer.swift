@@ -186,7 +186,7 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
 
     private func receive(_ event: XPCMessageListener.Event) {
         switch event {
-        case let .message(peer, payload, sender):
+        case let .message(peer, payload, sender, _):
             let key = ObjectIdentifier(peer)
             if let connection = connections[key] {
                 receive(payload, from: sender, on: connection)
