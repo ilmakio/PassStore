@@ -14,6 +14,7 @@ let package = Package(
         // vault: it has no persistence, no keychain access and no app types.
         .library(name: "PassStoreRefs", targets: ["PassStoreRefs"]),
         .library(name: "PassStoreIPC", targets: ["PassStoreIPC"]),
+        .library(name: "SSHAgentCore", targets: ["SSHAgentCore"]),
     ],
     targets: [
         .target(name: "PassStoreRefs"),
@@ -27,6 +28,12 @@ let package = Package(
         .testTarget(
             name: "PassStoreIPCTests",
             dependencies: ["PassStoreIPC", "PassStoreRefs"],
+            exclude: ["Golden"]
+        ),
+        .target(name: "SSHAgentCore", dependencies: ["PassStoreIPC"]),
+        .testTarget(
+            name: "SSHAgentCoreTests",
+            dependencies: ["SSHAgentCore", "PassStoreIPC"],
             exclude: ["Golden"]
         ),
     ]

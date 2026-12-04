@@ -18,6 +18,7 @@ No signing and no host app are needed.
 | `PassStoreRefs` | `ps://` reference grammar: parser, printer, flag form, and the resolution rules over a metadata catalog (`ReferenceResolving`, `CatalogResolver`). |
 | `PassStoreIPC` | `cli.sock` wire protocol: framing, messages, version handshake, request validation, scan upload limits, exit codes, UNIX socket path checks. Peer inspection (`Peer*.swift`): audit token, `PeerInspector`, code-signing checks over audit tokens, origin classification, requester formatting. |
 | `PassStorePolicy` | `PolicyEngine` (deny / ask / covered by a window), approval prompt model, approval queue, `AccessLogEntry` model. Pure and clock-injected; it never touches a vault and shows no UI. |
+| `SSHAgentCore` | SSH agent protocol core: wire codec, message framing, dispatcher, session binding and forwarding refusal, classification of signed data, Ed25519/ECDSA/RSA keys and signatures, `openssh-key-v1` import. No socket server and no vault access. |
 
 ## Wire protocol (version 1)
 
@@ -69,6 +70,28 @@ A session is a terminal (its tty and top-most process on it) or, without one, th
 Every window ends on lock, sleep, screen lock, session switch, biometric change, quit,
 revocation and settings change. Three denials in a minute from one session block it for five
 minutes; at most 30 requests a minute are evaluated overall.
+
+## SSH agent protocol (`SSHAgentCore`)
+
+- **Framing.** `UInt32` big-endian length, then a type byte and its contents (RFC 9987, which
+  OpenSSH's `PROTOCOL.agent` refers to). A zero length or more than 256 KiB closes the
+  connection; so does a message whose contents do not match its type. Unknown types get
+  `SSH_AGENT_FAILURE`.
+- **Served.** `REQUEST_IDENTITIES` (at most 5 keys by default), `SIGN_REQUEST`, and the
+  extensions `query` and `session-bind@openssh.com`. Adding, removing, locking and smartcard
+  requests get `SSH_AGENT_FAILURE`: keys are managed in the app.
+- **Signing.** Only after `AgentSignApprover` returns `.allow` for that exact request; the
+  private key is then fetched from `AgentKeySource`, used once and released. RSA signs only
+  `rsa-sha2-256`/`rsa-sha2-512`; a request for SHA-1 `ssh-rsa` is refused before anyone is
+  asked.
+- **Forwarding.** A connection that sent `session-bind` with `is_forwarding` set gets an empty
+  identity list and no signatures.
+- **Key types.** Ed25519, ECDSA P-256/P-384/P-521, RSA 2048–8192 bits.
+
+`Tests/SSHAgentCoreTests/Golden/` holds traffic between real OpenSSH tools and a real
+`ssh-agent`, recorded with throwaway test-only keys by `Golden/capture.py`. The tests generate
+their own keys with `/usr/bin/ssh-keygen` at run time; tests that need OpenSSH are skipped when it
+is missing.
 
 ## Tests
 
