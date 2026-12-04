@@ -112,6 +112,8 @@ final class SharingViewModel {
     private(set) var preview: SharedSecretsPreview?
     /// Decrypted secrets waiting for the owner to import them.
     @ObservationIgnored private var openedShare: OpenedShare?
+    /// Items without a recorded origin that the owner agreed to let a verified contact update.
+    private(set) var confirmedUpdateIDs: Set<UUID> = []
 
     init(vault: VaultViewModel) {
         self.vault = vault
@@ -570,6 +572,13 @@ final class SharingViewModel {
         return evaluateContact(name: name, keyText: service.publicKeyText(for: sender)).differentKeyContact
     }
 
+    /// Lets a verified contact update one of the owner's items that has no recorded origin,
+    /// instead of adding their version as a copy. Only offered for `.copied(.needsConfirmation)`.
+    func setUpdateConfirmed(_ isConfirmed: Bool, forItem id: UUID) {
+        if isConfirmed { confirmedUpdateIDs.insert(id) } else { confirmedUpdateIDs.remove(id) }
+        refreshPreviewSender()
+    }
+
     /// Adds and updates the opened share's items. Takes the same rollback copy and undo step as
     /// a backup merge, and never replaces the vault.
     @discardableResult
@@ -577,6 +586,13 @@ final class SharingViewModel {
         guard isUnlocked, let opened = openedShare else { return false }
         let sender = senderStatus(of: opened.sender)
         let plan = makePlan(for: opened, sender: sender)
+        // Remember who sent what, so a later in-place update can be held to the same sender.
+        // Anonymous shares record nothing: there is nobody to hold them to.
+        var sharingState = store.sharing ?? VaultSharingState()
+        if let senderFingerprint = opened.sender.map({ service.fingerprint(of: $0).displayString }) {
+            for item in plan.newItems { sharingState.itemOrigins[item.id] = senderFingerprint }
+            for item in plan.updatedItems { sharingState.itemOrigins[item.id] = senderFingerprint }
+        }
         guard plan.hasChanges else {
             vault.lastActionMessage = "Everything in this share is already in your vault."
             resetOpenState()
@@ -586,6 +602,9 @@ final class SharingViewModel {
         let itemRepository = vault.container.itemRepository
         let store = self.store
         let applied = vault.applySharedSecretsImport(summary: summary) {
+            let liveItemIDs = Set(store.items.map(\.id)).union(plan.newItems.map(\.id))
+            sharingState.itemOrigins = sharingState.itemOrigins.filter { liveItemIDs.contains($0.key) }
+            store.sharing = sharingState.isEmpty ? nil : sharingState
             if !plan.newItems.isEmpty || !plan.workspacesToAdd.isEmpty || !plan.templatesToAdd.isEmpty {
                 var merged = store.makeSnapshot()
                 merged.workspaces += plan.workspacesToAdd
@@ -602,8 +621,14 @@ final class SharingViewModel {
                     try itemRepository.restoreItemFromTrash(local)
                 }
             }
+            // An update-only import never rewrote the whole snapshot; make sure the recorded
+            // origins are written with it.
+            try store.persist()
         }
-        if applied { resetOpenState() }
+        if applied {
+            revision &+= 1
+            resetOpenState()
+        }
         return applied
     }
 
@@ -612,10 +637,18 @@ final class SharingViewModel {
     }
 
     private func makePlan(for opened: OpenedShare, sender: SharingSenderStatus) -> SharingImportPlan {
-        SharingImportPlan.make(
+        // Only a contact the owner verified may change an item already in the vault.
+        var verifiedSender: String?
+        if case .verifiedContact = sender, let key = opened.sender {
+            verifiedSender = service.fingerprint(of: key).displayString
+        }
+        return SharingImportPlan.make(
             current: store.makeSnapshot(),
             incoming: store.normalizedSnapshotCopy(opened.payload.vault),
             builtInTemplateIDs: Set(store.allTemplates.filter(\.isBuiltIn).map(\.id)),
+            verifiedSender: verifiedSender,
+            itemOrigins: store.sharing?.itemOrigins ?? [:],
+            confirmedUpdates: confirmedUpdateIDs,
             receivedDetail: Self.receivedDetail(sender)
         )
     }
@@ -685,6 +718,7 @@ final class SharingViewModel {
         var parts: [String] = []
         if plan.newCount > 0 { parts.append("\(plan.newCount) \(plan.newCount == 1 ? "item" : "items") added") }
         if plan.updatedCount > 0 { parts.append("\(plan.updatedCount) updated") }
+        if plan.copiedCount > 0 { parts.append("\(plan.copiedCount) added as \(plan.copiedCount == 1 ? "a copy" : "copies")") }
         if plan.unchangedCount > 0 { parts.append("\(plan.unchangedCount) already up to date") }
         return "Shared secrets: " + parts.joined(separator: ", ") + "."
     }
@@ -708,6 +742,7 @@ final class SharingViewModel {
         openErrorMessage = nil
         preview = nil
         openedShare = nil
+        confirmedUpdateIDs = []
     }
 
     // MARK: - Lock
@@ -724,6 +759,7 @@ final class SharingViewModel {
     var holdsNothing: Bool {
         shareItemIDs.isEmpty && shareRecipientID == nil && sealedShare == nil && sealedShareText == nil
             && stagedShareData == nil && stagedShareName == nil && preview == nil && openedShare == nil
+            && confirmedUpdateIDs.isEmpty
     }
 
     // MARK: - Writing

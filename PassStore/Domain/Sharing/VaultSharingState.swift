@@ -47,22 +47,31 @@ nonisolated struct SharingContact: Codable, Identifiable, Hashable, Sendable {
 /// not know the key: they decode the vault without it and drop it on their next save.
 nonisolated struct VaultSharingState: Codable, Sendable {
     static let maximumContacts = 1_000
+    /// One entry per item at most, so the same bound as items in a vault.
+    static let maximumItemOrigins = 100_000
 
     /// Created lazily, the first time the owner looks at their sharing key or shares or opens
     /// something.
     var identity: SharingIdentity?
     var contacts: [SharingContact]
+    /// Which signed sender each item received in a share came from: item id → the sender's
+    /// fingerprint (`SharingFingerprint.displayString`). Written only by share imports. An
+    /// in-place update from a share is allowed only when its verified sender is the one recorded
+    /// here, so a contact cannot overwrite an item that came from somebody else.
+    var itemOrigins: [UUID: String]
 
-    init(identity: SharingIdentity? = nil, contacts: [SharingContact] = []) {
+    init(identity: SharingIdentity? = nil, contacts: [SharingContact] = [], itemOrigins: [UUID: String] = [:]) {
         self.identity = identity
         self.contacts = contacts
+        self.itemOrigins = itemOrigins
     }
 
-    var isEmpty: Bool { identity == nil && contacts.isEmpty }
+    var isEmpty: Bool { identity == nil && contacts.isEmpty && itemOrigins.isEmpty }
 
     private enum CodingKeys: String, CodingKey {
         case identity
         case contacts
+        case itemOrigins
     }
 
     /// Tolerant on purpose: this sits inside the vault snapshot, and a damaged identity or one
@@ -84,12 +93,26 @@ nonisolated struct VaultSharingState: Codable, Sendable {
             ))
         }
         contacts = decoded
+        // String keys, so it encodes as a JSON object rather than an array of pairs.
+        let origins = (try? container.decodeIfPresent([String: String].self, forKey: .itemOrigins)) ?? [:]
+        var decodedOrigins: [UUID: String] = [:]
+        for (key, fingerprint) in origins where decodedOrigins.count < Self.maximumItemOrigins {
+            guard let id = UUID(uuidString: key), fingerprint.utf8.count <= 64 else { continue }
+            decodedOrigins[id] = fingerprint
+        }
+        itemOrigins = decodedOrigins
     }
 
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encodeIfPresent(identity, forKey: .identity)
         try container.encode(contacts, forKey: .contacts)
+        if !itemOrigins.isEmpty {
+            try container.encode(
+                Dictionary(uniqueKeysWithValues: itemOrigins.map { ($0.key.uuidString, $0.value) }),
+                forKey: .itemOrigins
+            )
+        }
     }
 
     /// Decodes one contact without ever failing the list it is in.

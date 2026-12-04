@@ -2,24 +2,45 @@ import Foundation
 
 /// What opening a share would do to this vault, worked out before anything is written.
 ///
-/// A share keeps the sender's item ids, so a second share of the same item from the same person
-/// lands on the item the first one created. Unlike a backup merge, which never overwrites and
-/// files a changed item as a separate "(imported)" copy, a share *updates* that item: that is
-/// the point of sending it again. The comparison only looks at what a share carries — title,
-/// type, environment, notes, tags, expiry, `.env` layout and fields — so the recipient's own
-/// history, previous values, favourites, workspace and linked file never make an item look
-/// changed, and are never touched by an update.
+/// A share keeps the sender's item ids, so a second share of the same item lands on the item
+/// the first one created. Ids are not secret, though: everyone an item was ever shared with has
+/// its id. An item already in the vault is therefore only ever *updated in place* when the share
+/// is signed by a contact the owner verified, and that contact is where the item came from
+/// (`VaultSharingState.itemOrigins`) — or the item has no recorded origin and the owner confirms
+/// the update for that one item. In every other case the incoming version is added next to the
+/// existing item as a separate copy with a new id, and the existing item is not touched.
+///
+/// The comparison only looks at what a share carries — title, type, environment, notes, tags,
+/// expiry, `.env` layout and fields — so the recipient's own history, previous values,
+/// favourites, workspace and linked file never make an item look changed, and are never
+/// touched by an update.
 nonisolated struct SharingImportPlan: Sendable {
+    /// Why an incoming item that collides with an existing one is added as a copy.
+    enum CopyReason: Sendable, Equatable {
+        /// Anonymous, signed by an unknown key, or by a contact who is not verified.
+        case senderNotVerified
+        /// The existing item came from a different sender.
+        case differentOrigin
+        /// The existing item has no recorded origin (it is the owner's own, or arrived
+        /// anonymously): updating it needs the owner's say-so, item by item.
+        case needsConfirmation
+    }
+
     enum Change: Sendable, Equatable {
         /// Not in the vault yet: added.
         case new
-        /// In the vault with different contents: updated in place, its old values kept in history.
+        /// In the vault with different contents, from its verified origin: updated in place,
+        /// its old values kept in history.
         case updated
-        /// In the vault with the same contents: left alone.
+        /// In the vault with different contents, but the sender may not change it: added as a
+        /// separate item, and the existing one is left exactly as it is.
+        case copied(CopyReason)
+        /// Already in the vault with the same contents: nothing is added.
         case unchanged
     }
 
     struct Entry: Identifiable, Sendable, Equatable {
+        /// The incoming item's id, as the sender has it.
         let id: UUID
         let title: String
         let typeRawValue: String
@@ -28,18 +49,23 @@ nonisolated struct SharingImportPlan: Sendable {
         let wasInTrash: Bool
     }
 
+    /// The title a copy gets, after the backup merge's "(imported)" convention.
+    static func copyTitle(for title: String) -> String { "\(title) (shared)" }
+
     let entries: [Entry]
-    /// Items to append, already pointing at this vault's workspace and template ids.
+    /// Items to append (new ones and copies), already pointing at this vault's workspace and
+    /// template ids. Copies carry a new id.
     let newItems: [SecretItemSnapshot]
-    /// Incoming contents for items that exist locally, template ids already remapped.
+    /// Incoming contents for items to update in place, template ids already remapped.
     let updatedItems: [SecretItemSnapshot]
-    /// Workspaces the new items need that this vault does not have (matched by id, then by name).
+    /// Workspaces the added items need that this vault does not have (matched by id, then by name).
     let workspacesToAdd: [WorkspaceSnapshot]
     /// Custom templates the items use that this vault does not have.
     let templatesToAdd: [TemplateSnapshot]
 
     var newCount: Int { entries.filter { $0.change == .new }.count }
     var updatedCount: Int { entries.filter { $0.change == .updated }.count }
+    var copiedCount: Int { entries.filter { if case .copied = $0.change { true } else { false } }.count }
     var unchangedCount: Int { entries.filter { $0.change == .unchanged }.count }
     var hasChanges: Bool { !newItems.isEmpty || !updatedItems.isEmpty }
 
@@ -47,16 +73,25 @@ nonisolated struct SharingImportPlan: Sendable {
     ///   - current: this vault, trash included.
     ///   - incoming: the opened share's snapshot, already sanitised and normalised.
     ///   - builtInTemplateIDs: ids that always exist and are never added.
+    ///   - verifiedSender: the sender's fingerprint when the share is signed by a verified
+    ///     contact; nil for every other sender, which can never update an item in place.
+    ///   - itemOrigins: where items already received in shares came from.
+    ///   - confirmedUpdates: items without a recorded origin the owner agreed to update.
+    ///   - makeCopyID: a fresh id for each copy.
     static func make(
         current: VaultSnapshot,
         incoming: VaultSnapshot,
         builtInTemplateIDs: Set<UUID>,
+        verifiedSender: String? = nil,
+        itemOrigins: [UUID: String] = [:],
+        confirmedUpdates: Set<UUID> = [],
         receivedAt: Date = .now,
-        receivedDetail: String? = nil
+        receivedDetail: String? = nil,
+        makeCopyID: () -> UUID = UUID.init
     ) -> SharingImportPlan {
         let localItems = Dictionary(current.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
-        // Templates first: both new and updated items refer to them.
+        // Templates first: every item refers to them.
         var templateRemap: [UUID: UUID] = [:]
         var templatesToAdd: [TemplateSnapshot] = []
         let usedTemplateIDs = Set(incoming.items.compactMap(\.templateID))
@@ -94,41 +129,65 @@ nonisolated struct SharingImportPlan: Sendable {
             return mapped
         }
 
+        func added(_ item: SecretItemSnapshot, id: UUID, title: String, templateID: UUID?) -> SecretItemSnapshot {
+            copy(
+                item,
+                id: id,
+                title: title,
+                workspaceID: item.workspaceID.flatMap(localWorkspaceID),
+                templateID: templateID,
+                lastAccessedAt: receivedAt,
+                history: [SecretItemChangeEntry(kind: .created, changedAt: receivedAt, detail: receivedDetail)]
+            )
+        }
+
         var entries: [Entry] = []
         var newItems: [SecretItemSnapshot] = []
         var updatedItems: [SecretItemSnapshot] = []
         var seen: Set<UUID> = []
         for item in incoming.items where seen.insert(item.id).inserted {
             let templateID = item.templateID.map { templateRemap[$0] ?? $0 }
-            if let local = localItems[item.id] {
-                let unchanged = isSameSharedContent(local, item)
-                entries.append(Entry(
-                    id: item.id,
-                    title: item.title,
-                    typeRawValue: item.typeRawValue,
-                    change: unchanged ? .unchanged : .updated,
-                    wasInTrash: local.deletedAt != nil
-                ))
-                if !unchanged {
-                    updatedItems.append(copy(item, workspaceID: local.workspaceID, templateID: templateID))
+            guard let local = localItems[item.id] else {
+                entries.append(Entry(id: item.id, title: item.title, typeRawValue: item.typeRawValue, change: .new, wasInTrash: false))
+                newItems.append(added(item, id: item.id, title: item.title, templateID: templateID))
+                continue
+            }
+
+            let change: Change
+            if isSameSharedContent(local, item) {
+                change = .unchanged
+            } else if let verifiedSender {
+                switch itemOrigins[item.id] {
+                case verifiedSender?:
+                    change = .updated
+                case nil where confirmedUpdates.contains(item.id):
+                    change = .updated
+                case nil:
+                    change = .copied(.needsConfirmation)
+                case .some:
+                    change = .copied(.differentOrigin)
                 }
             } else {
-                entries.append(Entry(
-                    id: item.id,
-                    title: item.title,
-                    typeRawValue: item.typeRawValue,
-                    change: .new,
-                    wasInTrash: false
-                ))
-                var added = copy(item, workspaceID: item.workspaceID.flatMap(localWorkspaceID), templateID: templateID)
-                added = copy(
-                    added,
-                    workspaceID: added.workspaceID,
-                    templateID: added.templateID,
-                    lastAccessedAt: receivedAt,
-                    history: [SecretItemChangeEntry(kind: .created, changedAt: receivedAt, detail: receivedDetail)]
-                )
-                newItems.append(added)
+                change = .copied(.senderNotVerified)
+            }
+
+            switch change {
+            case .updated:
+                updatedItems.append(copy(item, workspaceID: local.workspaceID, templateID: templateID))
+                entries.append(Entry(id: item.id, title: item.title, typeRawValue: item.typeRawValue, change: .updated, wasInTrash: local.deletedAt != nil))
+            case .copied:
+                let title = copyTitle(for: item.title)
+                let candidate = copy(item, title: title, workspaceID: nil, templateID: templateID)
+                // Opening the same share twice must not pile up copies: a copy that would be
+                // identical to an item already here is reported as unchanged instead.
+                if current.items.contains(where: { $0.deletedAt == nil && isSameSharedContent($0, candidate) }) {
+                    entries.append(Entry(id: item.id, title: item.title, typeRawValue: item.typeRawValue, change: .unchanged, wasInTrash: false))
+                } else {
+                    entries.append(Entry(id: item.id, title: item.title, typeRawValue: item.typeRawValue, change: change, wasInTrash: false))
+                    newItems.append(added(item, id: makeCopyID(), title: title, templateID: templateID))
+                }
+            case .new, .unchanged:
+                entries.append(Entry(id: item.id, title: item.title, typeRawValue: item.typeRawValue, change: change, wasInTrash: false))
             }
         }
 
@@ -197,14 +256,16 @@ nonisolated struct SharingImportPlan: Sendable {
 
     private static func copy(
         _ item: SecretItemSnapshot,
+        id: UUID? = nil,
+        title: String? = nil,
         workspaceID: UUID?,
         templateID: UUID?,
         lastAccessedAt: Date? = nil,
         history: [SecretItemChangeEntry]? = nil
     ) -> SecretItemSnapshot {
         SecretItemSnapshot(
-            id: item.id,
-            title: item.title,
+            id: id ?? item.id,
+            title: title ?? item.title,
             typeRawValue: item.typeRawValue,
             environmentRawValue: item.environmentRawValue,
             customEnvironmentName: item.customEnvironmentName,

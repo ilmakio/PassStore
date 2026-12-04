@@ -79,7 +79,9 @@ struct SharingFlowTests {
         let recipientKey = try publicKey(of: recipient)
         var contact = sender.sharing.contacts.first { $0.publicKeyText == recipientKey }
         if contact == nil {
-            contact = sender.sharing.addContact(name: "Recipient", keyText: recipientKey)
+            // Named after the key, so one sender can hold several recipients.
+            let fingerprint = try #require(recipient.sharing.myFingerprint)
+            contact = sender.sharing.addContact(name: "Recipient \(fingerprint.prefix(4))", keyText: recipientKey)
         }
         let recipientContact = try #require(contact)
         sender.sharing.beginShare(itemIDs: itemIDs)
@@ -376,62 +378,221 @@ struct SharingFlowTests {
         #expect(bob.vault.items.map(\.title) == ["Bob's Own"])
     }
 
-    @Test func aSecondShareOfTheSameItemUpdatesItInPlace() throws {
-        let alice = makeParty("AliceUpdate")
-        let bob = makeParty("BobUpdate")
-        let item = try addItem(alice, draft("Database", secret: "invented-v1"))
+    // MARK: - Who may change an existing item
 
-        let firstShare = try share([item.id], from: alice, to: bob)
-        #expect(bob.sharing.openShare(data: firstShare.binaryRepresentation, sourceName: "v1.pshare"))
+    /// How the recipient knows the sender, for the cases that must never change an item.
+    enum UntrustedSender: CaseIterable {
+        case anonymous
+        case unknownSigner
+        case unverifiedContact
+    }
+
+    /// Bob saves Alice as a contact, verified or not.
+    @discardableResult
+    private func saveContact(_ sender: Party, as name: String, in recipient: Party, verified: Bool) throws -> SharingContact {
+        let key = try publicKey(of: sender)
+        if let existing = recipient.sharing.contacts.first(where: { $0.publicKeyText == key }) {
+            recipient.sharing.setVerified(verified, contactID: existing.id)
+            return try #require(recipient.sharing.contact(withID: existing.id))
+        }
+        return try #require(recipient.sharing.addContact(name: name, keyText: key, verified: verified))
+    }
+
+    /// The item exactly as stored, for byte-for-byte comparisons.
+    private func storedBytes(of id: UUID, in party: Party) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let item = try #require(party.container.memoryStore.makeSnapshot().items.first { $0.id == id })
+        return try encoder.encode(item)
+    }
+
+    /// Alice shares v1, Bob imports it; Alice rotates to v2 and shares again.
+    private func receivedThenRotated(
+        _ label: String,
+        bobKnowsAlice: Bool,
+        verified: Bool,
+        anonymously: Bool = false
+    ) throws -> (alice: Party, bob: Party, itemID: UUID, rotated: SealedShare) {
+        let alice = makeParty("Alice\(label)")
+        let bob = makeParty("Bob\(label)")
+        if bobKnowsAlice { try saveContact(alice, as: "Alice", in: bob, verified: verified) }
+        let item = try addItem(alice, draft("Database", secret: "invented-v1"))
+        let first = try share([item.id], from: alice, to: bob, anonymously: anonymously)
+        #expect(bob.sharing.openShare(data: first.binaryRepresentation, sourceName: "v1.pshare"))
+        #expect(bob.sharing.preview?.plan.entries.first?.change == .new)
         #expect(bob.sharing.importOpenedShare())
-        let received = try #require(bob.vault.items.first { $0.id == item.id })
+        try addItem(alice, draft("Database", id: item.id, secret: "invented-v2"))
+        let rotated = try share([item.id], from: alice, to: bob, anonymously: anonymously)
+        return (alice, bob, item.id, rotated)
+    }
+
+    @Test(arguments: UntrustedSender.allCases)
+    func anUntrustedSenderNeverChangesAnExistingItem(_ sender: UntrustedSender) throws {
+        let (_, bob, itemID, rotated) = try receivedThenRotated(
+            "Untrusted\(sender)",
+            bobKnowsAlice: sender == .unverifiedContact,
+            verified: false,
+            anonymously: sender == .anonymous
+        )
+        let before = try storedBytes(of: itemID, in: bob)
+
+        #expect(bob.sharing.openShare(data: rotated.binaryRepresentation, sourceName: "v2.pshare"))
+        let preview = try #require(bob.sharing.preview)
+        #expect(preview.plan.entries.map(\.change) == [.copied(.senderNotVerified)])
+        #expect(preview.plan.updatedCount == 0)
+        #expect(preview.plan.copiedCount == 1)
+        #expect(bob.sharing.importOpenedShare())
+
+        // The existing item is exactly as it was; the new version sits next to it.
+        #expect(try storedBytes(of: itemID, in: bob) == before)
+        #expect(value("password", of: try #require(bob.vault.items.first { $0.id == itemID })) == "invented-v1")
+        let copy = try #require(bob.vault.items.first { $0.id != itemID })
+        #expect(copy.title == SharingImportPlan.copyTitle(for: "Database"))
+        #expect(copy.title == "Database (shared)")
+        #expect(value("password", of: copy) == "invented-v2")
+        #expect(bob.vault.items.count == 2)
+
+        // Opening the same share again adds nothing.
+        #expect(bob.sharing.openShare(data: rotated.binaryRepresentation, sourceName: "v2.pshare"))
+        #expect(bob.sharing.preview?.plan.entries.map(\.change) == [.unchanged])
+        #expect(bob.sharing.preview?.plan.hasChanges == false)
+        #expect(bob.sharing.importOpenedShare())
+        #expect(bob.vault.items.count == 2)
+
+        // Undo takes the copy away and leaves the original alone.
+        bob.vault.undoLastDestructiveAction()
+        #expect(bob.vault.items.map(\.id) == [itemID])
+        #expect(try storedBytes(of: itemID, in: bob) == before)
+    }
+
+    @Test func aVerifiedContactUpdatesTheItemTheySentInPlace() throws {
+        let (alice, bob, itemID, rotated) = try receivedThenRotated("Verified", bobKnowsAlice: true, verified: true)
+        let aliceFingerprint = try #require(alice.sharing.myFingerprint)
+        // The first import recorded where the item came from.
+        #expect(bob.container.memoryStore.sharing?.itemOrigins[itemID] == aliceFingerprint)
+        let received = try #require(bob.vault.items.first { $0.id == itemID })
         bob.vault.toggleFavorite(for: received)
 
-        // Alice rotates the password and shares again.
-        try addItem(alice, draft("Database", id: item.id, secret: "invented-v2"))
-        let secondShare = try share([item.id], from: alice, to: bob)
-        #expect(bob.sharing.openShare(data: secondShare.binaryRepresentation, sourceName: "v2.pshare"))
+        #expect(bob.sharing.openShare(data: rotated.binaryRepresentation, sourceName: "v2.pshare"))
         let preview = try #require(bob.sharing.preview)
+        #expect(preview.sender == .verifiedContact(name: "Alice"))
         #expect(preview.summary.newItemCount == 0)
         #expect(preview.summary.conflictingItemCount == 1)
         #expect(preview.plan.entries.first?.change == .updated)
 
         #expect(bob.sharing.importOpenedShare())
         #expect(bob.vault.items.count == 1)
-        let updated = try #require(bob.vault.items.first { $0.id == item.id })
+        let updated = try #require(bob.vault.items.first { $0.id == itemID })
         #expect(value("password", of: updated) == "invented-v2")
         // The replaced value is kept, as on any edit, and Bob's own favourite is untouched.
         #expect(updated.fields.first { $0.fieldKey == "password" }?.previousValues.map(\.value) == ["invented-v1"])
         #expect(updated.isFavorite)
+        #expect(updated.changeHistory.contains { $0.kind == .sensitiveValueChanged || $0.kind == .passwordRotated })
 
         // The same share again changes nothing.
-        #expect(bob.sharing.openShare(data: secondShare.binaryRepresentation, sourceName: "v2.pshare"))
+        #expect(bob.sharing.openShare(data: rotated.binaryRepresentation, sourceName: "v2.pshare"))
         #expect(bob.sharing.preview?.summary.identicalItemCount == 1)
         #expect(bob.sharing.preview?.plan.hasChanges == false)
+        bob.sharing.cancelOpenedShare()
 
         // Undo puts the first version back.
-        bob.sharing.cancelOpenedShare()
         bob.vault.undoLastDestructiveAction()
-        #expect(value("password", of: try #require(bob.vault.items.first { $0.id == item.id })) == "invented-v1")
+        #expect(value("password", of: try #require(bob.vault.items.first { $0.id == itemID })) == "invented-v1")
+    }
+
+    @Test func verifyingAContactLaterDoesNotTouchEarlierCopies() throws {
+        let (alice, bob, itemID, rotated) = try receivedThenRotated("LateVerify", bobKnowsAlice: true, verified: false)
+        #expect(bob.sharing.openShare(data: rotated.binaryRepresentation, sourceName: "v2.pshare"))
+        #expect(bob.sharing.importOpenedShare())
+        let original = try storedBytes(of: itemID, in: bob)
+        let copyID = try #require(bob.vault.items.first { $0.id != itemID }?.id)
+        let copy = try storedBytes(of: copyID, in: bob)
+
+        try saveContact(alice, as: "Alice", in: bob, verified: true)
+
+        #expect(try storedBytes(of: itemID, in: bob) == original)
+        #expect(try storedBytes(of: copyID, in: bob) == copy)
+        #expect(bob.vault.items.count == 2)
+    }
+
+    @Test func aVerifiedContactCannotChangeAnItemThatCameFromSomeoneElse() throws {
+        let alice = makeParty("AliceOrigin")
+        let bob = makeParty("BobOrigin")
+        let carol = makeParty("CarolOrigin")
+        try saveContact(alice, as: "Alice", in: bob, verified: true)
+        try saveContact(carol, as: "Carol", in: bob, verified: true)
+        let item = try addItem(alice, draft("Shared Token", secret: "invented-from-alice"))
+
+        // Alice shares the item with Bob and with Carol, so both hold its id.
+        let toBob = try share([item.id], from: alice, to: bob)
+        #expect(bob.sharing.openShare(data: toBob.binaryRepresentation, sourceName: "alice.pshare"))
+        #expect(bob.sharing.importOpenedShare())
+        let toCarol = try share([item.id], from: alice, to: carol)
+        #expect(carol.sharing.openShare(data: toCarol.binaryRepresentation, sourceName: "alice.pshare"))
+        #expect(carol.sharing.importOpenedShare())
+
+        // Carol, verified by Bob, edits her copy and sends it to Bob.
+        try addItem(carol, draft("Shared Token", id: item.id, secret: "invented-from-carol"))
+        let fromCarol = try share([item.id], from: carol, to: bob)
+        let before = try storedBytes(of: item.id, in: bob)
+        #expect(bob.sharing.openShare(data: fromCarol.binaryRepresentation, sourceName: "carol.pshare"))
+        #expect(bob.sharing.preview?.sender == .verifiedContact(name: "Carol"))
+        #expect(bob.sharing.preview?.plan.entries.map(\.change) == [.copied(.differentOrigin)])
+        #expect(bob.sharing.importOpenedShare())
+        #expect(try storedBytes(of: item.id, in: bob) == before)
+        #expect(bob.vault.items.contains { $0.title == "Shared Token (shared)" })
+    }
+
+    @Test func updatingTheOwnersOwnItemNeedsItsSayItemByItem() throws {
+        let alice = makeParty("AliceConfirm")
+        let bob = makeParty("BobConfirm")
+        try saveContact(alice, as: "Alice", in: bob, verified: true)
+        // Bob's own item goes to Alice, who fixes it and sends it back.
+        let mine = try addItem(bob, draft("Bob's Server", secret: "invented-bob-v1"))
+        let toAlice = try share([mine.id], from: bob, to: alice)
+        #expect(alice.sharing.openShare(data: toAlice.binaryRepresentation, sourceName: "bob.pshare"))
+        #expect(alice.sharing.importOpenedShare())
+        try addItem(alice, draft("Bob's Server", id: mine.id, secret: "invented-bob-v2"))
+        let back = try share([mine.id], from: alice, to: bob)
+        #expect(bob.container.memoryStore.sharing?.itemOrigins[mine.id] == nil)
+
+        #expect(bob.sharing.openShare(data: back.binaryRepresentation, sourceName: "alice.pshare"))
+        #expect(bob.sharing.preview?.plan.entries.map(\.change) == [.copied(.needsConfirmation)])
+
+        bob.sharing.setUpdateConfirmed(true, forItem: mine.id)
+        #expect(bob.sharing.preview?.plan.entries.map(\.change) == [.updated])
+        #expect(bob.sharing.importOpenedShare())
+        #expect(bob.vault.items.count == 1)
+        #expect(value("password", of: try #require(bob.vault.items.first)) == "invented-bob-v2")
+        // From now on the item is recorded as Alice's, and the confirmation is not kept around.
+        #expect(bob.container.memoryStore.sharing?.itemOrigins[mine.id] == alice.sharing.myFingerprint)
+        #expect(bob.sharing.confirmedUpdateIDs.isEmpty)
+
+        bob.vault.undoLastDestructiveAction()
+        #expect(value("password", of: try #require(bob.vault.items.first)) == "invented-bob-v1")
+        #expect(bob.container.memoryStore.sharing?.itemOrigins[mine.id] == nil)
+    }
+
+    @Test func anAnonymousShareRecordsNoOrigin() throws {
+        let alice = makeParty("AliceNoOrigin")
+        let bob = makeParty("BobNoOrigin")
+        let item = try addItem(alice, draft("Anonymous Gift", secret: "invented-anonymous"))
+        let share = try share([item.id], from: alice, to: bob, anonymously: true)
+        #expect(bob.sharing.openShare(data: share.binaryRepresentation, sourceName: "anon.pshare"))
+        #expect(bob.sharing.importOpenedShare())
+        #expect(bob.container.memoryStore.sharing?.itemOrigins.isEmpty == true)
     }
 
     @Test func anUpdateToAnItemInRecentlyDeletedBringsItBack() throws {
-        let alice = makeParty("AliceTrashUpdate")
-        let bob = makeParty("BobTrashUpdate")
-        let item = try addItem(alice, draft("Token", secret: "invented-v1"))
-        let first = try share([item.id], from: alice, to: bob)
-        #expect(bob.sharing.openShare(data: first.binaryRepresentation, sourceName: "v1.pshare"))
-        #expect(bob.sharing.importOpenedShare())
-        try bob.container.itemRepository.trashItem(try #require(bob.vault.items.first { $0.id == item.id }))
+        let (_, bob, itemID, rotated) = try receivedThenRotated("TrashUpdate", bobKnowsAlice: true, verified: true)
+        try bob.container.itemRepository.trashItem(try #require(bob.vault.items.first { $0.id == itemID }))
         bob.vault.reload()
         #expect(bob.vault.items.isEmpty)
 
-        try addItem(alice, draft("Token", id: item.id, secret: "invented-v2"))
-        let second = try share([item.id], from: alice, to: bob)
-        #expect(bob.sharing.openShare(data: second.binaryRepresentation, sourceName: "v2.pshare"))
+        #expect(bob.sharing.openShare(data: rotated.binaryRepresentation, sourceName: "v2.pshare"))
         #expect(bob.sharing.preview?.plan.entries.first?.wasInTrash == true)
         #expect(bob.sharing.importOpenedShare())
-        let restored = try #require(bob.vault.items.first { $0.id == item.id })
+        let restored = try #require(bob.vault.items.first { $0.id == itemID })
         #expect(!restored.isDeleted)
         #expect(value("password", of: restored) == "invented-v2")
     }

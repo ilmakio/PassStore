@@ -295,24 +295,28 @@ struct SharedSecretsPreviewSheet: View {
     }
 
     private func breakdown(_ preview: SharedSecretsPreview) -> some View {
-        VaultSection("How it will be applied", systemImage: "arrow.triangle.merge") {
+        let plan = preview.plan
+        return VaultSection("How it will be applied", systemImage: "arrow.triangle.merge") {
             VaultNote(
-                text: "Merged into your vault, never replacing it. New items are added. An item you already received and that changed is updated in place, and the values it replaces stay in its history.",
+                text: "Merged into your vault, never replacing it. Only a verified contact can change an item you already have, and only one that came from them; anything else arrives as a separate copy and your item is left exactly as it is.",
                 tone: .success
             )
             Divider()
             VStack(alignment: .leading, spacing: VaultSpacing.xs) {
-                breakdownRow("\(preview.summary.newItemCount) new", detail: "added to your vault", systemImage: "plus.circle")
-                if preview.summary.conflictingItemCount > 0 {
-                    breakdownRow("\(preview.summary.conflictingItemCount) updated", detail: "already here, with changes from this share", systemImage: "arrow.triangle.2.circlepath")
+                breakdownRow("\(plan.newCount) new", detail: "added to your vault", systemImage: "plus.circle")
+                if plan.updatedCount > 0 {
+                    breakdownRow("\(plan.updatedCount) updated", detail: "changed in place; the values they replace stay in history", systemImage: "arrow.triangle.2.circlepath")
                 }
-                if preview.summary.identicalItemCount > 0 {
-                    breakdownRow("\(preview.summary.identicalItemCount) unchanged", detail: "already up to date, skipped", systemImage: "equal.circle")
+                if plan.copiedCount > 0 {
+                    breakdownRow("\(plan.copiedCount) added as \(plan.copiedCount == 1 ? "a copy" : "copies")", detail: "titled “(shared)”; your existing items are not touched", systemImage: "doc.on.doc")
+                }
+                if plan.unchangedCount > 0 {
+                    breakdownRow("\(plan.unchangedCount) unchanged", detail: "already here, nothing added", systemImage: "equal.circle")
                 }
             }
             Divider()
-            ForEach(preview.plan.entries) { entry in
-                entryRow(entry)
+            ForEach(plan.entries) { entry in
+                entryRow(entry, sender: preview.sender)
             }
         }
     }
@@ -334,25 +338,66 @@ struct SharedSecretsPreviewSheet: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func entryRow(_ entry: SharingImportPlan.Entry) -> some View {
+    private func entryRow(_ entry: SharingImportPlan.Entry, sender: SharingSenderStatus) -> some View {
         let type = SecretItemType(rawValue: entry.typeRawValue) ?? .generic
-        return HStack(spacing: VaultSpacing.s) {
-            Image(systemName: type.systemImage)
-                .foregroundStyle(.secondary)
-                .frame(width: 16)
-            Text(entry.title)
-                .font(.callout)
-                .lineLimit(1)
-            Spacer(minLength: 0)
-            switch entry.change {
-            case .new:
-                VaultChip(title: "New", color: .green)
-            case .updated:
-                VaultChip(title: entry.wasInTrash ? "Updated, back from Deleted" : "Updated", color: .orange)
-            case .unchanged:
-                VaultChip(title: "Unchanged")
+        return VStack(alignment: .leading, spacing: VaultSpacing.xs) {
+            HStack(spacing: VaultSpacing.s) {
+                Image(systemName: type.systemImage)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16)
+                Text(entry.title)
+                    .font(.callout)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                switch entry.change {
+                case .new:
+                    VaultChip(title: "New", color: .green)
+                case .updated:
+                    VaultChip(title: entry.wasInTrash ? "Updated, back from Deleted" : "Updated", color: .orange)
+                case .copied:
+                    VaultChip(title: "Added as a copy", color: .blue)
+                case .unchanged:
+                    VaultChip(title: "Unchanged")
+                }
+            }
+            if case let .copied(reason) = entry.change {
+                Text(copyExplanation(reason, sender: sender))
+                    .font(.vaultFootnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 24)
+                if reason == .needsConfirmation {
+                    confirmationToggle(entry.id)
+                }
+            } else if entry.change == .updated, sharing.confirmedUpdateIDs.contains(entry.id) {
+                confirmationToggle(entry.id)
             }
         }
         .accessibilityElement(children: .combine)
+    }
+
+    private func confirmationToggle(_ id: UUID) -> some View {
+        Toggle("Update my item instead of adding a copy", isOn: Binding(
+            get: { sharing.confirmedUpdateIDs.contains(id) },
+            set: { sharing.setUpdateConfirmed($0, forItem: id) }
+        ))
+        .toggleStyle(.checkbox)
+        .font(.vaultFootnote)
+        .padding(.leading, 24)
+    }
+
+    private func copyExplanation(_ reason: SharingImportPlan.CopyReason, sender: SharingSenderStatus) -> String {
+        switch reason {
+        case .senderNotVerified:
+            "Added as a copy: the sender is not a verified contact, so your existing item is left unchanged."
+        case .differentOrigin:
+            "Added as a copy: your existing item came from someone else, so this sender cannot change it."
+        case .needsConfirmation:
+            if case let .verifiedContact(name) = sender {
+                "Added as a copy: your existing item did not come from \(name). Tick below only if you want them to change it."
+            } else {
+                "Added as a copy: your existing item did not come from this sender."
+            }
+        }
     }
 }
