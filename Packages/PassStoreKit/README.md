@@ -74,6 +74,46 @@ No signing and no host app are needed.
   session-restoration server counts as headless too. Remote, headless and undetermined are
   denied without a prompt.
 
+## XPC transport (`PassStoreIPC/XPC`, not used yet)
+
+The planned replacement for `cli.sock`. Nothing in the app or a tool uses it yet; terminal
+access stays on the socket, behind `labs.terminalAccess` (off).
+
+- **Peer checks by XPC, on every message.** `XPCMessageListener` sets the peer's code
+  requirement (`XPCPeerCodeRequirement`, our requirement-language text: team + identifier)
+  on each incoming connection before activating it. XPC checks each message against the audit
+  token of the process that sent it and drops failing ones before any handler runs; the
+  listener then closes the connection. A shared descriptor, a forked child or bytes written
+  before an `exec` have no equivalent: Mach rights are not inherited across `fork` and die on
+  `exec`. libxpc still receives and deserialises a message before checking it.
+- **Distribution signing follows our own signature.** When this process is signed with
+  Developer ID, every team requirement gets the Developer ID clause (no `get-task-allow`) and
+  the peer must run under the hardened runtime (checked on the first message, since the
+  requirement language cannot express it); a caller cannot turn this off. A cdhash pin can only
+  be built through SPI for tests (`@_spi(Testing) developmentPin(cdhash:)`).
+- **On the first message** the sender must also run as our user. `XPCPeer.pid`/`euid` are read
+  at that message only; code that needs the sender of a later message reads it again.
+- **Envelope.** A message is a dictionary with exactly `v` (envelope version, 1) and `p` (1 byte
+  to 1 MiB of payload, the JSON `MessageCodec` writes). Anything else closes the connection.
+- **Send order (`XPCMessageClient`).** A client's requirement filters only what it receives;
+  its own messages reach whoever answers. So a client sends one opening message with nothing
+  sensitive in it, and nothing more until the server has answered
+  (`XPCTransportError.serverNotYetVerified`). On a Mach service, libxpc silently looks the
+  name up again after the server exits, so an answer proves nothing about the next message:
+  the default `SendPolicy.singleExchange` allows no message after the answer
+  (`.exchangeComplete`). Endpoint connections are never re-established and default to
+  `.session`. Unread events are bounded (`maximumPendingMessages`).
+- **Listeners** are anonymous (the endpoint is handed out through another link) or a Mach
+  service declared in the process's launchd plist. The handler sees a peer only once its first
+  message passed every check; connections refused before that (cap, failed requirement,
+  wrong user, malformed first message, listener cancelled) are only counted in `refusals`.
+  Every peer the handler saw ends with exactly one `.closed`, also when the listener is
+  released; a `.closed(.requirementNotSatisfied)` is unauthenticated and must never count
+  against a session. `.listenerEnded` reports the listener's own end.
+- **Tests** run both ends in the test process with a pin of its own cdhash. The checks go
+  through `com.apple.CodeSigningHelper`; in a command sandbox that blocks that lookup every
+  message is dropped (fail closed), so run them unrestricted, as CI does.
+
 ## Policy
 
 | Request | Approval | Window (D4) | Window scope |
