@@ -44,7 +44,9 @@ final class SSHAgentKeySettings {
 /// The keys the vault holds that the SSH agent may offer: the private key of Key Pair items and
 /// of Server / SSH items, unencrypted OpenSSH keys of a supported type and size, opted in by
 /// fingerprint. Archived and trashed items are never offered. Keys are read from the vault each
-/// time and not kept: what is returned for signing lives only for that signature.
+/// time and not kept: what is returned for signing lives only for that signature. Listing reads
+/// only each key file's unencrypted header (its public key); a private key is decoded only to
+/// sign, and only the one whose header matches.
 @MainActor
 struct SSHAgentKeyring {
     nonisolated struct Key: Sendable {
@@ -61,9 +63,8 @@ struct SSHAgentKeyring {
     func offeredKeys() -> [Key] {
         var seen = Set<[UInt8]>()
         return candidates().compactMap { item, text -> Key? in
-            guard let key = Self.parse(text) else { return nil }
-            let publicKey = key.publicKey
-            guard publicKey.isSupportedForSigning, let approval = settings.approval(forFingerprint: publicKey.fingerprint),
+            guard let publicKey = Self.publicKey(text),
+                  publicKey.isSupportedForSigning, let approval = settings.approval(forFingerprint: publicKey.fingerprint),
                   seen.insert(publicKey.blob).inserted
             else { return nil }
             return Key(itemID: item.id, title: item.title, publicKey: publicKey, approval: approval)
@@ -77,7 +78,7 @@ struct SSHAgentKeyring {
     /// The private key of an offered key, decoded for one signature.
     func privateKey(for publicKey: SSHPublicKey) -> SSHPrivateKey? {
         guard settings.approval(forFingerprint: publicKey.fingerprint) != nil else { return nil }
-        for (_, text) in candidates() {
+        for (_, text) in candidates() where Self.publicKey(text) == publicKey {
             if let key = Self.parse(text), key.publicKey == publicKey { return key }
         }
         return nil
@@ -100,6 +101,15 @@ struct SSHAgentKeyring {
                 else { return nil }
                 return (item, field.plainValue)
             }
+    }
+
+    /// The public key of an unencrypted OpenSSH key, from the file's header: the private
+    /// section is not decoded.
+    private static func publicKey(_ text: String) -> SSHPublicKey? {
+        guard text.utf8.count <= OpenSSHPrivateKeyParser.maximumInputLength,
+              let header = try? OpenSSHPrivateKeyParser.header(armored: text), !header.isEncrypted
+        else { return nil }
+        return header.publicKey
     }
 
     /// Unencrypted OpenSSH keys only: a passphrase cannot be asked for in the middle of a

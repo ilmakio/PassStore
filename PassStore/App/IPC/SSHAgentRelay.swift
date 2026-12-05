@@ -23,7 +23,11 @@ import SSHAgentCore
 ///   for the tool. For SSH this identifies, it does not authenticate (§5): the decision rests
 ///   on the key, the host key, the forwarding state and the person at the Mac.
 ///
-/// Requests of one connection are handled strictly one at a time, in order.
+/// Requests of one connection are handled strictly one at a time, in order. The agent relays
+/// the next only once this one is answered; frames queued here anyway are capped
+/// (`maximumQueuedBytes`) and a connection past the cap is closed.
+///
+/// Lock, sleep, screen lock and session switch end every connection (`closeAll`).
 @MainActor
 final class SSHAgentRelay {
     /// Approval tickets of SSH connections: bit 62 set, so they never meet the socket server's
@@ -31,6 +35,8 @@ final class SSHAgentRelay {
     nonisolated static let ticketBit: UInt64 = 1 << 62
     /// Clients served at once (`AgentLimits.maximumConnections`).
     static let maximumConnections = AgentLimits.maximumConnections
+    /// Frame bytes queued for one connection behind the request being handled.
+    static let maximumQueuedBytes = 2 * AgentLinkProtocol.maximumFrameBytes
 
     private final class Connection {
         let id: UInt64
@@ -38,6 +44,7 @@ final class SSHAgentRelay {
         let peer: PeerDescription
         var core: AgentConnection
         var pending: [[UInt8]] = []
+        var pendingBytes = 0
         var isProcessing = false
         var isClosed = false
 
@@ -95,12 +102,26 @@ final class SSHAgentRelay {
                 send(.sshClose(connection: id))
                 return
             }
+            guard connection.pendingBytes + frame.count <= Self.maximumQueuedBytes else {
+                var refused = frame
+                Self.wipe(&refused)
+                close(connection, tellingAgent: true)
+                return
+            }
             connection.pending.append(frame)
+            connection.pendingBytes += frame.count
             process(connection)
         case let .sshClosed(id):
             guard let connection = connections[id] else { return }
             close(connection, tellingAgent: false)
         }
+    }
+
+    /// Ends every connection, telling the agent to close them (the vault locked, the Mac went
+    /// to sleep…): a client waiting for a prompt gets no answer rather than a late one.
+    func closeAll() {
+        for connection in connections.values { close(connection, tellingAgent: true) }
+        connections.removeAll()
     }
 
     /// The link ended (the agent exited, or the app stopped serving): every connection with it.
@@ -118,6 +139,7 @@ final class SSHAgentRelay {
             defer { connection.isProcessing = false }
             while !connection.isClosed, !connection.pending.isEmpty {
                 var frame = connection.pending.removeFirst()
+                connection.pendingBytes -= frame.count
                 var core = connection.core
                 let result = await core.receive(frame)
                 // Unsupported requests such as ADD_IDENTITY carry private keys.
@@ -142,7 +164,9 @@ final class SSHAgentRelay {
     private func close(_ connection: Connection, tellingAgent: Bool) {
         guard !connection.isClosed else { return }
         connection.isClosed = true
+        for index in connection.pending.indices { Self.wipe(&connection.pending[index]) }
         connection.pending.removeAll()
+        connection.pendingBytes = 0
         connections[connection.id] = nil
         // A prompt or unlock request still up for it goes away.
         access.approvals.cancel(connection.ticket)

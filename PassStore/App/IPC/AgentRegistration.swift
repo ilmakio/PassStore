@@ -153,9 +153,11 @@ nonisolated struct AgentRegistrationRecord: Equatable, Sendable {
 /// Keeps PassStore Agent registered with launchd exactly while terminal access or the SSH agent
 /// is on (X5), as the job the flags ask for (`AgentJob`).
 ///
-/// - **Job.** Turning on with the other job registered by a copy this one may replace (itself,
-///   or one that is gone) unregisters that job first, waiting until launchd is done, then
-///   registers this one: the two jobs declare the same services and never run together.
+/// - **Job.** Turning on asks launchd about the other job every time, whatever the record says
+///   (a record can be lost, or written by another copy): if it is registered, it is
+///   unregistered first, waiting until launchd is done, then this one is registered. The two
+///   jobs declare the same services and never run together. Only a record naming the other job
+///   as another copy's that is still there leaves it (and this job) to that copy.
 /// - **On.** Registers if it is not registered. If it is, the copy that registered it is
 ///   remembered (build, bundle path, signing; `recordKey`), and it is re-registered (unregister,
 ///   wait until launchd is done, then register) only when that copy is this bundle at this path
@@ -247,12 +249,14 @@ actor AgentRegistration {
     @discardableResult
     func turnOn(_ job: AgentJob = .onDemand) async -> State {
         let current = currentCopy().with(job: job)
-        if let recorded, recorded.job != job {
-            // The other job is registered: replace it, unless another copy holds it.
-            let other = service(recorded.job)
+        for otherJob in AgentJob.allCases where otherJob != job {
+            // Registered (by whichever copy): replace it, unless the record says another copy
+            // that is still there holds it.
+            let other = service(otherJob)
             let otherStatus = other.status
             if otherStatus == .enabled || otherStatus == .requiresApproval {
-                if Self.decide(status: otherStatus, recorded: recorded, current: current, copyIsGone: copyIsGone) == .leaveToOtherCopy {
+                if let recorded, recorded.job == otherJob,
+                   Self.decide(status: otherStatus, recorded: recorded, current: current, copyIsGone: copyIsGone) == .leaveToOtherCopy {
                     state = .registeredByAnotherCopy
                     return state
                 }
@@ -263,7 +267,7 @@ actor AgentRegistration {
                     return state
                 }
             }
-            self.recorded = nil
+            if recorded?.job == otherJob { recorded = nil }
         }
         let service = service(job)
         let status = service.status

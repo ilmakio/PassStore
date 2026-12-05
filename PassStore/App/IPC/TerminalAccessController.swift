@@ -273,10 +273,12 @@ final class TerminalAccessController {
         start(terminal: terminal, ssh: ssh)
     }
 
-    /// The vault locked (including auto-lock): every connection, prompt and window ends.
+    /// The vault locked (including auto-lock): every connection, prompt and window ends, SSH
+    /// clients' too.
     func vaultDidLock() {
         server?.closeAllConnections()
         xpcServer?.closeAllConnections()
+        sshRelay?.closeAll()
         service?.handle(.vaultLocked)
     }
 
@@ -475,6 +477,7 @@ final class TerminalAccessController {
     private func handleSystemEvent(_ event: PolicyEvent) {
         server?.closeAllConnections()
         xpcServer?.closeAllConnections()
+        sshRelay?.closeAll()
         service?.handle(event)
     }
 

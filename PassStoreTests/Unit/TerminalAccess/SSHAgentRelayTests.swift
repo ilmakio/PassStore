@@ -28,10 +28,10 @@ struct SSHAgentRelayTests {
         var presenter: RecordingPresenter { terminal.presenter }
         let keySettings: SSHAgentKeySettings
 
-        init() throws {
+        init(describer: any IPCPeerDescribing = FixedDescriber()) throws {
             let folder = try SSHTestFolder()
             self.folder = folder
-            terminal = try TerminalAccessAgentTests.Fixture(sshDirectory: folder.socketDirectory)
+            terminal = try TerminalAccessAgentTests.Fixture(sshDirectory: folder.socketDirectory, describer: describer)
             keySettings = SSHAgentKeySettings(defaults: terminal.defaults)
         }
 
@@ -56,6 +56,28 @@ struct SSHAgentRelayTests {
             _ = try container.itemRepository.saveItem(draft)
             let publicKey = try SSHPublicKey(openSSHString: values.publicKey)
             keySettings.setApproval(approval, forFingerprint: publicKey.fingerprint)
+            return publicKey
+        }
+
+        /// A Key Pair item holding a key `ssh-keygen` made with passphrase `passphrase`, opted in.
+        @discardableResult
+        func addEncryptedKey(title: String, passphrase: String) async throws -> SSHPublicKey {
+            let path = folder.root + "/encrypted-\(UUID().uuidString.prefix(8))"
+            #expect(try await run("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", passphrase, "-C", "encrypted", "-f", path]).status == 0)
+            let privateKey = try String(contentsOfFile: path, encoding: .utf8)
+            let publicLine = try String(contentsOfFile: path + ".pub", encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+            var draft = SecretItemDraft(
+                title: title, type: .keyPair, workspaceID: nil, environment: .preset(.local),
+                notes: "", tags: [], isFavorite: false, fieldDrafts: []
+            )
+            draft.templateID = KeyPairItemFields.template.id
+            KeyPairItemContent.apply(
+                KeyPairFieldValues(algorithm: "Ed25519", publicKey: publicLine, privateKey: privateKey, fingerprint: "", comment: nil),
+                to: &draft
+            )
+            _ = try container.itemRepository.saveItem(draft)
+            let publicKey = try SSHPublicKey(openSSHString: publicLine)
+            keySettings.setApproval(.everySignature, forFingerprint: publicKey.fingerprint)
             return publicKey
         }
 
@@ -89,6 +111,18 @@ struct SSHAgentRelayTests {
         #expect(lines == [offered.openSSHString(comment: "GitHub (work)")])
         // Listing needs no approval while unlocked.
         #expect(fixture.presenter.approvalCount == 0)
+    }
+
+    /// A passphrase cannot be asked for in the middle of a signature: an encrypted key is never
+    /// offered, even opted in.
+    @Test func anEncryptedKeyIsNotOffered() async throws {
+        let fixture = try Fixture()
+        let offered = try fixture.addKey(title: "Plain", approval: .everySignature)
+        try await fixture.addEncryptedKey(title: "Encrypted", passphrase: "correct horse battery")
+        await fixture.turnOn()
+        let result = try await fixture.run("/usr/bin/ssh-add", ["-L"])
+        #expect(result.status == 0)
+        #expect(result.output.split(separator: "\n").map(String.init) == [offered.openSSHString(comment: "Plain")])
     }
 
     /// While locked, the unlock flow runs; if it does not complete, the list is empty and ssh
@@ -164,6 +198,113 @@ struct SSHAgentRelayTests {
         // Another namespace is another scope.
         #expect(try await fixture.folder.sign(key, namespace: "file", using: fixture).status == 0)
         #expect(fixture.presenter.approvalCount == 2)
+    }
+
+    /// A key in the vault that was never opted in is refused like an unknown one, without a
+    /// prompt.
+    @Test func aKeyThatIsNotOptedInIsRefusedWithoutAPrompt() async throws {
+        let fixture = try Fixture()
+        let notOffered = try fixture.addKey(title: "Not offered", approval: nil)
+        await fixture.turnOn()
+        fixture.presenter.autoAnswer = .allowOnce
+        let client = try SSHSocketTestClient(path: fixture.folder.socketPath)
+        let sign = SSHAgentRequests.signRequest(key: notOffered, data: SSHAgentRequests.sshsig(namespace: "git"))
+        #expect(try await client.request(sign) == [SSHAgentRequests.failure])
+        #expect(fixture.presenter.approvalCount == 0)
+    }
+
+    /// A window covers the key it was granted for, not another key with the window setting.
+    @Test func aWindowDoesNotCoverAnotherKey() async throws {
+        let fixture = try Fixture()
+        let first = try fixture.addKey(title: "First", approval: .tenMinuteWindow)
+        let second = try fixture.addKey(title: "Second", approval: .tenMinuteWindow)
+        await fixture.turnOn()
+        fixture.presenter.autoAnswer = .allowForWindow
+        #expect(try await fixture.folder.sign(first, namespace: "git", using: fixture).status == 0)
+        #expect(try await fixture.folder.sign(first, namespace: "git", using: fixture).status == 0)
+        #expect(fixture.presenter.approvalCount == 1)
+        #expect(try await fixture.folder.sign(second, namespace: "git", using: fixture).status == 0)
+        #expect(fixture.presenter.approvalCount == 2)
+    }
+
+    /// A connection that binds as forwarded is refused even where a window would cover the
+    /// same key and namespace for an unbound one.
+    @Test func aForwardedConnectionGetsNothingFromAWindow() async throws {
+        let fixture = try Fixture()
+        let key = try fixture.addKey(title: "Key", approval: .tenMinuteWindow)
+        await fixture.turnOn()
+        fixture.presenter.autoAnswer = .allowForWindow
+        let sign = SSHAgentRequests.signRequest(key: key, data: SSHAgentRequests.sshsig(namespace: "git"))
+        let opener = try SSHSocketTestClient(path: fixture.folder.socketPath)
+        #expect(try await opener.request(sign).first == SSHAgentRequests.signResponse)
+        #expect(fixture.presenter.approvalCount == 1)
+        // The window covers the same request on another unbound connection...
+        let unbound = try SSHSocketTestClient(path: fixture.folder.socketPath)
+        #expect(try await unbound.request(sign).first == SSHAgentRequests.signResponse)
+        #expect(fixture.presenter.approvalCount == 1)
+        // ...and not on one bound as forwarded.
+        let forwarded = try SSHSocketTestClient(path: fixture.folder.socketPath)
+        #expect(try await forwarded.request(try SSHAgentRequests.sessionBind(forwarding: true)) == [SSHAgentRequests.success])
+        #expect(try await forwarded.request(sign) == [SSHAgentRequests.failure])
+        #expect(fixture.presenter.approvalCount == 1)
+    }
+
+    /// The prompt names the process that connected to the socket (from the audit token the
+    /// agent read at accept), here `ssh-keygen`.
+    @Test func thePromptNamesTheProgramThatAsked() async throws {
+        let fixture = try Fixture(describer: RequesterPathDescriber())
+        let key = try fixture.addKey(title: "Key", approval: .everySignature)
+        await fixture.turnOn()
+        fixture.presenter.autoAnswer = .allowOnce
+        #expect(try await fixture.folder.sign(key, namespace: "git", using: fixture).status == 0)
+        let prompt = try #require(fixture.approvals.first)
+        #expect(prompt.prompt.requester.processes.first?.path == "/usr/bin/ssh-keygen")
+    }
+
+    // MARK: Lock and limits
+
+    /// Locking the vault ends every SSH connection, as it ends the tool's.
+    @Test func lockingTheVaultClosesTheSSHConnections() async throws {
+        let fixture = try Fixture()
+        try fixture.addKey(title: "Key", approval: .everySignature)
+        await fixture.turnOn()
+        let client = try SSHSocketTestClient(path: fixture.folder.socketPath)
+        #expect(Array(try await client.request(SSHAgentRequests.requestIdentities).prefix(5)) == [12, 0, 0, 0, 1])
+        #expect(fixture.controller.sshRelay?.connectionCount == 1)
+        fixture.container.sessionManager.lock()
+        fixture.controller.vaultDidLock()
+        #expect(fixture.controller.sshRelay?.connectionCount == 0)
+        #expect(await client.readsEndOfFile())
+    }
+
+    /// Frames queued behind a request waiting for its prompt are capped: a connection past
+    /// the cap is closed (the agent relays one at a time; this holds whatever it sends).
+    @Test func framesQueuedBehindAPromptAreCapped() async throws {
+        let fixture = try Fixture()
+        let key = try fixture.addKey(title: "Key", approval: .everySignature)
+        await fixture.turnOn()
+        let service = try #require(fixture.controller.service)
+        var sent: [AgentLinkAppMessage] = []
+        let relay = SSHAgentRelay(
+            access: service,
+            keyring: SSHAgentKeyring(
+                vault: LiveVaultAccessReader(sessionManager: fixture.container.sessionManager, itemRepository: fixture.container.itemRepository),
+                settings: fixture.keySettings
+            ),
+            describer: FixedDescriber()
+        ) { sent.append($0) }
+        relay.receive(.sshOpened(connection: 7, auditToken: Array(try PeerAuditToken.current().data)))
+        let sign = SSHAgentRequests.signRequest(key: key, data: SSHAgentRequests.sshsig(namespace: "git"))
+        relay.receive(.sshData(connection: 7, frame: SSHAgentRequests.framed(sign)))
+        // The prompt is up and nobody answers it.
+        #expect(await eventuallyAcrossThreads({ fixture.presenter.currentApproval != nil }, timeout: 60))
+        let large = SSHAgentRequests.framed([13] + [UInt8](repeating: 0x41, count: 256 * 1024 - 1))
+        relay.receive(.sshData(connection: 7, frame: large))
+        relay.receive(.sshData(connection: 7, frame: large))
+        #expect(sent.isEmpty)
+        relay.receive(.sshData(connection: 7, frame: large))
+        #expect(sent == [.sshClose(connection: 7)])
+        #expect(relay.connectionCount == 0)
     }
 
     // MARK: Forwarding and protocol
@@ -334,6 +475,29 @@ struct AgentJobRegistrationTests {
     }
 
     /// A record written before the SSH job existed is the on-demand job's.
+    /// The two jobs must never both be registered: the other one is removed even when the
+    /// record does not name it (the record was lost, or another copy wrote it).
+    @Test func theOtherJobIsRemovedWhateverTheRecordSays() async {
+        ssh.statusAfterRegister = .enabled
+        try? ssh.register()
+        let registration = registration()
+        #expect(recorded == nil)
+        #expect(await registration.turnOn(.onDemand) == .enabled)
+        #expect(ssh.calls == ["register", "unregister"])
+        #expect(onDemand.calls == ["register"])
+        #expect(recorded?.job == .onDemand)
+    }
+
+    @Test func aStaleRecordDoesNotKeepTheOtherJob() async {
+        let registration = registration()
+        #expect(await registration.turnOn(.onDemand) == .enabled)
+        // The SSH job was registered behind the record's back.
+        try? ssh.register()
+        #expect(await registration.turnOn(.onDemand) == .enabled)
+        #expect(ssh.calls == ["register", "unregister"])
+        #expect(onDemand.calls == ["register"])
+    }
+
     @Test func aRecordWithoutAJobIsTheOnDemandOne() {
         let record = AgentRegistrationRecord(["build": "16", "bundlePath": "/Applications/PassStore.app", "signing": "x"])
         #expect(record?.job == .onDemand)
@@ -342,6 +506,17 @@ struct AgentJobRegistrationTests {
 }
 
 // MARK: - Support
+
+/// The fixed local-terminal lineage of `FixedDescriber`, with the real executable of the process
+/// the token names: what the prompt shows as the requester.
+struct RequesterPathDescriber: IPCPeerDescribing {
+    func describe(_ token: PeerAuditToken) -> PeerDescription {
+        var peer = FixedDescriber().peer
+        peer.pid = token.pid
+        peer.executablePath = AppProcessInfoSource().executablePath(of: token)
+        return peer
+    }
+}
 
 struct ToolResult {
     var status: Int32
@@ -424,7 +599,23 @@ final class SSHTestFolder {
 enum SSHAgentRequests {
     static let success: UInt8 = 6
     static let failure: UInt8 = 5
+    static let signResponse: UInt8 = 14
     static let requestIdentities: [UInt8] = [11]
+
+    static func framed(_ body: [UInt8]) -> [UInt8] {
+        let length = UInt32(body.count)
+        return [UInt8(length >> 24), UInt8(length >> 16 & 0xFF), UInt8(length >> 8 & 0xFF), UInt8(length & 0xFF)] + body
+    }
+
+    /// The data `ssh-keygen -Y sign` asks the agent to sign (`PROTOCOL.sshsig`).
+    static func sshsig(namespace: String) -> [UInt8] {
+        var writer = SSHWireWriter()
+        writer.writeString(namespace)
+        writer.writeString([UInt8]())
+        writer.writeString("sha512")
+        writer.writeString(Array(SHA512.hash(data: Data("message".utf8))))
+        return Array("SSHSIG".utf8) + writer.bytes
+    }
 
     static func hostKey() throws -> SSHPrivateKey {
         try SSHPrivateKey(ed25519Seed: Array(SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }))
@@ -488,6 +679,24 @@ final class SSHSocketTestClient: @unchecked Sendable {
     }
 
     deinit { close(descriptor) }
+
+    /// Whether the agent closed the connection (within 30 s), with nothing more to read.
+    func readsEndOfFile() async -> Bool {
+        let descriptor = descriptor
+        return await Task.detached {
+            let deadline = Date().addingTimeInterval(30)
+            while Date() < deadline {
+                var entry = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+                guard poll(&entry, 1, 200) > 0 else { continue }
+                var byte: UInt8 = 0
+                let read = Darwin.read(descriptor, &byte, 1)
+                if read == 0 { return true }
+                if read < 0 { return errno == ECONNRESET }
+                return false
+            }
+            return false
+        }.value
+    }
 
     /// Sends one message and returns the reply's body (without its length).
     func request(_ body: [UInt8]) async throws -> [UInt8] {

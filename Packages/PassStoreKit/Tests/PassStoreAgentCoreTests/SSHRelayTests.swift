@@ -142,6 +142,127 @@ struct SSHRelayTests {
         #expect(link.messages.contains { if case .sshData = $0 { true } else { false } } == false)
     }
 
+    // MARK: One request at a time
+
+    /// Like OpenSSH's agent, a connection has one request with the app at a time: the next is
+    /// relayed only once the app answered.
+    @Test func theNextRequestWaitsForTheAppsAnswer() async throws {
+        let folder = try TemporaryFolder()
+        let agent = try Agent(sshDirectory: folder.socketDirectory)
+        let app = try FakeApp()
+        let link = try #require(try await app.register(with: agent, terminal: false).link)
+        let client = try SocketClient(path: folder.socketPath)
+        let first = Self.frame([11])
+        let second = Self.frame([13, 1, 2, 3])
+        let third = Self.frame([27, 4, 5])
+        try client.write(first + second + third)
+        #expect(await link.waitForMessages(4))
+        guard case let .sshOpened(connection, _)? = link.messages.dropFirst(2).first else {
+            Issue.record("expected sshOpened, got \(link.messages)")
+            return
+        }
+        #expect(link.messages.dropFirst(3).first == .sshData(connection: connection, frame: first))
+        // Nothing more arrives while the first is unanswered.
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(link.messages.count == 4)
+
+        let answer = Self.frame([5])
+        try link.send(.sshReply(connection: connection, bytes: answer))
+        #expect(await link.waitForMessages(5))
+        #expect(link.messages.dropFirst(4).first == .sshData(connection: connection, frame: second))
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(link.messages.count == 5)
+        try link.send(.sshReply(connection: connection, bytes: answer))
+        #expect(await link.waitForMessages(6))
+        #expect(link.messages.dropFirst(5).first == .sshData(connection: connection, frame: third))
+        #expect(try client.read(count: 10) == answer + answer)
+    }
+
+    /// A client that streams large frames while its first request waits (a prompt can wait two
+    /// minutes) is not read past a bounded amount: its own writes stop.
+    @Test func aClientThatKeepsWritingIsNotReadWhileItsRequestWaits() async throws {
+        let folder = try TemporaryFolder()
+        let agent = try Agent(sshDirectory: folder.socketDirectory)
+        let app = try FakeApp()
+        let link = try #require(try await app.register(with: agent, terminal: false).link)
+        let client = try SocketClient(path: folder.socketPath)
+        let large = Self.frame([13] + [UInt8](repeating: 0x41, count: 256 * 1024 - 1))
+        let budget = 32 * large.count
+        let written = client.writeWithoutBlocking(repeating: large, upTo: budget)
+        // The agent keeps at most one frame for the app and one more read ahead; the kernel's
+        // socket buffers add a little.
+        #expect(written < 6 * large.count, "the agent read \(written) bytes while the first request waited")
+        let relayed = link.messages.filter { if case .sshData = $0 { true } else { false } }.count
+        #expect(relayed <= 1)
+    }
+
+    // MARK: Requests the agent refuses itself
+
+    /// Adding, removing, locking and smartcard requests never cross to the app: a key being
+    /// added (`ssh-add`) stays in the agent, which answers SSH_AGENT_FAILURE itself.
+    @Test(arguments: [UInt8]([17, 18, 19, 20, 21, 22, 23, 25, 26, 1, 99]))
+    func keyManagementRequestsAreRefusedByTheAgent(_ type: UInt8) async throws {
+        let folder = try TemporaryFolder()
+        let agent = try Agent(sshDirectory: folder.socketDirectory)
+        let app = try FakeApp()
+        let link = try #require(try await app.register(with: agent, terminal: false).link)
+        let client = try SocketClient(path: folder.socketPath)
+        // Something that looks like a private key follows the type.
+        try client.write(Self.frame([type] + [UInt8](repeating: 0x5A, count: 64)))
+        #expect(try client.read(count: 5) == Self.frame([5]))
+        // The connection stays usable, and the next request is the app's.
+        try client.write(Self.frame([11]))
+        #expect(await link.waitForMessages(4))
+        let data = link.messages.compactMap { message -> [UInt8]? in
+            if case let .sshData(_, frame) = message { frame } else { nil }
+        }
+        #expect(data == [Self.frame([11])])
+    }
+
+    // MARK: Termination
+
+    /// Turning the SSH agent off unregisters the job and launchd sends SIGTERM: the agent stops,
+    /// which ends its clients and removes the socket, so ssh finds nothing at the path.
+    @Test func sigtermRemovesTheSocketAndEndsTheClients() async throws {
+        let folder = try TemporaryFolder()
+        let agent = try Agent(sshDirectory: folder.socketDirectory)
+        let client = try SocketClient(path: folder.socketPath)
+        #expect(await eventually { agent.service.sshConnectionCount == 1 })
+        let stopped = Recorder<Bool>()
+        let service = agent.service
+        let source = AgentTermination.onSIGTERM(queue: DispatchQueue(label: "SSHRelayTests.sigterm")) {
+            service.stop()
+            stopped.append(true)
+        }
+        defer {
+            source.cancel()
+            signal(SIGTERM, SIG_DFL)
+        }
+        #expect(kill(getpid(), SIGTERM) == 0)
+        #expect(await eventually { stopped.withLock { !$0.isEmpty } })
+        var info = stat()
+        #expect(lstat(folder.socketPath, &info) != 0)
+        #expect(client.readsEndOfFile())
+        #expect(!agent.service.isServingSSH)
+    }
+
+    /// The SSH job's plist restarts it only after a failure, so an agent replaced by an update
+    /// exits with one: the socket comes back without waiting for a lookup. The on-demand job
+    /// exits with success.
+    @Test func anOutdatedSSHAgentExitsSoLaunchdRestartsIt() throws {
+        #expect(AgentTermination.exitStatusForOtherBuild(servesSSH: true) != EXIT_SUCCESS)
+        #expect(AgentTermination.exitStatusForOtherBuild(servesSSH: false) == EXIT_SUCCESS)
+        let plist = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("LaunchAgents/\(PassStoreAgentNames.sshPlistName)")
+        let contents = try #require(
+            try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil) as? [String: Any]
+        )
+        let keepAlive = try #require(contents["KeepAlive"] as? [String: Any])
+        #expect(keepAlive["SuccessfulExit"] as? Bool == false)
+    }
+
     /// With the SSH socket, the agent never reports idle: launchd keeps it running.
     @Test func anAgentServingSSHIsNeverIdle() async throws {
         let folder = try TemporaryFolder()
@@ -193,6 +314,39 @@ struct SSHRelayTests {
         #expect(FileManager.default.contents(atPath: folder.socketPath) == Data("keep".utf8))
     }
 
+    /// An ACL entry on the folder could let another user in whatever its mode, and inheritable
+    /// entries would reach the socket: the folder is left with none.
+    @Test func anACLOnTheFolderIsRemoved() async throws {
+        let folder = try TemporaryFolder()
+        #expect(mkdir(folder.socketDirectory, 0o700) == 0)
+        let added = try await Self.run("/bin/chmod", ["+a", "everyone allow list,search,add_file,file_inherit,directory_inherit", folder.socketDirectory])
+        #expect(added == 0)
+        #expect(Self.aclEntryCount(folder.socketDirectory) == 1)
+        let server = try folder.startServer()
+        #expect(Self.aclEntryCount(folder.socketDirectory) == 0)
+        #expect(Self.aclEntryCount(folder.socketPath) == 0)
+        folder.stop(server)
+    }
+
+    /// Only a refused connection proves nobody serves a socket. A socket that cannot be probed
+    /// (here: no permission) is left alone, and the agent does not start.
+    @Test func aSocketThatCannotBeProbedIsLeftAlone() throws {
+        let folder = try TemporaryFolder()
+        #expect(mkdir(folder.socketDirectory, 0o700) == 0)
+        let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
+        var (address, length) = try UnixSocketPath(folder.socketPath).sockaddr()
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(descriptor, $0, length) }
+        }
+        #expect(bound == 0)
+        Darwin.close(descriptor)
+        #expect(chmod(folder.socketPath, 0) == 0)
+        #expect(throws: SSHSocketServer.StartError.self) { try folder.startServer() }
+        var info = stat()
+        #expect(lstat(folder.socketPath, &info) == 0)
+        #expect(info.st_mode & S_IFMT == S_IFSOCK)
+    }
+
     @Test func aStaleSocketIsReplacedAndALiveOneIsNot() async throws {
         let folder = try TemporaryFolder()
         let live = try folder.startServer()
@@ -215,6 +369,36 @@ struct SSHRelayTests {
     }
 
     // MARK: Support
+
+    /// Entries of `path`'s extended ACL (0 without one).
+    static func aclEntryCount(_ path: String) -> Int {
+        guard let acl = acl_get_link_np(path, ACL_TYPE_EXTENDED) else { return 0 }
+        defer { acl_free(UnsafeMutableRawPointer(acl)) }
+        var entry: acl_entry_t?
+        var count = 0
+        var which = ACL_FIRST_ENTRY.rawValue
+        while acl_get_entry(acl, which, &entry) == 0 {
+            count += 1
+            which = ACL_NEXT_ENTRY.rawValue
+        }
+        return count
+    }
+
+    static func run(_ tool: String, _ arguments: [String]) async throws -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        return try await withCheckedThrowingContinuation { continuation in
+            process.terminationHandler = { continuation.resume(returning: $0.terminationStatus) }
+            do {
+                try process.run()
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
+    }
 
     static func frame(_ body: [UInt8]) -> [UInt8] {
         let length = UInt32(body.count)
@@ -321,6 +505,29 @@ final class SocketClient {
     }
 
     func close() { shutdown(descriptor, SHUT_RDWR) }
+
+    /// Writes `frame` again and again without blocking, until `budget` bytes went out or the
+    /// socket took nothing for two seconds. Returns how many bytes went out.
+    func writeWithoutBlocking(repeating frame: [UInt8], upTo budget: Int) -> Int {
+        _ = fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) | O_NONBLOCK)
+        defer { _ = fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) & ~O_NONBLOCK) }
+        var total = 0
+        var offset = 0
+        var idleSince = Date()
+        while total < budget, Date().timeIntervalSince(idleSince) < 2 {
+            let written = frame[offset...].withUnsafeBytes { Darwin.write(descriptor, $0.baseAddress, $0.count) }
+            if written > 0 {
+                total += written
+                offset = (offset + written) % frame.count
+                idleSince = Date()
+                continue
+            }
+            if written < 0, errno != EAGAIN, errno != EINTR { break }
+            var entry = pollfd(fd: descriptor, events: Int16(POLLOUT), revents: 0)
+            _ = poll(&entry, 1, 100)
+        }
+        return total
+    }
 
     private func wait() -> Bool {
         var entry = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)

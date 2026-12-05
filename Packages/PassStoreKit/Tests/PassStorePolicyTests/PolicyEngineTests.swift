@@ -157,7 +157,8 @@ struct ApprovalWindowTests {
     func offers(_ index: Int) {
         let (name, request, kind) = Requests.all[index]
         var policy = engine()
-        let peer = name.hasPrefix("ssh") ? Peers.ssh : Peers.terminal()
+        // SSHSIG data comes from `ssh-keygen` (git): `ssh` itself never gets a window for it.
+        let peer = name == "sshSignature" ? Peers.sshKeygen : name.hasPrefix("ssh") ? Peers.ssh : Peers.terminal()
         let prompt = policy.evaluate(request, from: peer, environment: .unlocked).prompt
         #expect(prompt != nil, "\(name)")
         #expect(prompt?.windowOffer?.scope.kind == kind, "\(name)")
@@ -229,9 +230,41 @@ struct ApprovalWindowTests {
 
     @Test func sshSignatureWindowIsBoundToTheNamespace() throws {
         var policy = engine()
-        let id = try openWindow(&policy, Requests.sshSignature(), from: Peers.ssh)
-        #expect(policy.evaluate(Requests.sshSignature(), from: Peers.ssh, environment: .unlocked) == .allow(.window(id)))
-        #expect(policy.evaluate(Requests.sshSignature(namespace: "file"), from: Peers.ssh, environment: .unlocked).prompt != nil)
+        let id = try openWindow(&policy, Requests.sshSignature(), from: Peers.sshKeygen)
+        #expect(policy.evaluate(Requests.sshSignature(), from: Peers.sshKeygen, environment: .unlocked) == .allow(.window(id)))
+        #expect(policy.evaluate(Requests.sshSignature(namespace: "file"), from: Peers.sshKeygen, environment: .unlocked).prompt != nil)
+    }
+
+    /// SSHSIG data names no host and its connection never binds: the window belongs to the
+    /// program that asked, by file and code identity, not to everything in the terminal.
+    @Test func sshSignatureWindowIsBoundToTheRequestingProgram() throws {
+        var policy = engine()
+        let id = try openWindow(&policy, Requests.sshSignature(), from: Peers.sshKeygen)
+        #expect(policy.evaluate(Requests.sshSignature(), from: Peers.sshKeygen, environment: .unlocked) == .allow(.window(id)))
+        // Another program in the same terminal session.
+        let node = Peers.terminal(path: "/opt/homebrew/bin/node")
+        #expect(policy.evaluate(Requests.sshSignature(), from: node, environment: .unlocked).prompt != nil)
+        // The same path, another code identity (the file was replaced).
+        var replaced = Peers.sshKeygen
+        replaced.codeIdentity = .observed(CodeIdentity(
+            signingIdentifier: "ssh-keygen", teamIdentifier: nil, validityError: nil,
+            anchor: .adHoc, isPlatformBinary: false, isHardenedRuntime: false, cdhash: Data(repeating: 1, count: 20)
+        ))
+        #expect(policy.evaluate(Requests.sshSignature(), from: replaced, environment: .unlocked).prompt != nil)
+    }
+
+    /// A non-binding `ssh -A` session in the terminal where `ssh-keygen` was granted a window
+    /// must not sign through it: `ssh` never gets an SSHSIG window, neither its own nor another's.
+    @Test func theSSHClientNeverGetsAnSSHSignatureWindow() throws {
+        var policy = engine()
+        _ = try openWindow(&policy, Requests.sshSignature(), from: Peers.sshKeygen)
+        let prompt = try #require(policy.evaluate(Requests.sshSignature(), from: Peers.ssh, environment: .unlocked).prompt)
+        #expect(prompt.windowOffer == nil)
+        #expect(policy.resolve(prompt, outcome: .approvedForWindow) == .granted(window: nil))
+        #expect(policy.evaluate(Requests.sshSignature(), from: Peers.ssh, environment: .unlocked).prompt != nil)
+        // Authentication windows are bound to a verified host key instead, and stay.
+        let id = try openWindow(&policy, Requests.sshAuth(), from: Peers.ssh)
+        #expect(policy.evaluate(Requests.sshAuth(), from: Peers.ssh, environment: .unlocked) == .allow(.window(id)))
     }
 
     @Test func sshWindowEndsAfterFiftyUses() throws {
@@ -264,7 +297,9 @@ struct ApprovalWindowTests {
         #expect(prompt.windowOffer == nil)
         #expect(policy.resolve(prompt, outcome: .approvedForWindow) == .granted(window: nil))
         #expect(policy.evaluate(Requests.scanStaged, from: Peers.terminal(), environment: .unlocked).prompt != nil)
-        #expect(PolicyEngine.windowScope(for: Requests.scanStaged, session: try #require(OriginClassifier.classify(Peers.terminal()).sessionAnchor)) == nil)
+        #expect(PolicyEngine.windowScope(
+            for: Requests.scanStaged, session: try #require(OriginClassifier.classify(Peers.terminal()).sessionAnchor), peer: Peers.terminal()
+        ) == nil)
     }
 
     // MARK: Expiry
@@ -479,6 +514,31 @@ struct RateLimitTests {
         #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked) == .deny(.globalRateLimited))
     }
 
+    /// ssh lists the keys before every connection: a client listing in a loop must not use up
+    /// the cap that signatures and tool requests share, so listings have a cap of their own.
+    @Test func identityListingsHaveTheirOwnCap() {
+        let clock = ManualClock()
+        var policy = engine(clock)
+        for index in 0..<120 {
+            #expect(policy.evaluate(.sshIdentities, from: Peers.ssh, environment: .unlocked) == .allow(.noApprovalNeeded), "listing \(index)")
+        }
+        #expect(policy.evaluate(.sshIdentities, from: Peers.ssh, environment: .unlocked) == .deny(.globalRateLimited))
+        // Signatures and tool requests still have their whole cap.
+        #expect(policy.evaluate(Requests.sshSignature(), from: Peers.sshKeygen, environment: .unlocked).prompt != nil)
+        for index in 0..<29 {
+            let peer = Peers.terminal(device: UInt32(0x1000100 + index))
+            #expect(policy.evaluate(Requests.list, from: peer, environment: .unlocked).prompt != nil)
+        }
+        #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked) == .deny(.globalRateLimited))
+        // And a full cap of requests leaves listing alone.
+        clock.advance(61)
+        for index in 0..<30 {
+            let peer = Peers.terminal(device: UInt32(0x1000200 + index))
+            #expect(policy.evaluate(Requests.list, from: peer, environment: .unlocked).prompt != nil)
+        }
+        #expect(policy.evaluate(.sshIdentities, from: Peers.ssh, environment: .unlocked) == .allow(.noApprovalNeeded))
+    }
+
     /// The design caps requests, not prompts: requests a window covers count too.
     @Test func windowCoveredRequestsCountTowardTheCap() throws {
         var policy = engine()
@@ -552,7 +612,7 @@ struct PolicyPropertyTests {
                     #expect(Requests.all[requestIndex].2 != nil, "window for a non-windowable request")
                     let window = policy.activeWindows().first { $0.id == id }
                     if let window {
-                        #expect(window.scope == PolicyEngine.windowScope(for: request, session: origin.sessionAnchor!))
+                        #expect(window.scope == PolicyEngine.windowScope(for: request, session: origin.sessionAnchor!, peer: peer))
                         #expect(clock.now() < window.expiresAt)
                     }
                 case let .needsApproval(prompt):

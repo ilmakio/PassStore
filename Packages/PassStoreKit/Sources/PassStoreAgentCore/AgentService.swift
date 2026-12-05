@@ -33,7 +33,11 @@ public protocol AgentAppLaunching: Sendable {
 ///   `~/.passstore/agent.sock` and relays each frame to the app over the link, and the app's
 ///   answers back. A client that writes while no app is attached waits like a tool (the app
 ///   is opened, X4); if the app does not come, the client's connection is closed and ssh
-///   falls back to its other keys. The agent never parses, signs or keeps anything.
+///   falls back to its other keys. Each connection has at most one request with the app at a
+///   time (`SSHSocketServer`): the next is read once the app answered. The agent reads only a
+///   frame's type byte: requests other than those the app serves (`relayedSSHMessageTypes`)
+///   are answered `SSH_AGENT_FAILURE` here and never cross to the app, so a key someone tries
+///   to add (`ssh-add`) never leaves the agent. It never signs or keeps anything.
 ///
 /// The agent never sees what the tool asks the app: the tool connects to the endpoint itself
 /// and holds the app to the app's requirement. Refused connections are counted by the listeners
@@ -119,6 +123,14 @@ public final class AgentService: @unchecked Sendable {
     /// Rendezvous keys of SSH clients waiting for the app. Tool keys are listener peer ids,
     /// which never reach this bit.
     static let sshWaiterBit: UInt64 = 1 << 63
+
+    /// The agent-protocol requests relayed to the app: `REQUEST_IDENTITIES` (11),
+    /// `SIGN_REQUEST` (13) and `EXTENSION` (27). Everything else (adding, removing, locking,
+    /// smartcards, unknown types) the app would refuse anyway; adding a key and smartcard
+    /// requests carry a private key or a PIN.
+    public static let relayedSSHMessageTypes: Set<UInt8> = [11, 13, 27]
+    /// `SSH_AGENT_FAILURE`, framed.
+    static let sshFailureFrame: [UInt8] = [0, 0, 0, 1, 5]
 
     public let configuration: Configuration
     private let launcher: any AgentAppLaunching
@@ -395,6 +407,8 @@ public final class AgentService: @unchecked Sendable {
             case let (.attached, .sshReply(connection, bytes)) where endpoint == nil:
                 guard sshClients[connection]?.relayed == true else { return }
                 sshServer?.write(bytes, to: connection)
+                // The request is answered: the client's next one may go to the app.
+                sshServer?.frameAnswered(connection)
             case let (.attached, .sshClose(connection)) where endpoint == nil:
                 guard sshClients[connection]?.relayed == true else { return }
                 sshServer?.close(connection)
@@ -497,6 +511,13 @@ public final class AgentService: @unchecked Sendable {
             if link?.phase == .attached { relay(connection) }
         case let .frame(connection, frame):
             guard var client = sshClients[connection] else { return }
+            // A frame holds at least its 4-byte length and a type byte (the reader refuses an
+            // empty one).
+            guard frame.count > 4, Self.relayedSSHMessageTypes.contains(frame[4]) else {
+                sshServer?.write(Self.sshFailureFrame, to: connection)
+                sshServer?.frameAnswered(connection)
+                return
+            }
             if client.relayed {
                 sendToLink(.sshData(connection: connection, frame: frame))
                 return

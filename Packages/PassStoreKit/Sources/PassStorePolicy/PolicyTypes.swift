@@ -62,6 +62,9 @@ public struct RateLimits: Hashable, Sendable {
     /// `globalInterval`; the rest are denied.
     public var globalRequestCap: Int = 30
     public var globalInterval: TimeInterval = 60
+    /// SSH identity listings per `globalInterval`, counted apart from `globalRequestCap`: a
+    /// listing reveals only public keys, and ssh lists before every connection.
+    public var identityListingCap: Int = 120
 
     public init() {}
 }
@@ -136,7 +139,7 @@ public enum WindowScope: Hashable, Sendable {
     case metadata(session: SessionAnchor, filter: ListFilter)
     case stagedScan(session: SessionAnchor, repositoryPath: String)
     case sshAuthentication(session: SessionAnchor, keyFingerprint: String, hostKeyFingerprint: String)
-    case sshSignature(session: SessionAnchor, keyFingerprint: String, namespace: String)
+    case sshSignature(session: SessionAnchor, keyFingerprint: String, namespace: String, requester: SSHSignatureRequester)
 
     public var kind: WindowKind {
         switch self {
@@ -150,9 +153,29 @@ public enum WindowScope: Hashable, Sendable {
     public var session: SessionAnchor {
         switch self {
         case let .run(session, _, _, _, _, _, _, _), let .metadata(session, _), let .stagedScan(session, _),
-             let .sshAuthentication(session, _, _), let .sshSignature(session, _, _):
+             let .sshAuthentication(session, _, _), let .sshSignature(session, _, _, _):
             session
         }
+    }
+}
+
+/// The program an SSHSIG window belongs to: its file and its code identity, as observed. A
+/// window opened for `ssh-keygen` covers that `ssh-keygen` only, not another program in the
+/// same terminal.
+public struct SSHSignatureRequester: Hashable, Sendable {
+    public var executablePath: String
+    public var codeIdentity: Observed<CodeIdentity>
+
+    /// `nil` when the program's file is unknown, or when it is `ssh`: the client never signs
+    /// SSHSIG data itself, and a connection it forwards (`ssh -A`) must never reuse a window.
+    public init?(_ peer: PeerDescription) {
+        guard let path = peer.executablePath.value, !Self.isSSHClient(path) else { return nil }
+        executablePath = path
+        codeIdentity = peer.codeIdentity
+    }
+
+    public static func isSSHClient(_ executablePath: String) -> Bool {
+        executablePath.split(separator: "/").last == "ssh"
     }
 }
 

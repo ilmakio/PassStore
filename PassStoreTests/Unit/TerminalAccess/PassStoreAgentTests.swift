@@ -128,12 +128,19 @@ struct AgentRegistrationTests {
     static let installed = AgentRegistrationRecord(build: "16", bundlePath: "/Applications/PassStore.app", signing: "developerTeam:ABCDE12345")
     static let oldCopy = AgentRegistrationRecord(build: "15", bundlePath: "/Users/someone/Downloads/PassStore.app", signing: "developerTeam:ABCDE12345")
 
+    /// The SSH job, never registered here: these tests are about the on-demand one.
+    let sshJob = FakeAgentServiceManager()
+
     func registration(
         _ fake: FakeAgentServiceManager,
         current: AgentRegistrationRecord = Self.installed,
         gone: Set<String> = []
     ) -> AgentRegistration {
-        AgentRegistration(service: { _ in fake.make() }, defaults: defaults, current: { current }, copyIsGone: { gone.contains($0.bundlePath) })
+        let sshJob = sshJob
+        return AgentRegistration(
+            service: { $0 == .onDemand ? fake.make() : sshJob.make() },
+            defaults: defaults, current: { current }, copyIsGone: { gone.contains($0.bundlePath) }
+        )
     }
 
     var recorded: AgentRegistrationRecord? { AgentRegistrationRecord(defaults.dictionary(forKey: AgentRegistration.recordKey)) }
@@ -531,7 +538,7 @@ struct TerminalAccessAgentTests {
 
         let presenter = RecordingPresenter()
 
-        init(ownIdentity: Observed<CodeIdentity>? = nil, sshDirectory: String? = nil) throws {
+        init(ownIdentity: Observed<CodeIdentity>? = nil, sshDirectory: String? = nil, describer: any IPCPeerDescribing = FixedDescriber()) throws {
             defaults = UserDefaults(suiteName: "PassStoreTerminalAccessAgentTests-\(UUID().uuidString)")!
             container = AppContainer(inMemory: true, defaults: defaults, pasteboard: PrivatePasteboard())
             container.sessionManager.createVaultSynchronously(password: "test-password-1")
@@ -562,7 +569,7 @@ struct TerminalAccessAgentTests {
                 makeSetup: { .failure(.needsSandboxContainer) },
                 makePresenter: { presenter },
                 makeAuthenticator: { FakeAuthenticator() },
-                describer: FixedDescriber(),
+                describer: describer,
                 readSessionState: { SystemSessionState() },
                 agentEnvironment: environment,
                 sshKeySettings: SSHAgentKeySettings(defaults: defaults)
