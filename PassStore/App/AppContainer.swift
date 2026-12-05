@@ -82,6 +82,8 @@ final class AppContainer {
             consent: inMemory ? InMemoryTerminalAccessConsentStore() : KeychainTerminalAccessConsentStore()
         )
         self.terminalAccess = terminalAccess
+        // Erase Vault resets the settings: the terminal confirmations in the keychain go too.
+        settings.onResetToDefaults = { [weak terminalAccess] in terminalAccess?.forgetConsent() }
 
         sessionManager.onLock = { [clipboard, weak terminalAccess] in
             clipboard.resetSessionState()

@@ -243,6 +243,11 @@ final class TerminalAccessController {
         self.agentEnvironment = agentEnvironment
         self.consent = consent
         self.sshKeySettings = sshKeySettings ?? SSHAgentKeySettings(store: consent)
+        // An earlier build kept these in defaults. Only a narrowing is carried over: any program
+        // could have written the old key.
+        if settings.takeLegacyTerminalSettings() == false {
+            try? consent.update { $0.allowsPasswordFallback = false }
+        }
         self.monitor = SystemSessionMonitor(readState: readSessionState)
         self.settings = settings
         self.sessionManager = sessionManager
@@ -290,6 +295,23 @@ final class TerminalAccessController {
         guard terminal || ssh else { return (false, false) }
         let consent = consent.load()
         return (terminal && consent.isConfirmed(.terminalAccess), ssh && consent.isConfirmed(.sshAgent))
+    }
+
+    /// Erase Vault: forgets every confirmation and SSH key choice, so a flag set later
+    /// (`defaults write`) registers nothing. The flags themselves are already off
+    /// (`AppSettingsStore.resetToDefaults`). A record the keychain will not remove is
+    /// overwritten with an empty one.
+    func forgetConsent() {
+        do {
+            try consent.erase()
+        } catch {
+            do {
+                try consent.save(TerminalAccessConsent())
+            } catch {
+                Self.agentLog.error("Could not remove the terminal access confirmation: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        refresh()
     }
 
     /// Asks launchd again about PassStore Agent (the owner may have allowed it in System
@@ -352,7 +374,7 @@ final class TerminalAccessController {
             sessionState: { monitor.state },
             formatter: PeerDescriptionFormatter(homeDirectory: Self.realHomeDirectory())
         )
-        service.approvals.allowsPasswordFallback = { [settings] in settings.terminalAccessAllowsPasswordFallback }
+        service.approvals.allowsPasswordFallback = { [consent] in consent.load().allowsPasswordFallback }
         service.approvals.openMainWindow = { MainWindowPresenter.present() }
         service.onApprovedInteraction = { [sessionManager] in sessionManager.touchInteraction() }
         if let authenticator = authenticator as? LocalAuthenticationApprovalAuthenticator {

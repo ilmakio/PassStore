@@ -105,11 +105,9 @@ struct TerminalAccessControllerTests {
         let fixture = try Fixture()
         fixture.controller.activate()
         fixture.container.settings.terminalAccessEnabled = true
-        fixture.container.settings.terminalAccessAllowsPasswordFallback = false
         #expect(await eventually { fixture.controller.server != nil })
 
         fixture.container.settings.resetToDefaults()
-        #expect(fixture.container.settings.terminalAccessAllowsPasswordFallback)
         #expect(await eventually { fixture.controller.server == nil })
         #expect(!fixture.socketExists)
         // Not part of a backup: it opens a door on this Mac only.

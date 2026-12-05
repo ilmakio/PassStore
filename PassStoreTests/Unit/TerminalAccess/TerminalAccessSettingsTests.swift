@@ -62,7 +62,8 @@ struct TerminalAccessSettingsTests {
                 authenticator: authenticator,
                 installation: installation,
                 copyText: { [weak fixture] in fixture?.copied.append($0) },
-                openLoginItems: { [weak fixture] in fixture?.loginItemsOpened += 1 }
+                openLoginItems: { [weak fixture] in fixture?.loginItemsOpened += 1 },
+                lockState: { [sessionManager = container.sessionManager] in sessionManager.lockState }
             )
         }
 
@@ -194,6 +195,216 @@ struct TerminalAccessSettingsTests {
         #expect(fixture.controller.effectiveFlags() == (true, false))
     }
 
+    /// A keychain that refuses to withdraw the confirmation: the switch still ends up off,
+    /// and the flag alone does not bring the feature back.
+    @Test func turningOffWhenTheKeychainRefusesLeavesTheFlagOff() {
+        let fixture = Fixture()
+        fixture.model.setOn(true, .terminalAccess)
+        fixture.model.confirm()
+        #expect(fixture.model.isOn(.terminalAccess))
+
+        fixture.consent.failsToSave = true
+        fixture.model.setOn(false, .terminalAccess)
+
+        #expect(!fixture.container.settings.terminalAccessEnabled)
+        #expect(!fixture.model.isOn(.terminalAccess))
+        #expect(fixture.model.message == TerminalAccessConsentError.keychain(errSecMissingEntitlement).errorDescription)
+        #expect(fixture.controller.effectiveFlags() == (false, false))
+    }
+
+    /// A flag set outside Settings can be turned back off from its note.
+    @Test func aFlagSetOutsideSettingsCanBeTurnedOff() {
+        let fixture = Fixture()
+        fixture.container.settings.terminalAccessEnabled = true
+        fixture.model.reload()
+        #expect(fixture.model.needsConfirmation(.terminalAccess))
+
+        fixture.model.turnOffUnconfirmed(.terminalAccess)
+
+        #expect(!fixture.container.settings.terminalAccessEnabled)
+        #expect(!fixture.model.needsConfirmation(.terminalAccess))
+        #expect(fixture.consent.load().confirmedFeatures.isEmpty)
+    }
+
+    // MARK: Erase Vault forgets the confirmations (S1)
+
+    /// The container's own wiring: resetting the settings (what Erase Vault does) empties the
+    /// keychain record, so a flag written afterwards counts for nothing.
+    @Test func resettingTheSettingsForgetsTheConsent() throws {
+        let defaults = UserDefaults(suiteName: "PassStoreTerminalSettingsTests-\(UUID().uuidString)")!
+        let container = AppContainer(inMemory: true, defaults: defaults, pasteboard: PrivatePasteboard())
+        let controller = container.terminalAccess
+        try controller.consent.update {
+            $0.confirmedFeatures = [.terminalAccess, .sshAgent]
+            $0.sshKeys = ["SHA256:abc": .tenMinuteWindow]
+            $0.allowsPasswordFallback = false
+        }
+        container.settings.terminalAccessEnabled = true
+        container.settings.sshAgentEnabled = true
+        #expect(controller.effectiveFlags() == (true, true))
+
+        container.settings.resetToDefaults()
+
+        #expect(controller.consent.load() == TerminalAccessConsent())
+        #expect(!container.settings.terminalAccessEnabled && !container.settings.sshAgentEnabled)
+        container.settings.terminalAccessEnabled = true
+        container.settings.sshAgentEnabled = true
+        #expect(controller.effectiveFlags() == (false, false))
+    }
+
+    @Test func erasingTheVaultForgetsTheConsent() throws {
+        let defaults = UserDefaults(suiteName: "PassStoreTerminalSettingsTests-\(UUID().uuidString)")!
+        let container = AppContainer(inMemory: true, defaults: defaults, pasteboard: PrivatePasteboard())
+        container.sessionManager.createVaultSynchronously(password: "test-password-1")
+        let controller = container.terminalAccess
+        try controller.consent.update {
+            $0.confirmedFeatures = [.terminalAccess, .sshAgent]
+            $0.sshKeys = ["SHA256:abc": .everySignature]
+        }
+        container.settings.sshAgentEnabled = true
+
+        try container.sessionManager.resetVaultDestroyingAllData()
+
+        #expect(controller.consent.load() == TerminalAccessConsent())
+        #expect(!container.settings.sshAgentEnabled)
+        container.settings.sshAgentEnabled = true
+        #expect(controller.effectiveFlags() == (false, false))
+    }
+
+    /// With launchd in the loop: after a reset, and after Erase Vault, `defaults write` of the
+    /// flags registers nothing.
+    @Test(arguments: [false, true])
+    func afterAnEraseAFlagWrittenLaterRegistersNothing(_ throughErase: Bool) async throws {
+        let fixture = try TerminalAccessAgentTests.Fixture()
+        let controller = fixture.controller
+        // This fixture's controller stands in for the container's own.
+        fixture.container.settings.onResetToDefaults = { [weak controller] in controller?.forgetConsent() }
+        fixture.container.settings.terminalAccessEnabled = true
+        fixture.controller.refresh()
+        await fixture.controller.registrationSettled()
+        #expect(fixture.manager.calls == ["register"])
+
+        if throughErase {
+            try fixture.container.sessionManager.resetVaultDestroyingAllData()
+        } else {
+            fixture.container.settings.resetToDefaults()
+        }
+        await fixture.controller.registrationSettled()
+        #expect(fixture.manager.calls == ["register", "unregister"])
+        #expect(fixture.consent.load() == TerminalAccessConsent())
+
+        fixture.container.settings.terminalAccessEnabled = true
+        fixture.container.settings.sshAgentEnabled = true
+        fixture.controller.refresh()
+        await fixture.controller.registrationSettled()
+        #expect(fixture.manager.calls == ["register", "unregister"])
+        #expect(!fixture.sshManager.calls.contains("register"))
+    }
+
+    /// A record the keychain will not delete is overwritten with an empty one.
+    @Test func aConsentThatCannotBeDeletedIsEmptied() throws {
+        let fixture = Fixture()
+        try fixture.consent.update { $0.confirmedFeatures = [.sshAgent] }
+        fixture.consent.failsToErase = true
+
+        fixture.controller.forgetConsent()
+
+        #expect(fixture.consent.stored == TerminalAccessConsent())
+    }
+
+    // MARK: Reading the record (N1)
+
+    /// A record from a later version: an unknown approval or feature drops that entry only.
+    @Test func aRecordWithUnknownValuesKeepsTheRest() throws {
+        let json = #"{"confirmedFeatures":["sshAgent","futureFeature"],"sshKeys":{"SHA256:a":"everySignature","SHA256:b":"fiveMinutes"}}"#
+        let consent = try KeychainTerminalAccessConsentStore.decode(Data(json.utf8))
+        #expect(consent.confirmedFeatures == [.sshAgent])
+        #expect(consent.sshKeys == ["SHA256:a": .everySignature])
+        #expect(consent.allowsPasswordFallback)
+
+        let written = try JSONEncoder().encode(TerminalAccessConsent(confirmedFeatures: [.terminalAccess], sshKeys: ["SHA256:c": .tenMinuteWindow], allowsPasswordFallback: false))
+        #expect(try KeychainTerminalAccessConsentStore.decode(written) == TerminalAccessConsent(
+            confirmedFeatures: [.terminalAccess], sshKeys: ["SHA256:c": .tenMinuteWindow], allowsPasswordFallback: false
+        ))
+        #expect(throws: TerminalAccessConsentError.unreadable) { try KeychainTerminalAccessConsentStore.decode(Data("[]".utf8)) }
+    }
+
+    /// A record that cannot be read just now is never replaced by a change: the keys and
+    /// confirmations in it survive, and the change is refused.
+    @Test func aChangeIsRefusedWhenTheRecordCannotBeRead() throws {
+        let fixture = Fixture()
+        let kept = TerminalAccessConsent(confirmedFeatures: [.terminalAccess], sshKeys: ["SHA256:a": .everySignature])
+        try fixture.consent.save(kept)
+        fixture.consent.failsToRead = true
+
+        #expect(throws: TerminalAccessConsentError.self) { try fixture.consent.update { $0.confirmedFeatures.insert(.sshAgent) } }
+        fixture.model.setOn(true, .sshAgent)
+        fixture.model.confirm()
+
+        #expect(fixture.consent.stored == kept)
+        #expect(!fixture.container.settings.sshAgentEnabled)
+        #expect(fixture.model.message != nil)
+        // Decisions fail closed meanwhile.
+        #expect(fixture.consent.load() == TerminalAccessConsent())
+    }
+
+    /// Settings no longer keeps the old defaults keys: they are removed on first load.
+    @Test func theOldDefaultsKeysAreRemovedAndOnlyANarrowingIsKept() {
+        let defaults = UserDefaults(suiteName: "PassStoreTerminalSettingsTests-\(UUID().uuidString)")!
+        defaults.set(["SHA256:a": "everySignature"], forKey: AppSettingsStore.LegacyKeys.sshAgentKeys)
+        defaults.set(false, forKey: AppSettingsStore.LegacyKeys.terminalAccessAllowsPasswordFallback)
+
+        let container = AppContainer(inMemory: true, defaults: defaults, pasteboard: PrivatePasteboard())
+
+        #expect(defaults.object(forKey: AppSettingsStore.LegacyKeys.sshAgentKeys) == nil)
+        #expect(defaults.object(forKey: AppSettingsStore.LegacyKeys.terminalAccessAllowsPasswordFallback) == nil)
+        #expect(container.terminalAccess.consent.load() == TerminalAccessConsent(allowsPasswordFallback: false))
+
+        let widened = UserDefaults(suiteName: "PassStoreTerminalSettingsTests-\(UUID().uuidString)")!
+        widened.set(true, forKey: AppSettingsStore.LegacyKeys.terminalAccessAllowsPasswordFallback)
+        let other = AppContainer(inMemory: true, defaults: widened, pasteboard: PrivatePasteboard())
+        #expect(other.terminalAccess.consent.load() == TerminalAccessConsent())
+    }
+
+    // MARK: Password fallback (N4)
+
+    @Test func turningOnThePasswordFallbackAsksFirst() async throws {
+        let fixture = Fixture()
+        try fixture.consent.update { $0.allowsPasswordFallback = false }
+        fixture.model.reload()
+        fixture.authenticator.results = [.cancelled]
+
+        await fixture.model.setPasswordFallback(true)
+        #expect(fixture.authenticator.calls.count == 1)
+        #expect(!fixture.consent.load().allowsPasswordFallback)
+
+        await fixture.model.setPasswordFallback(true)
+        #expect(fixture.authenticator.calls.count == 2)
+        #expect(fixture.consent.load().allowsPasswordFallback)
+        #expect(fixture.model.allowsPasswordFallback)
+
+        // Narrowing asks nothing.
+        await fixture.model.setPasswordFallback(false)
+        #expect(fixture.authenticator.calls.count == 2)
+        #expect(!fixture.consent.load().allowsPasswordFallback)
+    }
+
+    // MARK: Locked vault (F1)
+
+    @Test func keysFollowTheLockState() async throws {
+        let fixture = Fixture()
+        try fixture.addKey(title: "Deploy")
+        #expect(fixture.model.isVaultUnlocked)
+        #expect(fixture.model.keys.count == 1)
+
+        fixture.container.sessionManager.lock()
+        #expect(await eventually { !fixture.model.isVaultUnlocked })
+        #expect(fixture.model.keys.isEmpty)
+
+        #expect(fixture.container.sessionManager.unlockWithPasswordSynchronously("test-password-1"))
+        #expect(await eventually { fixture.model.isVaultUnlocked && fixture.model.keys.count == 1 })
+    }
+
     // MARK: Status (F5)
 
     @Test func statusWording() {
@@ -215,6 +426,9 @@ struct TerminalAccessSettingsTests {
 
         // An agent registered earlier answers before launchd does.
         #expect(P.make(.active(registration: .checking, link: .registered)).title == "Running")
+        // Until launchd answers, nothing is claimed about Login Items.
+        #expect(!P.make(.active(registration: .checking, link: .registered)).detail.contains("Login Items"))
+        #expect(running.detail.contains("Login Items"))
         #expect(P.make(.active(registration: .checking, link: .connecting)).title == "Checking…")
         #expect(P.make(.active(registration: .enabled, link: .connecting)).title == "Connecting…")
 
@@ -313,6 +527,22 @@ struct TerminalAccessSettingsTests {
 
         #expect(fixture.consent.load().sshKeys.isEmpty)
         #expect(try fixture.row(key).approval == nil)
+    }
+
+    /// The row on screen is stale (the key was withdrawn meanwhile): choosing "every
+    /// signature" from it is an offer, so it asks for Touch ID.
+    @Test func aStaleRowCannotSkipTouchID() async throws {
+        let fixture = Fixture()
+        let key = try fixture.addKey(title: "Deploy")
+        try fixture.controller.sshKeySettings.setApproval(.tenMinuteWindow, forFingerprint: key.fingerprint)
+        fixture.model.reload()
+        let stale = try fixture.row(key)
+        try fixture.controller.sshKeySettings.setApproval(nil, forFingerprint: key.fingerprint)
+
+        await fixture.model.setApproval(.everySignature, for: stale)
+
+        #expect(fixture.authenticator.calls.count == 1)
+        #expect(fixture.authenticator.calls.first?.reason == "offer “Deploy” to SSH clients")
     }
 
     /// Opting a key in with `defaults write`, as #51 documented for labs, no longer works.

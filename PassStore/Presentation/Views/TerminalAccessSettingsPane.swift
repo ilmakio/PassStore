@@ -2,13 +2,10 @@
 import SwiftUI
 
 /// Settings › Terminal: the `passstore` command, the SSH agent, and PassStore Agent's
-/// background item. The logic lives in `TerminalAccessSettingsViewModel`.
+/// background item. The logic lives in `TerminalAccessSettingsViewModel`, which the Settings
+/// window makes once and hands in.
 struct TerminalAccessSettingsPane: View {
-    @State private var model: TerminalAccessSettingsViewModel
-
-    init(container: AppContainer) {
-        _model = State(initialValue: .live(container: container))
-    }
+    let model: TerminalAccessSettingsViewModel
 
     var body: some View {
         ScrollView {
@@ -16,7 +13,7 @@ struct TerminalAccessSettingsPane: View {
                 TerminalAccessFeatureSection(model: model)
                 SSHAgentFeatureSection(model: model)
                 PassStoreAgentStatusSection(model: model)
-                ApprovalSettingsSection(settings: model.settings)
+                ApprovalSettingsSection(model: model)
             }
             .padding(VaultSpacing.xl)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -74,12 +71,19 @@ private struct FeatureToggle: View {
 
         if model.needsConfirmation(feature) {
             VaultNote(
-                text: "This was turned on outside PassStore's Settings, so it stays off until you confirm it here.",
+                text: "This was turned on outside PassStore's Settings. Another program may have set this, so it stays off until you confirm it here.",
                 tone: .warning
             )
-            Button("Turn On…") { model.setOn(true, feature) }
-                .buttonStyle(VaultButtonStyle(.secondary))
-                .controlSize(.small)
+            HStack(spacing: VaultSpacing.s) {
+                Button("Turn Off") { model.turnOffUnconfirmed(feature) }
+                    .buttonStyle(VaultButtonStyle(.primary))
+                    .controlSize(.small)
+                    .accessibilityIdentifier("settings-terminal-turn-off-\(feature.rawValue)")
+                Button("Turn On…") { model.setOn(true, feature) }
+                    .buttonStyle(VaultButtonStyle(.secondary))
+                    .controlSize(.small)
+                Spacer(minLength: 0)
+            }
         }
     }
 }
@@ -147,7 +151,9 @@ private struct SSHKeyList: View {
     let model: TerminalAccessSettingsViewModel
 
     var body: some View {
-        if model.keys.isEmpty {
+        if !model.isVaultUnlocked {
+            VaultNote(text: "Unlock PassStore to choose keys.")
+        } else if model.keys.isEmpty {
             VaultNote(text: "No Key Pair or Server / SSH item holds an OpenSSH private key without a passphrase. Keys appear here once one does.")
         } else {
             ForEach(model.keys) { key in
@@ -231,14 +237,18 @@ private struct PassStoreAgentStatusSection: View {
 }
 
 private struct ApprovalSettingsSection: View {
-    @Bindable var settings: AppSettingsStore
+    let model: TerminalAccessSettingsViewModel
 
     var body: some View {
         VaultSection("Approvals", systemImage: "touchid") {
-            Toggle("Allow the login password when Touch ID or an Apple Watch is not available", isOn: $settings.terminalAccessAllowsPasswordFallback)
-                .toggleStyle(.checkbox)
-                .accessibilityIdentifier("settings-terminal-password-fallback")
-            VaultNote(text: "Applies to requests from the passstore command and from SSH clients, for example on a Mac without a Touch ID keyboard or with the lid closed.")
+            Toggle("Allow the login password when Touch ID or an Apple Watch is not available", isOn: Binding(
+                get: { model.allowsPasswordFallback },
+                set: { allows in Task { await model.setPasswordFallback(allows) } }
+            ))
+            .toggleStyle(.checkbox)
+            .disabled(model.isAuthenticatingFallback)
+            .accessibilityIdentifier("settings-terminal-password-fallback")
+            VaultNote(text: "Applies to requests from the passstore command and from SSH clients, for example on a Mac without a Touch ID keyboard or with the lid closed. Turning it on needs Touch ID or your login password.")
         }
     }
 }

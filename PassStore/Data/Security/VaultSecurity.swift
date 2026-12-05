@@ -134,10 +134,20 @@ final class AppSettingsStore {
     var writesVaultFormatV2: Bool { defaults.bool(forKey: Self.vaultFormatV2Key) }
     nonisolated static let vaultFormatV2Key = "labs.vaultFormatV2"
 
-    /// Terminal access approvals may fall back to the Mac's login password when Touch ID or an
-    /// Apple Watch cannot be used (a desktop Mac without a Touch ID keyboard, a closed lid).
-    var terminalAccessAllowsPasswordFallback: Bool {
-        didSet { defaults.set(terminalAccessAllowsPasswordFallback, forKey: Keys.terminalAccessAllowsPasswordFallback) }
+    /// Runs at the end of `resetToDefaults` (Erase Vault): what the owner confirmed for
+    /// terminal access and the SSH agent lives in the keychain, not here, and goes too.
+    @ObservationIgnored var onResetToDefaults: (() -> Void)?
+
+    /// Terminal settings earlier builds kept in defaults, read once and removed: the password
+    /// fallback (now `TerminalAccessConsent.allowsPasswordFallback`) and the per-key SSH
+    /// choices (`sshAgent.keys`, now in the consent too, and never carried over: any program
+    /// could have written them). Returns the old password fallback, if one was set.
+    @discardableResult
+    func takeLegacyTerminalSettings() -> Bool? {
+        let fallback = defaults.object(forKey: LegacyKeys.terminalAccessAllowsPasswordFallback) as? Bool
+        defaults.removeObject(forKey: LegacyKeys.terminalAccessAllowsPasswordFallback)
+        defaults.removeObject(forKey: LegacyKeys.sshAgentKeys)
+        return fallback
     }
 
     /// The chord PassStore ships with.
@@ -223,6 +233,11 @@ final class AppSettingsStore {
         didSet { defaults.set(backupReminderThresholdDays, forKey: Keys.backupReminderThresholdDays) }
     }
 
+    nonisolated enum LegacyKeys {
+        static let terminalAccessAllowsPasswordFallback = "settings.terminalAccess.allowsPasswordFallback"
+        static let sshAgentKeys = "sshAgent.keys"
+    }
+
     private enum Keys {
         static let autoLockInterval = "settings.autoLockInterval"
         static let clipboardClearInterval = "settings.clipboardClearInterval"
@@ -252,7 +267,6 @@ final class AppSettingsStore {
         static let lastSelectedItemID = "settings.list.lastSelectedItemID"
         static let terminalAccessEnabled = "labs.terminalAccess"
         static let sshAgentEnabled = "labs.sshAgent"
-        static let terminalAccessAllowsPasswordFallback = "settings.terminalAccess.allowsPasswordFallback"
         static let lastBackupExportedAt = "settings.backup.lastExportedAt"
         static let backupRemindersEnabled = "settings.backup.remindersEnabled"
         static let backupReminderThresholdDays = "settings.backup.reminderThresholdDays"
@@ -286,7 +300,6 @@ final class AppSettingsStore {
             lastSelectedItemID,
             terminalAccessEnabled,
             sshAgentEnabled,
-            terminalAccessAllowsPasswordFallback,
             lastBackupExportedAt,
             backupRemindersEnabled,
             backupReminderThresholdDays
@@ -347,7 +360,6 @@ final class AppSettingsStore {
             .flatMap(UUID.init(uuidString:))
         self.terminalAccessEnabled = defaults.bool(forKey: Keys.terminalAccessEnabled)
         self.sshAgentEnabled = defaults.bool(forKey: Keys.sshAgentEnabled)
-        self.terminalAccessAllowsPasswordFallback = defaults.object(forKey: Keys.terminalAccessAllowsPasswordFallback) as? Bool ?? true
         self.lastBackupExportedAt = defaults.object(forKey: Keys.lastBackupExportedAt) as? Date
         self.backupRemindersEnabled = defaults.object(forKey: Keys.backupRemindersEnabled) as? Bool ?? true
         self.backupReminderThresholdDays = Self.sanitizedBackupReminderDays(
@@ -565,7 +577,6 @@ final class AppSettingsStore {
         lastSelectedItemID = nil
         terminalAccessEnabled = false
         sshAgentEnabled = false
-        terminalAccessAllowsPasswordFallback = true
         lastBackupExportedAt = nil
         backupRemindersEnabled = true
         backupReminderThresholdDays = Self.defaultBackupReminderDays
@@ -573,6 +584,8 @@ final class AppSettingsStore {
         for key in Keys.all {
             defaults.removeObject(forKey: key)
         }
+        takeLegacyTerminalSettings()
+        onResetToDefaults?()
     }
 }
 

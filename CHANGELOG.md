@@ -160,6 +160,11 @@ All notable changes to PassStore are documented here.
 
 ### Compatibility
 
+- **SSH key choices made with `defaults write` are dropped.** Development builds kept the keys the
+  SSH agent offers under the `sshAgent.keys` defaults key, where any program could change them.
+  The choices now live in the keychain and are made in Settings › Terminal; the old key is removed
+  the first time PassStore starts, and its keys are not offered until chosen again. The password
+  fallback setting moved to the keychain too: an old "off" is kept, otherwise it stays on.
 - **PassStore 1.4 and earlier read a Key Pair item as a Generic Secret.** Saving the vault in one of
   those versions keeps the key but permanently changes the item's type.
 - **PassStore 1.4 and earlier drop the sharing key.** They don't know about it, so their next save of

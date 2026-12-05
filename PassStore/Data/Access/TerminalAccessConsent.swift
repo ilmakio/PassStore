@@ -19,23 +19,59 @@ nonisolated struct TerminalAccessConsent: Codable, Equatable, Sendable {
     var confirmedFeatures: Set<TerminalAccessFeature> = []
     /// Keyed by the key's `SHA256:` fingerprint. No entry: the key is not offered.
     var sshKeys: [String: SSHKeyApproval] = [:]
+    /// Approvals may fall back to the Mac's login password when Touch ID or an Apple Watch
+    /// cannot be used (a desktop Mac without a Touch ID keyboard, a closed lid). Kept here, not
+    /// in defaults, for the same reason as the rest: turning it on widens who can approve, so
+    /// Settings asks for Touch ID or the password first.
+    var allowsPasswordFallback = true
+
+    init(confirmedFeatures: Set<TerminalAccessFeature> = [], sshKeys: [String: SSHKeyApproval] = [:], allowsPasswordFallback: Bool = true) {
+        self.confirmedFeatures = confirmedFeatures
+        self.sshKeys = sshKeys
+        self.allowsPasswordFallback = allowsPasswordFallback
+    }
 
     func isConfirmed(_ feature: TerminalAccessFeature) -> Bool {
         confirmedFeatures.contains(feature)
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case confirmedFeatures, sshKeys, allowsPasswordFallback
+    }
+
+    /// Tolerant of what a later version may write: an unknown feature or approval drops that
+    /// one entry (fail closed: not confirmed, not offered), never the whole record.
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let features = try container.decodeIfPresent([String].self, forKey: .confirmedFeatures) ?? []
+        confirmedFeatures = Set(features.compactMap(TerminalAccessFeature.init(rawValue:)))
+        let keys = try container.decodeIfPresent([String: String].self, forKey: .sshKeys) ?? [:]
+        sshKeys = keys.compactMapValues(SSHKeyApproval.init(rawValue:))
+        allowsPasswordFallback = try container.decodeIfPresent(Bool.self, forKey: .allowsPasswordFallback) ?? true
+    }
 }
 
-/// Where `TerminalAccessConsent` is kept. Reads fail closed: anything unreadable is an empty
-/// consent (nothing confirmed, no key offered).
+/// Where `TerminalAccessConsent` is kept.
+///
+/// `read` tells a missing record (an empty consent) from one that cannot be read; `load` fails
+/// closed (anything unreadable is an empty consent: nothing confirmed, no key offered) and is
+/// what decisions use. Changes go through `update`, which never overwrites a record it could
+/// not read.
 @MainActor
 protocol TerminalAccessConsentStoring: AnyObject {
-    func load() -> TerminalAccessConsent
+    func read() throws -> TerminalAccessConsent
     func save(_ consent: TerminalAccessConsent) throws
+    /// Removes the record (Erase Vault): afterwards `read` returns an empty consent.
+    func erase() throws
 }
 
 extension TerminalAccessConsentStoring {
+    func load() -> TerminalAccessConsent {
+        (try? read()) ?? TerminalAccessConsent()
+    }
+
     func update(_ change: (inout TerminalAccessConsent) -> Void) throws {
-        var consent = load()
+        var consent = try read()
         change(&consent)
         try save(consent)
     }
@@ -43,13 +79,17 @@ extension TerminalAccessConsentStoring {
 
 nonisolated enum TerminalAccessConsentError: LocalizedError, Equatable {
     case keychain(OSStatus)
+    /// The record is there but is not one this version can read.
+    case unreadable
 
     var errorDescription: String? {
         switch self {
         case let .keychain(status) where status == errSecMissingEntitlement:
             "This build of PassStore cannot keep the confirmation: it needs a signed build."
         case let .keychain(status):
-            "PassStore could not save the confirmation in the keychain (error \(status))."
+            "PassStore could not use the confirmation in the keychain (error \(status))."
+        case .unreadable:
+            "PassStore could not read the confirmation in the keychain. Erase Vault removes it."
         }
     }
 }
@@ -76,15 +116,30 @@ final class KeychainTerminalAccessConsentStore: TerminalAccessConsentStoring {
         ]
     }
 
-    func load() -> TerminalAccessConsent {
+    func read() throws -> TerminalAccessConsent {
         var query = baseQuery
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let data = result as? Data,
-              let consent = try? JSONDecoder().decode(TerminalAccessConsent.self, from: data)
-        else { return TerminalAccessConsent() }
-        return consent
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return TerminalAccessConsent() }
+        guard status == errSecSuccess else { throw TerminalAccessConsentError.keychain(status) }
+        guard let data = result as? Data else { throw TerminalAccessConsentError.unreadable }
+        return try Self.decode(data)
+    }
+
+    /// The record's bytes, read tolerantly (`TerminalAccessConsent.init(from:)`).
+    nonisolated static func decode(_ data: Data) throws(TerminalAccessConsentError) -> TerminalAccessConsent {
+        do {
+            return try JSONDecoder().decode(TerminalAccessConsent.self, from: data)
+        } catch {
+            throw .unreadable
+        }
+    }
+
+    func erase() throws {
+        let status = SecItemDelete(baseQuery as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw TerminalAccessConsentError.keychain(status) }
     }
 
     func save(_ consent: TerminalAccessConsent) throws {
@@ -108,15 +163,31 @@ final class InMemoryTerminalAccessConsentStore: TerminalAccessConsentStoring {
     private var consent: TerminalAccessConsent
     /// Makes `save` throw, as a keychain refusing the write would.
     var failsToSave = false
+    /// Makes `read` throw, as a keychain that cannot be read (locked, interaction not allowed)
+    /// would.
+    var failsToRead = false
+    /// Makes `erase` throw.
+    var failsToErase = false
 
     init(_ consent: TerminalAccessConsent = TerminalAccessConsent()) {
         self.consent = consent
     }
 
-    func load() -> TerminalAccessConsent { consent }
+    /// What is stored, whatever `failsToRead` says.
+    var stored: TerminalAccessConsent { consent }
+
+    func read() throws -> TerminalAccessConsent {
+        if failsToRead { throw TerminalAccessConsentError.keychain(errSecInteractionNotAllowed) }
+        return consent
+    }
 
     func save(_ consent: TerminalAccessConsent) throws {
         if failsToSave { throw TerminalAccessConsentError.keychain(errSecMissingEntitlement) }
         self.consent = consent
+    }
+
+    func erase() throws {
+        if failsToErase { throw TerminalAccessConsentError.keychain(errSecMissingEntitlement) }
+        consent = TerminalAccessConsent()
     }
 }

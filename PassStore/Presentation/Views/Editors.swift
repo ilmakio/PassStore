@@ -2150,6 +2150,10 @@ struct EnvironmentMatrixSheet: View {
 struct AppSettingsView: View {
     @Bindable var settings: AppSettingsStore
     @Bindable var viewModel: VaultViewModel
+    #if !PASSSTORE_APP_STORE
+    /// Made once, when the Terminal tab first shows, and kept while the window lives.
+    @State private var terminalModel: TerminalAccessSettingsViewModel?
+    #endif
 
     var body: some View {
         TabView(selection: $viewModel.settingsTab) {
@@ -2182,7 +2186,11 @@ struct AppSettingsView: View {
             TemplateSettingsPane(viewModel: viewModel)
         #if !PASSSTORE_APP_STORE
         case .terminal:
-            TerminalAccessSettingsPane(container: viewModel.container)
+            if let terminalModel {
+                TerminalAccessSettingsPane(model: terminalModel)
+            } else {
+                Color.clear.onAppear { terminalModel = .live(container: viewModel.container) }
+            }
         #endif
         }
     }

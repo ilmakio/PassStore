@@ -62,7 +62,10 @@ struct TerminalAgentStatusPresentation: Equatable {
         case .registered:
             return TerminalAgentStatusPresentation(
                 title: "Running",
-                detail: "PassStore Agent is allowed in Login Items and connected to PassStore.",
+                // While launchd has not answered, Login Items is not known to allow it yet.
+                detail: checking
+                    ? "PassStore Agent is connected to PassStore."
+                    : "PassStore Agent is allowed in Login Items and connected to PassStore.",
                 tone: .success
             )
         case .idle, .connecting:
@@ -151,7 +154,8 @@ enum SSHClientSnippet {
 ///   other way (`defaults write`) stays without effect, and the pane offers to confirm it.
 /// - **Offering a key, or allowing its 10-minute window, asks for Touch ID** (or the login
 ///   password), #51's follow-up 5. Withdrawing a key or going back to asking every time does
-///   not.
+///   not. The same holds for the password fallback: turning it on asks, turning it off does not.
+/// - **Keys are listed only while the vault is unlocked**; the list follows the lock state.
 @MainActor
 @Observable
 final class TerminalAccessSettingsViewModel {
@@ -177,7 +181,11 @@ final class TerminalAccessSettingsViewModel {
     private(set) var copied: CopyTarget?
     /// The key whose change waits for Touch ID.
     private(set) var authenticatingKey: String?
+    /// The password fallback's change waits for Touch ID.
+    private(set) var isAuthenticatingFallback = false
     private(set) var consent = TerminalAccessConsent()
+    /// The keys can be listed only from an unlocked vault.
+    private(set) var isVaultUnlocked = false
 
     let installation: TerminalToolInstallation
 
@@ -187,6 +195,7 @@ final class TerminalAccessSettingsViewModel {
     @ObservationIgnored private let authenticator: any ApprovalAuthenticating
     @ObservationIgnored private let copyText: (String) -> Void
     @ObservationIgnored private let openLoginItemsPane: () -> Void
+    @ObservationIgnored private let lockState: () -> VaultLockState
     @ObservationIgnored private var copiedReset: Task<Void, Never>?
 
     init(
@@ -196,7 +205,8 @@ final class TerminalAccessSettingsViewModel {
         authenticator: any ApprovalAuthenticating,
         installation: TerminalToolInstallation,
         copyText: @escaping (String) -> Void,
-        openLoginItems: @escaping () -> Void
+        openLoginItems: @escaping () -> Void,
+        lockState: @escaping () -> VaultLockState
     ) {
         self.settings = settings
         self.controller = controller
@@ -205,6 +215,8 @@ final class TerminalAccessSettingsViewModel {
         self.installation = installation
         self.copyText = copyText
         self.openLoginItemsPane = openLoginItems
+        self.lockState = lockState
+        observeLockState()
     }
 
     static func live(container: AppContainer) -> TerminalAccessSettingsViewModel {
@@ -223,15 +235,30 @@ final class TerminalAccessSettingsViewModel {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
             },
-            openLoginItems: { SMAppService.openSystemSettingsLoginItems() }
+            openLoginItems: { SMAppService.openSystemSettingsLoginItems() },
+            lockState: { [sessionManager = container.sessionManager] in sessionManager.lockState }
         )
     }
 
-    /// Reads the confirmation and the keys again (the pane appeared, or something changed).
+    /// Reads the confirmation and the keys again (the pane appeared, the vault locked or
+    /// unlocked, or something changed).
     func reload() {
         consent = controller.consent.load()
-        keys = makeKeyring().availableKeys().map { key in
+        isVaultUnlocked = lockState() == .unlocked
+        keys = isVaultUnlocked ? makeKeyring().availableKeys().map { key in
             KeyRow(title: key.title, fingerprint: key.publicKey.fingerprint, keyType: key.publicKey.type.rawValue, approval: key.approval)
+        } : []
+    }
+
+    /// Reloads whenever the vault locks or unlocks, for as long as this model lives.
+    private func observeLockState() {
+        withObservationTracking {
+            _ = lockState()
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.reload()
+                self?.observeLockState()
+            }
         }
     }
 
@@ -274,6 +301,12 @@ final class TerminalAccessSettingsViewModel {
 
     func cancelConfirmation() {
         pendingConfirmation = nil
+    }
+
+    /// A flag set outside Settings: the owner turns it back off.
+    func turnOffUnconfirmed(_ feature: TerminalAccessFeature) {
+        message = nil
+        turnOff(feature)
     }
 
     private func turnOff(_ feature: TerminalAccessFeature) {
@@ -333,9 +366,12 @@ final class TerminalAccessSettingsViewModel {
     }
 
     func setApproval(_ approval: SSHKeyApproval?, for key: KeyRow) async {
-        guard authenticatingKey == nil, approval != key.approval else { return }
+        guard authenticatingKey == nil else { return }
+        // What is stored now, not what the row showed when it was drawn: the row can be stale.
+        let current = controller.sshKeySettings.approval(forFingerprint: key.fingerprint)
+        guard approval != current else { return reload() }
         message = nil
-        if Self.needsAuthentication(from: key.approval, to: approval) {
+        if Self.needsAuthentication(from: current, to: approval) {
             authenticatingKey = key.id
             let result = await authenticator.authenticate(
                 reason: Self.authenticationReason(approval, title: key.title),
@@ -353,6 +389,40 @@ final class TerminalAccessSettingsViewModel {
         }
         do {
             try controller.sshKeySettings.setApproval(approval, forFingerprint: key.fingerprint)
+        } catch {
+            message = error.localizedDescription
+        }
+        reload()
+    }
+
+    // MARK: Password fallback
+
+    var allowsPasswordFallback: Bool { consent.allowsPasswordFallback }
+
+    /// Turning the fallback on lets the login password approve requests: it asks for Touch ID
+    /// (or the password) first. Turning it off asks nothing.
+    func setPasswordFallback(_ allows: Bool) async {
+        guard !isAuthenticatingFallback else { return }
+        let current = controller.consent.load().allowsPasswordFallback
+        guard allows != current else { return reload() }
+        message = nil
+        if allows {
+            isAuthenticatingFallback = true
+            let result = await authenticator.authenticate(
+                reason: "let your login password approve terminal and SSH requests",
+                allowsPasswordFallback: true
+            )
+            isAuthenticatingFallback = false
+            switch result {
+            case .success: break
+            case .cancelled: return
+            case let .failed(reason), let .unavailable(reason):
+                message = reason
+                return
+            }
+        }
+        do {
+            try controller.consent.update { $0.allowsPasswordFallback = allows }
         } catch {
             message = error.localizedDescription
         }
