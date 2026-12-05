@@ -28,7 +28,7 @@ extension ProcessInfoSource {
     public func applicationFacts(pid: pid_t) -> Observed<ApplicationFacts> { .notDetermined(.notInspected) }
 }
 
-/// Describes the process at the other end of a socket from its audit token.
+/// Describes a process from its audit token.
 ///
 /// ## What is checked
 ///
@@ -51,12 +51,6 @@ public struct PeerInspector: Sendable {
     public init(source: any ProcessInfoSource = SystemProcessInfoSource(), maximumAncestorDepth: Int = 32) {
         self.source = source
         self.maximumAncestorDepth = max(1, maximumAncestorDepth)
-    }
-
-    /// Captures the peer token of a connected socket and describes it.
-    public func describePeer(ofSocket descriptor: Int32) throws(PeerTokenError) -> (token: PeerAuditToken, description: PeerDescription) {
-        let token = try PeerAuditToken.ofPeer(socket: descriptor)
-        return (token, describe(token))
     }
 
     public func describe(_ token: PeerAuditToken) -> PeerDescription {

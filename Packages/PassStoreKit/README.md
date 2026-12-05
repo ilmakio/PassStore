@@ -1,9 +1,10 @@
 # PassStoreKit
 
-Code shared by PassStore.app and the future `passstore` command-line tool. It has no
+Code shared by PassStore.app, PassStore Agent and the `passstore` command-line tool. It has no
 persistence, keychain or app types, so the tool can link it without being able to read a vault.
-The app links all three libraries for its `cli.sock` server (`PassStore/App/IPC`,
-`PassStore/Data/Access`).
+The app links `PassStoreRefs`, `PassStoreIPC`, `PassStorePolicy` and `PassStoreAgentCore` for
+its terminal servers (`PassStore/App/IPC`, `PassStore/Data/Access`); the tool links
+`PassStoreCLI`, which depends on `PassStoreRefs`, `PassStoreIPC` and `PassStoreAgentCore` only.
 
 ```
 swift test --package-path Packages/PassStoreKit
@@ -16,28 +17,27 @@ No signing and no host app are needed.
 | Target | Contents |
 |---|---|
 | `PassStoreRefs` | `ps://` reference grammar: parser, printer, flag form, and the resolution rules over a metadata catalog (`ReferenceResolving`, `CatalogResolver`). |
-| `PassStoreIPC` | `cli.sock` wire protocol: framing, messages, version handshake, request validation, scan upload limits, exit codes, UNIX socket path checks. Peer inspection (`Peer*.swift`): audit token, `PeerInspector`, code-signing checks over audit tokens, origin classification, requester formatting. |
+| `PassStoreIPC` | Terminal-access protocol: messages, version handshake, request validation, scan upload limits, exit codes. The XPC transport (`XPC/`). Length-prefixed framing and UNIX socket path checks (used by the SSH agent socket). Peer inspection (`Peer*.swift`): audit token, `PeerInspector`, code-signing checks over audit tokens, origin classification, requester formatting. |
 | `PassStorePolicy` | `PolicyEngine` (deny / ask / covered by a window), approval prompt model, approval queue, `AccessLogEntry` model. Pure and clock-injected; it never touches a vault and shows no UI. |
 | `SSHAgentCore` | SSH agent protocol core: wire codec, message framing, dispatcher, session binding and forwarding refusal, classification of signed data, Ed25519/ECDSA/RSA keys and signatures, `openssh-key-v1` import. No socket server and no vault access. |
+| `PassStoreAgentCore` | PassStore Agent (the LaunchAgent at `Contents/Helpers/PassStoreAgent`): its two Mach services, the rendezvous that hands the tool the app's endpoint, the app's link, the SSH socket and its relay to the app, the agent protocol, and where the agent finds its app. Holds no secret and links no vault code; the app links it for the protocol and its tests. |
+| `PassStoreCLI` | The `passstore` tool: argument parsing, help and completions (one verb table), the XPC client (`Transport.swift`: the app's endpoint from PassStore Agent, then protocol 3 directly with the app, both held to this tool's team), `get` output rules, `run` (PATH resolution, `RunVariablePolicy`, environment merge, the environment digest and file identity an approval window binds to, `execve`), `scan` uploads (git index or files), `install`/`uninstall`. Every child it starts goes through `ChildProcess` (`posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT`). |
+| `passstore` | The executable: `main.swift` calls `PassStoreTool.main()`. The Xcode target `PassStoreTool` builds the same thing into `PassStore.app/Contents/Helpers/passstore`. |
 
-## Wire protocol (version 2)
+## Wire protocol (version 3)
 
-- **Framing.** `UInt32` big-endian payload length, then the payload. A payload is 1 byte to
-  1 MiB. A zero or oversized length is rejected as soon as the header arrives; the connection is
-  then closed. Nothing is truncated.
+- **Transport.** XPC (see below): each message is an `XPCEnvelope` whose payload is 1 byte to
+  1 MiB. Versions 1 and 2 (a UNIX socket in the app's container) never shipped in a release
+  and are retired: a protocol 1 or 2 `hello` over XPC is answered with the app's `hello` and
+  `incompatibleVersion`.
 - **Payload.** One UTF-8 JSON object with a string `type`. Encoding is deterministic (sorted
   keys, no whitespace, unescaped `/`, uppercase UUIDs, Base64 data, absent optionals omitted);
   `Tests/PassStoreIPCTests/Golden/` holds the exact bytes of every message.
-- **Sequence.** One connection per invocation. The app speaks first: `challenge` (32 random
-  bytes) → the tool's `hello` → `hello` → request → `event`s → result or `error`, then the app
-  shuts the connection down. The tool must not write before it has read the challenge (bytes
-  already waiting are refused), and its `hello` and every message after carry the nonce in a
-  top-level `challenge` field (`MessageCodec.encode(_:challenge:)`). See `ServerChallenge` for
-  why: bytes written before an `exec` are credited to the new image, so a protocol in which the
-  tool speaks first can be passed by writing, then `exec`ing a signed program.
+- **Sequence.** One connection per invocation: the tool's `hello` → the app's `hello` →
+  request → `event`s → result or `error`, then the app closes the connection.
 - **Messages.**
   - tool → app: `hello`, `status`, `list`, `get`, `copy`, `run`, `scanBegin`, `scanChunk`, `scanEnd`
-  - app → tool: `challenge`, `hello`, `event`, `status`, `list`, `value`, `copied`, `run`, `scan`, `error`
+  - app → tool: `hello`, `event`, `status`, `list`, `value`, `copied`, `run`, `scan`, `error`
 - **Versioning.** The tool speaks one version; the app serves a range and replies with its
   `hello` either way. Out of range is exit 7. Different builds inside the range are only a
   warning. Unknown fields are ignored; new fields are optional and default to the old
@@ -46,21 +46,14 @@ No signing and no host app are needed.
 
 ## Peer inspection
 
-- **Facts from the audit token** (`LOCAL_PEERTOKEN`): pid, pid version, euid. The pid version
+- **Facts from the audit token** (self-reported in the tool's `hello` and checked against the
+  sender XPC reports; `LOCAL_PEERTOKEN` for SSH clients): pid, pid version, euid. The pid version
   changes on pid reuse *and* on `exec`, so token-keyed calls (`proc_pidpath_audittoken`,
   `SecCodeCopyGuestWithAttributes` with `kSecGuestAttributeAudit`) fail rather than describe
   another program.
 - **Read by pid, bracketed by token checks**: start time, controlling terminal, working
   directory. Ancestors carry no token; each is accepted only if it started no later than its
   child and did not change between two reads, otherwise the chain ends as "(parent exited)".
-- **Bound to the connection** (`PeerBinding`): `LOCAL_PEERTOKEN` names whichever process used
-  the socket last (sent, or entered a receive), in the image it runs now, so a check at connect
-  alone can be passed by a parent that `exec`s a signed program while a forked child talks.
-  Both sides keep the token captured at connect and `reverify` it (byte-identical token, then
-  the code requirement again) after each message they act on and before answering.
-  `LOCAL_PEERPID`/`LOCAL_PEEREPID` follow the writer too but carry no pid version, so the token
-  is the authoritative one. Not detectable: a process that only waits (`poll`, `select`) on a
-  shared descriptor; only the tool's descriptor hygiene keeps answers from it.
 - **Never guessed**: every probe is `Observed<T>` (`.observed` or `.notDetermined(reason)`), and
   the formatter says "claims to be" for an identifier no certificate vouches for.
 - **Origin** (`OriginClassifier`): an SSH server in the lineage is remote; cron/at is
@@ -74,11 +67,11 @@ No signing and no host app are needed.
   session-restoration server counts as headless too. Remote, headless and undetermined are
   denied without a prompt.
 
-## XPC transport (`PassStoreIPC/XPC`, not used yet)
+## XPC transport (`PassStoreIPC/XPC`)
 
-The planned replacement for `cli.sock`. The app has a server for it (`XPCTerminalServer`,
-protocol 3) that nothing starts yet; terminal access stays on the socket, behind
-`labs.terminalAccess` (off).
+With `labs.terminalAccess` on (off by default) and a team-signed build, the app starts its
+terminal server (`XPCTerminalServer`, protocol 3) on an anonymous listener and registers with
+PassStore Agent, which hands the tool its endpoint.
 
 - **Peer checks by XPC, on every message.** `XPCMessageListener` sets the peer's code
   requirement (`XPCPeerCodeRequirement`, our requirement-language text: team + identifier)
@@ -95,15 +88,16 @@ protocol 3) that nothing starts yet; terminal access stays on the socket, behind
 - **Per message** the sender must run as our user, and the listener hands the handler the
   pid and euid XPC reported for that very message (`MessageSender`). `XPCPeer.pid`/`euid` are
   read at the first message only.
-- **Protocol 3.** The payloads are protocol 2's JSON without the challenge, and there is no
-  `challenge` message or hello nonce. The tool's `hello` carries its own audit token
+- **Protocol 3.** The tool's `hello` carries its own audit token
   (`ClientHello.auditToken`, from `task_info`), since the public API gives the app only the
   sender's pid and euid; the app accepts it only if its pid is the one XPC reports for that
   message and both run as our user (`SelfReportedToken`), then describes the requester from
   it. Every later message must come from the same pid and user. A refused token is counted in
   aggregate only. The tool sends nothing but its `hello` until the app's `hello` has arrived.
 - **Envelope.** A message is a dictionary with exactly `v` (envelope version, 1) and `p` (1 byte
-  to 1 MiB of payload, the JSON `MessageCodec` writes). Anything else closes the connection.
+  to 1 MiB of payload, the JSON `MessageCodec` writes). Only where the receiver asked for it
+  (`acceptsEndpoints`, the agent's rendezvous) may a third key `e` hold an XPC endpoint.
+  Anything else closes the connection.
 - **Send order (`XPCMessageClient`).** A client's requirement filters only what it receives;
   its own messages reach whoever answers. So a client sends one opening message with nothing
   sensitive in it, and nothing more until the server has answered
@@ -122,6 +116,94 @@ protocol 3) that nothing starts yet; terminal access stays on the socket, behind
 - **Tests** run both ends in the test process with a pin of its own cdhash. The checks go
   through `com.apple.CodeSigningHelper`; in a command sandbox that blocks that lookup every
   message is dropped (fail closed), so run them unrestricted, as CI does.
+
+## PassStore Agent (`PassStoreAgentCore`)
+
+A LaunchAgent the app registers with `SMAppService.agent` only while terminal access or the SSH
+agent is on. It is the rendezvous between the `passstore` tool and the sandboxed app, which
+cannot host a Mach service itself, and the owner of the SSH agent socket.
+
+- **`app.makio.PassStore.agent.app`**: peers must be the app (our team). One `register {build}`,
+  carrying no endpoint, answered `registered` with the endpoint of an anonymous listener made
+  for this registration (the *link*), or `refused` (`unsupportedProtocol`, `otherBuild`,
+  `alreadyRegistered`); the agent then ends the connection.
+- **The link** (one connection, held to the app's requirement): `hello` → `ready`, then
+  `attach {terminal}` with the terminal server's endpoint when terminal access is on →
+  `attached`, then the SSH relay. The app's endpoint thus reaches only a process that has
+  answered as our agent. The registration lives as long as the link; one not attached within
+  10 s lapses. While it lives, another app instance is refused `alreadyRegistered` and retries
+  later; the registered one is never displaced.
+- **`app.makio.PassStore.agent.cli`**: peers must be the tool (our team). One `endpoint`
+  request, answered with the app's endpoint, or `appStarting` and later the endpoint or
+  `appUnavailable` (`timedOut`, `launchFailed`, `busy`, `terminalAccessOff`). With `"launch":
+  false` (`passstore status`, a pre-commit `scan --staged`) the agent never opens the app and
+  answers `appUnavailable(notRunning)` instead. A registered app without terminal access (the
+  SSH agent on, terminal access off) is answered `terminalAccessOff` at once, with or without
+  `launch`, and nothing is opened. The tool then talks to the app directly and holds it to the
+  app's requirement: the agent sees no request and no value.
+- **Shared waiting room.** SSH clients that arrive while the app is closed wait in the same
+  rendezvous as tools, under the same `maximumWaiters` (16) and launch deadline. While the app
+  is being opened for an SSH client, `passstore status` or `scan --staged` (`launch: false`)
+  still get `notRunning`, and if SSH clients fill the room a tool is told `busy`.
+- **App not running.** The agent opens the app it lives in (found from its own path at start,
+  never from a message) in the background, once for all the tools waiting together, and gives
+  up after 10 s. The agent is sandboxed and LaunchServices drops a sandboxed caller's launch
+  arguments, so the request is marked in the opening Apple event (`BackgroundRequestEvent`);
+  `--background-request` still works from the command line. A launch older than 10 s no longer counts: the
+  next request opens the app again.
+- **`run` binds the approval to a file, not a guarantee.** The program's `stat`, `#!` check and
+  cdhash come from one open descriptor (cdhash through `/dev/fd/N`), and the path must still
+  name that file afterwards; the path is checked again just before `execve`. macOS has no
+  `fexecve`, so a writer of the file or its directory can still swap it between that last
+  check and `execve`. Like the environment it hands over, `run` is not a vault-grade boundary
+  (the `run` help says so).
+- **`scan --staged`** without `--strict` has one 25 s deadline for every git command and the
+  whole connection together.
+- **Signed builds only.** Both requirements come from the agent's own team signature; an
+  unsigned agent serves nothing and exits.
+- **SSH socket** (`--ssh-agent`, the SSH job only): `~/.passstore` (0700, a real directory
+  owned by the user) and `agent.sock` (0600; a stale one is replaced, a live one left alone).
+  The agent reads each agent-protocol frame (at most 256 KiB) and relays it to the app over the
+  link with the client's audit token at `sshOpened`; the app answers with the bytes to write.
+  The agent parses, signs and keeps nothing. A client that writes while no app is attached
+  waits like a tool (the app is opened); if the app does not come, its connection is closed.
+- **Lifetime.** Two launchd jobs, one registered at a time. Terminal access only:
+  `app.makio.PassStore.agent.plist`, launched on demand (no `KeepAlive`, no `RunAtLoad`); it
+  exits when idle for a minute and launchd starts it again on the next lookup. SSH agent on:
+  `app.makio.PassStore.agent.ssh.plist`, `RunAtLoad` and `KeepAlive {SuccessfulExit: false}`,
+  never idle (its socket must exist while the app is closed); SIGTERM (the job unregistered)
+  removes the socket. An app of another build is
+  answered `otherBuild`; the agent then exits only if its own bundle on disk holds another build
+  than the one it started from (an update), so launchd starts the installed one. An old copy of
+  the app cannot make the current agent exit.
+- **Tests** run the agent's services on anonymous listeners in the test process
+  (`AgentServiceTests`), and the SSH socket in a temporary folder (`SSHRelayTests`); nothing
+  registers with launchd.
+
+## The `passstore` tool (`PassStoreCLI`)
+
+- **Finding the app.** One exchange with PassStore Agent's `….agent.cli`, holding the agent to
+  `identifier "app.makio.PassStore.agent"` and this tool's team. If that connection ends after
+  `appStarting` (an agent left running across an update steps aside when the new app
+  registers), the tool asks once more; launchd then starts the installed agent.
+- **Talking to the app.** A session on the endpoint, holding the app to `identifier
+  "app.makio.PassStore"` and this tool's team: the tool's `hello` (versions and its own audit
+  token), then nothing until the app's `hello` has arrived, then the request, events and one
+  result. A build mismatch inside the protocol range is only a warning; out of range is exit 7.
+- **`run` binds the approval to a file, not a guarantee.** The program's `stat`, `#!` check and
+  cdhash come from one open descriptor (cdhash through `/dev/fd/N`), and the path must still
+  name that file afterwards; the path is checked again just before `execve`. macOS has no
+  `fexecve`, so a writer of the file or its directory can still swap it between that last
+  check and `execve`. Like the environment it hands over, `run` is not a vault-grade boundary
+  (the `run` help says so).
+- **`scan --staged`** without `--strict` has one 25 s deadline for every git command and the
+  whole connection together.
+- **Signed builds only.** An unsigned or ad-hoc tool connects to nothing ("needs a signed
+  build"). No argument or environment variable changes whom it talks to or how it checks them.
+- **Tests** run the tool's code in the test process (`runInProcess`) against the real
+  `AgentService` on anonymous listeners and a fake app, with the test process pinned by cdhash;
+  `run` stops where it would `execve` and reports what it would have run. The built (unsigned)
+  `passstore` is run only for what needs no app (`--version`, help, completions, `install`).
 
 ## Policy
 

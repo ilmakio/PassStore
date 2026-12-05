@@ -47,7 +47,9 @@ public final class XPCMessageClient: @unchecked Sendable {
     }
 
     public enum Event: Sendable {
-        case message([UInt8])
+        /// A payload from the verified server, and the endpoint it carried (always `nil`
+        /// unless the client was made with `acceptsEndpoints`).
+        case message([UInt8], endpoint: XPCListenerEndpoint?)
         /// No more events follow.
         case closed(XPCPeerClosure)
     }
@@ -65,17 +67,22 @@ public final class XPCMessageClient: @unchecked Sendable {
     private let connection: xpc_connection_t
     private let serverRequirement: XPCPeerCodeRequirement
     private let maximumMessageBytes: Int
+    private let acceptsEndpoints: Bool
     private let state = Mutex(State())
 
     /// - Parameter maximumPendingMessages: how many messages may wait unread in `events`. One
     ///   more closes the connection with `.tooManyPendingMessages`, so a server cannot grow the
     ///   buffer without bound. Ending the iteration of `events` cancels the connection.
+    /// - Parameter acceptsEndpoints: whether a message from the server may carry an XPC
+    ///   endpoint (the agent's answer to the tool). Otherwise such a message closes the client
+    ///   with `.invalidMessage(.unexpectedKeys)`.
     public init(
         target: Target,
         serverRequirement: XPCPeerCodeRequirement,
         sendPolicy: SendPolicy? = nil,
         maximumMessageBytes: Int = FrameLimits.cliMaximumPayloadLength,
         maximumPendingMessages: Int = 16,
+        acceptsEndpoints: Bool = false,
         label: String = "app.makio.PassStore.xpc-client"
     ) throws(XPCTransportError) {
         precondition(maximumMessageBytes > 0 && maximumPendingMessages > 0)
@@ -91,6 +98,7 @@ public final class XPCMessageClient: @unchecked Sendable {
         }
         self.serverRequirement = serverRequirement
         self.maximumMessageBytes = maximumMessageBytes
+        self.acceptsEndpoints = acceptsEndpoints
         // Room for the pending messages, the one that overflows, and the final `.closed`.
         (events, continuation) = AsyncStream.makeStream(
             of: Event.self,
@@ -122,8 +130,9 @@ public final class XPCMessageClient: @unchecked Sendable {
     /// Whether the XPC connection has been cancelled. For tests.
     var isConnectionCancelled: Bool { state.withLock { $0.connectionCancelled } }
 
-    /// Sends one payload, following the send order above.
-    public func send(_ payload: [UInt8]) throws(XPCTransportError) {
+    /// Sends one payload, with an endpoint if given (the server must accept endpoints),
+    /// following the send order above.
+    public func send(_ payload: [UInt8], endpoint: XPCListenerEndpoint? = nil) throws(XPCTransportError) {
         guard !payload.isEmpty, payload.count <= maximumMessageBytes else {
             throw .messageTooLarge(length: payload.count, limit: maximumMessageBytes)
         }
@@ -137,7 +146,7 @@ public final class XPCMessageClient: @unchecked Sendable {
             return nil
         }
         if let refusal { throw refusal }
-        xpc_connection_send_message(connection, XPCEnvelope.message(carrying: payload))
+        xpc_connection_send_message(connection, XPCEnvelope.message(carrying: payload, endpoint: endpoint))
     }
 
     /// Closes the connection; `events` ends with `.closed(.cancelledLocally)`.
@@ -160,9 +169,9 @@ public final class XPCMessageClient: @unchecked Sendable {
             guard serverRequirement.admitsSender(of: object) else { return end(.runtimeNotHardened) }
             state.withLock { $0.serverVerified = true }
         }
-        switch XPCEnvelope.payload(of: object, maximumBytes: maximumMessageBytes) {
-        case let .success(payload):
-            switch continuation.yield(.message(payload)) {
+        switch XPCEnvelope.contents(of: object, maximumBytes: maximumMessageBytes, allowsEndpoint: acceptsEndpoints) {
+        case let .success(contents):
+            switch continuation.yield(.message(contents.payload, endpoint: contents.endpoint)) {
             case let .enqueued(remaining) where remaining >= 2: break
             case .terminated: end(.cancelledLocally)
             default: end(.tooManyPendingMessages)

@@ -1,10 +1,14 @@
 import Foundation
 
-/// The tabs of the Settings window, in toolbar order.
+/// The tabs of the Settings window, in toolbar order. The App Store variant ships no
+/// PassStore Agent, so it has no Terminal tab.
 enum SettingsTab: String, CaseIterable, Hashable, Identifiable {
     case general
     case data
     case templates
+    #if !PASSSTORE_APP_STORE
+    case terminal
+    #endif
 
     var id: String { rawValue }
 
@@ -13,6 +17,9 @@ enum SettingsTab: String, CaseIterable, Hashable, Identifiable {
         case .general: "General"
         case .data: "Data"
         case .templates: "Templates"
+        #if !PASSSTORE_APP_STORE
+        case .terminal: "Terminal"
+        #endif
         }
     }
 
@@ -21,6 +28,9 @@ enum SettingsTab: String, CaseIterable, Hashable, Identifiable {
         case .general: "gearshape"
         case .data: "externaldrive"
         case .templates: "square.on.square"
+        #if !PASSSTORE_APP_STORE
+        case .terminal: "terminal"
+        #endif
         }
     }
 }

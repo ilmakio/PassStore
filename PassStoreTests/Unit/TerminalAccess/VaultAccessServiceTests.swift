@@ -115,20 +115,21 @@ struct VaultAccessServiceTests {
     nonisolated static let inheritedEnvironment = ["HOME=/Users/example", "TERM=xterm-256color"]
     nonisolated static let programFile = ExecutableIdentity(
         device: 16_777_230, inode: 4_242_424, size: 1_048_576, modifiedSeconds: 1_790_000_000, modifiedNanoseconds: 0,
-        cdhash: Data(repeating: 0xAB, count: 20), isScript: false
+        changedSeconds: 1_790_000_000, changedNanoseconds: 0, mode: 0o100755, owner: 501, flags: 0,
+        cdhash: Data(repeating: 0xAB, count: 20), isScript: false, writableByUser: true
     )
 
     /// A `run` request as the tool sends it: with the environment digest and the program
     /// file's identity, so a window can bind to them.
     nonisolated static func run(
-        _ arguments: [String] = ["npm", "start"],
+        _ arguments: [String] = ["api-server", "start"],
         variables: [VariableRequest]? = nil,
         environment: [String] = inheritedEnvironment,
         file: ExecutableIdentity? = programFile
     ) -> IPCRequest {
         .run(RunRequest(
             workspace: "api", environment: "Prod", variables: variables,
-            executablePath: "/opt/homebrew/bin/npm", arguments: arguments, workingDirectory: "/Users/example/code/api",
+            executablePath: "/opt/homebrew/bin/api-server", arguments: arguments, workingDirectory: "/Users/example/code/api",
             environmentDigest: EnvironmentDigest.digest(of: environment), executable: file
         ))
     }
@@ -344,7 +345,7 @@ struct VaultAccessServiceTests {
         _ = await fixture.handle(Self.run())
         #expect(fixture.presenter.approvalCount == 1)
 
-        _ = await fixture.handle(Self.run(["npm", "run", "deploy"]))
+        _ = await fixture.handle(Self.run(["api-server", "run", "deploy"]))
         #expect(fixture.presenter.approvalCount == 2)
     }
 
@@ -783,11 +784,11 @@ struct VaultAccessServiceTests {
         fixture.presenter.autoAnswer = .allowForWindow
         _ = await fixture.handle(Self.run())
         fixture.presenter.autoAnswer = .allowOnce
-        _ = await fixture.handle(Self.run(["npm", "test"]))
+        _ = await fixture.handle(Self.run(["api-server", "test"]))
         // The verb and the program, never the requester chain (whose names it controls).
         #expect(fixture.authenticator.calls.map(\.reason) == [
-            "give 2 variables to npm, for 10 min in this terminal",
-            "give 2 variables to npm",
+            "give 2 variables to api-server, for 10 min in this terminal",
+            "give 2 variables to api-server",
         ])
     }
 
@@ -823,8 +824,9 @@ struct VaultAccessServiceTests {
 
     // MARK: Peer binding
 
-    /// Approved, then the process on the connection turns out not to be the one inspected (a
-    /// child waiting to read): nothing is read from the vault or released, for every verb.
+    /// Approved, then the server reports another process on the connection than the one
+    /// inspected (a child that sent a message): nothing is read from the vault or released, for
+    /// every verb, and the attempt is logged as an impersonation.
     @Test(arguments: everyVerb.indices)
     func aChangedPeerGetsNothingAfterApproval(_ index: Int) async throws {
         let (name, request) = Self.everyVerb[index]
@@ -832,9 +834,16 @@ struct VaultAccessServiceTests {
         fixture.presenter.autoAnswer = .allowOnce
         let base = fixture.context()
         let impostor = PeerFixture.sameTabOtherProcess()
+        let service = fixture.service
         let context = IPCRequestContext(
             connection: base.connection, peer: base.peer, sendEvent: base.sendEvent,
-            checkPeerBinding: { .broken(current: impostor) }
+            checkPeerBinding: {
+                // The report lands between the approval and the release, as from the server.
+                MainActor.assumeIsolated {
+                    service.peerBindingBroken(base.connection, inspected: base.peer, current: impostor, verb: nil)
+                }
+                return .intact
+            }
         )
 
         let response = await fixture.service.handle(request, context: context)
@@ -931,13 +940,13 @@ struct VaultAccessServiceTests {
         #expect(model.windowOffer == nil)
     }
 
-    /// M1: refusals at connect count against the session only, cannot extend a block, the
+    /// M1: refusals before the request count against the session only, cannot extend a block, the
     /// message names who caused it, and unlocking resets it.
     @Test func lockoutsNameTheirCauseAndResetOnUnlock() async throws {
         let fixture = try Fixture()
         let impostor = PeerFixture.localTerminal()
         for _ in 0..<3 {
-            fixture.service.connectionRefused(IPCConnectionID(rawValue: 900), observed: impostor, reason: "challengeMismatch")
+            fixture.service.connectionRefused(IPCConnectionID(rawValue: 900), observed: impostor, reason: IPCRefusalReason.overSessionCap)
         }
         guard case let .error(blocked) = await fixture.handle(Self.get("Stripe", field: "apiKey")) else {
             Issue.record("not blocked")
@@ -955,7 +964,7 @@ struct VaultAccessServiceTests {
         }
         #expect(other.reason == .user)
         // Aggregated in the log: three refusals, one summary.
-        #expect(fixture.auditLog.refusals.first { $0.latest.reason == "challengeMismatch" }?.count == 3)
+        #expect(fixture.auditLog.refusals.first { $0.latest.reason == IPCRefusalReason.overSessionCap }?.count == 3)
 
         fixture.lock()
         fixture.unlock()
@@ -1049,5 +1058,74 @@ struct VaultAccessServiceTests {
             Issue.record("not served after scrolling")
             return
         }
+    }
+
+    // MARK: Security review of #62
+
+    /// An SSH client in the given terminal tab (`ssh-keygen` by default).
+    private static func sshPeer(_ path: String = "/usr/bin/ssh-keygen") -> PeerDescription {
+        var peer = PeerFixture.localTerminal()
+        peer.executablePath = .observed(path)
+        return peer
+    }
+
+    private static func signAccess(fingerprint: String = "SHA256:example-key-1") -> SSHSignAccess {
+        SSHSignAccess(keyFingerprint: fingerprint, keyItemID: UUID(), keyName: "Example key",
+                      purpose: .signature(namespace: "git"), forwarding: .notForwarded)
+    }
+
+    /// M1: listing in a loop uses up the listing cap, but the key lookup in front of a
+    /// signature is not a listing: it is still admitted, without a prompt.
+    @Test func aListingLoopNeverStarvesTheKeyLookupOfASignature() async throws {
+        let fixture = try Fixture()
+        let ticket = IPCConnectionID(rawValue: SSHAgentRelay.ticketBit | 1)
+        let lister = Self.sshPeer("/usr/bin/ssh")
+        var refused = false
+        for _ in 0..<500 where !refused {
+            refused = !(await fixture.service.authorizeSSHIdentities(peer: lister, ticket: ticket, isWanted: { true }))
+        }
+        #expect(refused)
+        #expect(await fixture.service.authorizeSSHKeyLookup(peer: Self.sshPeer(), ticket: ticket, isWanted: { true }))
+        #expect(await fixture.service.authorizeSSHKeyLookup(peer: lister, ticket: ticket, isWanted: { true }))
+        #expect(fixture.presenter.approvalCount == 0)
+        // A remote origin is still refused by the lookup.
+        #expect(!(await fixture.service.authorizeSSHKeyLookup(peer: PeerFixture.remoteSession(), ticket: ticket, isWanted: { true })))
+    }
+
+    /// M2: narrowing a key to "every signature" ends its windows; and a key set that way is
+    /// never covered by a window, even one still open.
+    @Test func narrowingAnSSHKeyEndsItsWindows() async throws {
+        let fixture = try Fixture()
+        fixture.presenter.autoAnswer = .allowForWindow
+        let ticket = IPCConnectionID(rawValue: SSHAgentRelay.ticketBit | 2)
+        func sign(allowsWindow: Bool) async -> Bool {
+            await fixture.service.authorizeSSHSignature(Self.signAccess(), peer: Self.sshPeer(), ticket: ticket, extraLines: [],
+                                                        allowsWindow: allowsWindow, isWanted: { true })
+        }
+        #expect(await sign(allowsWindow: true))
+        #expect(fixture.presenter.approvalCount == 1)
+        #expect(await sign(allowsWindow: true))
+        #expect(fixture.presenter.approvalCount == 1)
+        // The setting no longer allows windows: the open window does not cover it.
+        #expect(await sign(allowsWindow: false))
+        #expect(fixture.presenter.approvalCount == 2)
+        // Revoked: the window is gone even for a request that would allow one.
+        fixture.service.revokeSSHWindows(keyFingerprint: Self.signAccess().keyFingerprint)
+        #expect(!fixture.service.activeWindows().contains { $0.scope.sshKeyFingerprint == Self.signAccess().keyFingerprint })
+        fixture.presenter.autoAnswer = .allowOnce
+        #expect(await sign(allowsWindow: true))
+        #expect(fixture.presenter.approvalCount == 3)
+    }
+
+    /// M2: every write of a key's setting reports its fingerprint, so the controller ends that
+    /// key's windows.
+    @Test func changingAnSSHKeySettingReportsItsFingerprint() throws {
+        let settings = SSHAgentKeySettings(store: InMemoryTerminalAccessConsentStore())
+        var changed: [String] = []
+        settings.onApprovalChange = { changed.append($0) }
+        try settings.setApproval(.tenMinuteWindow, forFingerprint: "SHA256:a")
+        try settings.setApproval(.everySignature, forFingerprint: "SHA256:a")
+        try settings.setApproval(nil, forFingerprint: "SHA256:a")
+        #expect(changed == ["SHA256:a", "SHA256:a", "SHA256:a"])
     }
 }

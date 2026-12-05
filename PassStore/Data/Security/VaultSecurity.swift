@@ -113,10 +113,17 @@ final class AppSettingsStore {
         }
     }
 
-    /// Labs: serve the `passstore` command-line tool on `cli.sock`. Off by default; with it off
-    /// the socket does not exist. Not part of a backup: it opens a door on this Mac only.
+    /// Labs: serve the `passstore` command-line tool (through PassStore Agent). Off by default;
+    /// with it off nothing listens. Not part of a backup: it opens a door on this Mac only.
     var terminalAccessEnabled: Bool {
         didSet { defaults.set(terminalAccessEnabled, forKey: Keys.terminalAccessEnabled) }
+    }
+
+    /// Labs: the SSH agent (`~/.passstore/agent.sock`, served by PassStore Agent and answered
+    /// here). Off by default; with it off the socket does not exist. Which keys it offers is a
+    /// separate, per-key choice (`SSHAgentKeySettings`). Not part of a backup.
+    var sshAgentEnabled: Bool {
+        didSet { defaults.set(sshAgentEnabled, forKey: Keys.sshAgentEnabled) }
     }
 
     /// Create new vaults in format 2, save format 2 vaults and upgrade format 1 vaults (design
@@ -128,10 +135,20 @@ final class AppSettingsStore {
     var writesVaultFormatV2: Bool { defaults.object(forKey: Self.vaultFormatV2Key) as? Bool ?? true }
     nonisolated static let vaultFormatV2Key = "labs.vaultFormatV2"
 
-    /// Terminal access approvals may fall back to the Mac's login password when Touch ID or an
-    /// Apple Watch cannot be used (a desktop Mac without a Touch ID keyboard, a closed lid).
-    var terminalAccessAllowsPasswordFallback: Bool {
-        didSet { defaults.set(terminalAccessAllowsPasswordFallback, forKey: Keys.terminalAccessAllowsPasswordFallback) }
+    /// Runs at the end of `resetToDefaults` (Erase Vault): what the owner confirmed for
+    /// terminal access and the SSH agent lives in the keychain, not here, and goes too.
+    @ObservationIgnored var onResetToDefaults: (() -> Void)?
+
+    /// Terminal settings earlier builds kept in defaults, read once and removed: the password
+    /// fallback (now `TerminalAccessConsent.allowsPasswordFallback`) and the per-key SSH
+    /// choices (`sshAgent.keys`, now in the consent too, and never carried over: any program
+    /// could have written them). Returns the old password fallback, if one was set.
+    @discardableResult
+    func takeLegacyTerminalSettings() -> Bool? {
+        let fallback = defaults.object(forKey: LegacyKeys.terminalAccessAllowsPasswordFallback) as? Bool
+        defaults.removeObject(forKey: LegacyKeys.terminalAccessAllowsPasswordFallback)
+        defaults.removeObject(forKey: LegacyKeys.sshAgentKeys)
+        return fallback
     }
 
     /// The chord PassStore ships with.
@@ -217,6 +234,11 @@ final class AppSettingsStore {
         didSet { defaults.set(backupReminderThresholdDays, forKey: Keys.backupReminderThresholdDays) }
     }
 
+    nonisolated enum LegacyKeys {
+        static let terminalAccessAllowsPasswordFallback = "settings.terminalAccess.allowsPasswordFallback"
+        static let sshAgentKeys = "sshAgent.keys"
+    }
+
     private enum Keys {
         static let autoLockInterval = "settings.autoLockInterval"
         static let clipboardClearInterval = "settings.clipboardClearInterval"
@@ -245,7 +267,7 @@ final class AppSettingsStore {
         static let lastListDestination = "settings.list.lastDestination"
         static let lastSelectedItemID = "settings.list.lastSelectedItemID"
         static let terminalAccessEnabled = "labs.terminalAccess"
-        static let terminalAccessAllowsPasswordFallback = "settings.terminalAccess.allowsPasswordFallback"
+        static let sshAgentEnabled = "labs.sshAgent"
         static let lastBackupExportedAt = "settings.backup.lastExportedAt"
         static let backupRemindersEnabled = "settings.backup.remindersEnabled"
         static let backupReminderThresholdDays = "settings.backup.reminderThresholdDays"
@@ -278,7 +300,7 @@ final class AppSettingsStore {
             lastListDestination,
             lastSelectedItemID,
             terminalAccessEnabled,
-            terminalAccessAllowsPasswordFallback,
+            sshAgentEnabled,
             lastBackupExportedAt,
             backupRemindersEnabled,
             backupReminderThresholdDays
@@ -338,7 +360,7 @@ final class AppSettingsStore {
         self.lastSelectedItemID = defaults.string(forKey: Keys.lastSelectedItemID)
             .flatMap(UUID.init(uuidString:))
         self.terminalAccessEnabled = defaults.bool(forKey: Keys.terminalAccessEnabled)
-        self.terminalAccessAllowsPasswordFallback = defaults.object(forKey: Keys.terminalAccessAllowsPasswordFallback) as? Bool ?? true
+        self.sshAgentEnabled = defaults.bool(forKey: Keys.sshAgentEnabled)
         self.lastBackupExportedAt = defaults.object(forKey: Keys.lastBackupExportedAt) as? Date
         self.backupRemindersEnabled = defaults.object(forKey: Keys.backupRemindersEnabled) as? Bool ?? true
         self.backupReminderThresholdDays = Self.sanitizedBackupReminderDays(
@@ -555,7 +577,7 @@ final class AppSettingsStore {
         lastListDestinationToken = nil
         lastSelectedItemID = nil
         terminalAccessEnabled = false
-        terminalAccessAllowsPasswordFallback = true
+        sshAgentEnabled = false
         lastBackupExportedAt = nil
         backupRemindersEnabled = true
         backupReminderThresholdDays = Self.defaultBackupReminderDays
@@ -563,6 +585,8 @@ final class AppSettingsStore {
         for key in Keys.all {
             defaults.removeObject(forKey: key)
         }
+        takeLegacyTerminalSettings()
+        onResetToDefaults?()
     }
 }
 
@@ -1067,10 +1091,12 @@ final class VaultSessionManager {
             }
             let envelope = try vaultStore.loadEnvelope()
             // `SecItemCopyMatching` blocks its thread for as long as the Touch ID sheet is up,
-            // so it cannot run on the main actor without freezing the window behind the sheet.
+            // so it cannot run on the main actor without freezing the window behind the sheet,
+            // nor on Swift's cooperative pool, where a few such waits leave nothing to run the
+            // rest of the app (`BlockingWork`).
             let keyStore = self.keyStore
             let cryptoService = self.cryptoService
-            var opened = try await Task.detached(priority: .userInitiated) { () -> (Data, VaultSnapshot) in
+            var opened = try await BlockingWork.run { () -> (Data, VaultSnapshot) in
                 var vaultKey = try keyStore.readVaultKey(prompt: "Unlock PassStore")
                 do {
                     return (vaultKey, try cryptoService.decryptVault(envelope, using: vaultKey))
@@ -1078,7 +1104,7 @@ final class VaultSessionManager {
                     VaultCryptoService.overwrite(&vaultKey)
                     throw error
                 }
-            }.value
+            }
             defer { Self.overwrite(&opened.0) }
             try requireCurrentSecurityOperation(operation, expectedState: .locked)
             // Format 1 has no feature list, so it is read-write, unless it is an older copy of a
@@ -2425,6 +2451,11 @@ extension VaultSessionManager {
         } catch {
             formatV2LocalState.removeTouchIDFlag(for: vaultID)
             settings.biometricsEnabled = false
+            // This build cannot use the Keychain at all: it could not have stored a key, and it
+            // cannot remove one either. Say that once, plainly, instead of a removal failure.
+            if error.isMissingKeychainEntitlement {
+                return Self.touchIDUnavailableInThisBuildMessage
+            }
             // The item is replaced by deleting it, then adding the new one: when the delete is what
             // failed, the item may still hold an earlier key (after a rotation, the retired one).
             // Touch ID is off now, so every password unlock tries to remove it again.
@@ -2437,11 +2468,18 @@ extension VaultSessionManager {
         }
     }
 
+    static let touchIDUnavailableInThisBuildMessage =
+        "Touch ID is not available in this build of PassStore, because it cannot use the Keychain. Touch ID is now off for this vault; unlock with your master password."
+
     /// Flag first, then the item, so the flag never offers a key that is not there.
     private func removeFormatV2TouchID(vaultID: Data) -> String? {
         formatV2LocalState.removeTouchIDFlag(for: vaultID)
         do {
             try formatV2Keys?.deleteFormatV2Key(vaultID: vaultID)
+            return nil
+        } catch where error.isMissingKeychainEntitlement {
+            // A build without Keychain access can neither see nor remove the item; a build that
+            // has access removes it at its next unlock, since Touch ID stays off until then.
             return nil
         } catch {
             return "Touch ID is disabled, but its old Keychain item could not be removed: \(error.localizedDescription)"
@@ -2470,12 +2508,12 @@ extension VaultSessionManager {
         let opened: VaultFormatV2Reader.Opened
         do {
             // `SecItemCopyMatching` blocks while the Touch ID sheet is up; see `unlockWithBiometrics`.
-            opened = try await Task.detached(priority: .userInitiated) {
+            opened = try await BlockingWork.run {
                 var data = try keys.readFormatV2Key(vaultID: preamble.vaultID, prompt: "Unlock PassStore")
                 let material = SensitiveBytes(consuming: &data)
                 defer { material.wipe() }
                 return try reader.open(container, restoringKey: material, slotProof: flag.slotProof)
-            }.value
+            }
         } catch VaultCryptoError.vaultKeyChangedElsewhere {
             formatV2LocalState.removeTouchIDFlag(for: preamble.vaultID)
             try? keys.deleteFormatV2Key(vaultID: preamble.vaultID)

@@ -59,6 +59,32 @@ All notable changes to PassStore are documented here.
 - **Setup can open a vault that already exists.** Open an existing vault… on the first screen opens
   a vault in a folder — one another Mac syncs, say — with its own password, without creating a new
   vault first.
+- **Terminal access and an SSH agent (Labs, off by default).** Both are turned on in the new
+  Settings › Terminal tab and work only in a signed build; the App Store variant leaves them out.
+  - **The `passstore` command** asks PassStore for vault values from a terminal: `status`, `list`,
+    `get`, `copy`, `run` (start a command with variables from the vault in its environment) and
+    `scan` (look for vault values in files, or in what is staged for the next commit, for a
+    pre-commit hook). It ships inside the app; `passstore install` puts a link to it on your PATH,
+    so updates of the app update the command. Every request is approved in PassStore.
+  - **The SSH agent** offers keys from Key Pair and Server / SSH items to `ssh`, `git` and
+    `ssh-keygen -Y sign` at `~/.passstore/agent.sock`. Only the keys you choose are offered. Each
+    signature asks by default; a key can instead allow ten minutes in the same terminal. Private
+    keys never leave PassStore, and forwarded connections get no keys.
+  - **PassStore Agent** is a small background helper inside the app that lets the command and
+    `ssh` reach the sandboxed app. It is sandboxed itself, with access only to `~/.passstore`.
+    It holds no secret and never sees a request or a value of the command. It is registered as a background item only while one of the two features is on, and
+    removed when both are off.
+  - **The Terminal settings tab** turns each feature on after a confirmation, shows the
+    background item's state, gives the install command and the SSH configuration lines, and
+    chooses, per key, whether the SSH agent offers it and how it asks. Offering a key, allowing
+    the ten-minute window or allowing the login password instead of Touch ID asks for Touch ID or
+    the password first. These choices are kept in the keychain, so a feature turned on with
+    `defaults write` stays off until it is confirmed in Settings.
+  - **What a ten-minute window covers.** `run` offers one only for a program that is validly
+    signed or that you cannot change, and never for tools that run code from the working folder
+    or its configuration (git, npm, cargo, make, xcodebuild and the like). Setting an SSH key back
+    to ask for every signature ends the windows it had open. Settings warns when another program
+    has replaced the SSH agent socket.
 
 ### Changed
 
@@ -182,6 +208,11 @@ All notable changes to PassStore are documented here.
   has written is upgraded at the first password unlock; any other vault is upgraded only if you
   choose Upgrade, so a Mac still on 1.x that shares the folder keeps working until you do. To move
   data back to 1.x, use File › Export for PassStore 1.x… and restore the file there.
+- **SSH key choices made with `defaults write` are dropped.** Development builds kept the keys the
+  SSH agent offers under the `sshAgent.keys` defaults key, where any program could change them.
+  The choices now live in the keychain and are made in Settings › Terminal; the old key is removed
+  the first time PassStore starts, and its keys are not offered until chosen again. The password
+  fallback setting moved to the keychain too: an old "off" is kept, otherwise it stays on.
 
 ## [1.4.0] - 2026-08-22
 

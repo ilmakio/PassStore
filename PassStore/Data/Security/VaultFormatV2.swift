@@ -920,12 +920,12 @@ nonisolated enum VaultFormatV2 {
             }
         }
 
-        #if DEBUG
-        /// The full header without authenticating it, for tests of the encoding only.
+        /// The full header without authenticating it: for tests of the encoding, and for display
+        /// only (when a rollback copy was taken, `VaultFolderClassifier.probeRollbackHeader`).
+        /// Nothing read this way may decide anything.
         func decodeHeaderBeforeAuthentication() throws -> Header {
             try Header.decode(kind: kind, formatMinor: formatMinor, records: records)
         }
-        #endif
 
         static func parse(_ data: Data) throws -> Container {
             var statistics = ParseStatistics()

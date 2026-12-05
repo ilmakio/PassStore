@@ -24,7 +24,7 @@ enum LogSamples {
         var policy = PolicyEngine(clock: ManualClock())
         var result: [(String, AccessLogEntry)] = []
 
-        let run = Requests.run(arguments: ["npm", "start", "--token=not-in-the-log"])
+        let run = Requests.run(arguments: ["api-server", "start", "--token=not-in-the-log"])
         let runPrompt = try #require(policy.evaluate(run, from: Peers.terminal(), environment: .unlocked).prompt)
         let opened = policy.resolve(runPrompt, outcome: .approvedForWindow)
         result.append(("run-window-opened", AccessLogEntry(time: time, request: run, peer: Peers.terminal(), prompt: runPrompt, resolution: opened)))
@@ -88,8 +88,8 @@ struct AccessLogEntryTests {
             #expect(!text.contains("\"start\""), "\(name)")
         }
         let run = try #require(try LogSamples.entries().first { $0.0 == "run-window-opened" }?.1)
-        #expect(run.targets.program == "npm")
-        #expect(run.targets.argumentsDigest == RunAccess.digest(of: ["npm", "start", "--token=not-in-the-log"]))
+        #expect(run.targets.program == "api-server")
+        #expect(run.targets.argumentsDigest == RunAccess.digest(of: ["api-server", "start", "--token=not-in-the-log"]))
     }
 
     @Test func forwardCompatibleDecode() throws {

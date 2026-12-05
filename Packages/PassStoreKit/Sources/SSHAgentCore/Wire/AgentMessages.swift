@@ -59,6 +59,10 @@ public enum AgentLimits {
     public static let maximumSessionIDLength = 128
     /// Bindings recorded per connection (`AGENT_MAX_SESSION_IDS`).
     public static let maximumBindingsPerConnection = 16
+    /// Refused `session-bind` requests one connection may make; the next refusal closes it.
+    /// `ssh` binds once per hop and never retries a refused binding, so only a client probing
+    /// the agent (each refusal may cost a signature verification) reaches it.
+    public static let maximumRefusedBindings = 4
     /// Identities offered by default; `ssh` gives up after `MaxAuthTries` (6) attempts.
     public static let defaultIdentityLimit = 5
     /// Longest key blob accepted in a request (an 16 384-bit RSA key is about 2 KiB).

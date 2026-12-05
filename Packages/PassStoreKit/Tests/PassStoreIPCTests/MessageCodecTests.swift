@@ -12,7 +12,6 @@ let sampleID = UUID(uuidString: "3F2504E0-4F89-11D3-9A0C-0305E82C3301")!
 enum Samples {
     static let client: [(String, ClientMessage)] = [
         ("hello", .hello(ClientHello(proto: 2, cliVersion: "2.0.0", cliBuild: "200"))),
-        ("hello-nonce", .hello(ClientHello(proto: 2, cliVersion: "2.0.0", cliBuild: "200", nonce: Data((0..<32).map { UInt8($0 * 3) })))),
         ("hello-xpc", .hello(ClientHello(proto: 3, cliVersion: "2.0.0", cliBuild: "200", auditToken: PeerAuditToken.synthetic(pid: 4242, pidVersion: 77, euid: 501).data))),
         ("status", .status(StatusRequest())),
         ("list", .list(ListRequest(workspace: "Work", environment: "Prod", includeArchived: true))),
@@ -36,10 +35,7 @@ enum Samples {
     ]
 
     static let server: [(String, ServerMessage)] = [
-        ("challenge", .challenge(ServerChallenge(nonce: Data((0..<32).map { UInt8($0) })))),
         ("hello", .hello(ServerHello(proto: 2, appVersion: "2.0.0", appBuild: "200", minProto: 2, maxProto: 2))),
-        ("hello-nonce", .hello(ServerHello(proto: 2, appVersion: "2.0.0", appBuild: "200", minProto: 2, maxProto: 2,
-                                           capabilities: [ServerCapability.helloNonce], nonce: Data((0..<32).map { UInt8($0 * 3) })))),
         ("event", .event(Event(kind: .awaitingApproval))),
         ("status", .status(StatusResult(isLocked: false))),
         ("list", .list(ListResult(items: [
@@ -117,22 +113,8 @@ struct GoldenMessageTests {
         }
     }
 
-    @Test func framesCarryTheEncodedPayload() throws {
-        let message = ClientMessage.status(StatusRequest())
-        let payload = try MessageCodec.encode(message)
-        #expect(payload == Array(#"{"type":"status"}"#.utf8))
-        #expect(try MessageCodec.frame(message) == FrameEncoder.frame(payload))
-    }
-
-    @Test func oversizeMessagesAreRefusedNotTruncated() {
-        let huge = String(repeating: "a", count: FrameLimits.cliMaximumPayloadLength)
-        let message = ClientMessage.run(RunRequest(executablePath: "/bin/echo", arguments: ["echo", huge], workingDirectory: "/"))
-        #expect {
-            try MessageCodec.frame(message)
-        } throws: { error in
-            guard case .frame(.frameTooLarge) = error as? MessageError else { return false }
-            return true
-        }
+    @Test func aPayloadIsTheTaggedJSONObject() throws {
+        #expect(try MessageCodec.encode(ClientMessage.status(StatusRequest())) == Array(#"{"type":"status"}"#.utf8))
     }
 
     @Test func unknownMessagesAreNeverEncoded() {
@@ -275,44 +257,10 @@ struct MessageValidationTests {
         )
     }
 
-    @Test func aMaximumChunkFitsInAFrame() throws {
+    @Test func aMaximumChunkFitsInAMessage() throws {
         let path = String(repeating: "p", count: MessageValidator.maximumStringByteCount)
         let chunk = ClientMessage.scanChunk(ScanChunk(path: path, data: Data(count: ScanLimits.maximumChunkLength), last: false))
         try MessageValidator.validate(chunk)
-        _ = try MessageCodec.frame(chunk)
-    }
-}
-
-
-/// Protocol 2: every message from the tool echoes the connection's challenge.
-@Suite("Challenge envelope")
-struct ChallengeEnvelopeTests {
-    static let nonce = Data((0..<32).map { UInt8(255 - $0) })
-
-    @Test func helloAndRequestsCarryTheChallenge() throws {
-        for (name, message) in Samples.client {
-            let bytes = try MessageCodec.encode(message, challenge: Self.nonce)
-            if name == "hello" || name == "get" {
-                _ = try checkGolden("client-\(name)-challenge", bytes)
-            }
-            let decoded = try MessageCodec.decodeClientMessageWithChallenge(bytes)
-            #expect(decoded.message == message, "\(name)")
-            #expect(decoded.challenge == Self.nonce, "\(name)")
-        }
-        // Without one, the challenge is absent.
-        let plain = try MessageCodec.decodeClientMessageWithChallenge(MessageCodec.encode(Samples.client[0].1))
-        #expect(plain.challenge == nil)
-    }
-
-    @Test func challengesMatchOnlyExactly() throws {
-        let challenge = try #require(ServerChallenge.random())
-        #expect(challenge.nonce.count == 32)
-        #expect(challenge.matches(challenge.nonce))
-        var other = challenge.nonce
-        other[31] ^= 1
-        #expect(!challenge.matches(other))
-        #expect(!challenge.matches(challenge.nonce.prefix(31)))
-        #expect(!challenge.matches(nil))
-        #expect(try #require(ServerChallenge.random()) != challenge)
+        #expect(try MessageCodec.encode(chunk).count <= FrameLimits.cliMaximumPayloadLength)
     }
 }

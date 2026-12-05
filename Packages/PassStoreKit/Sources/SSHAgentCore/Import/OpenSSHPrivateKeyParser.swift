@@ -53,6 +53,16 @@ public enum OpenSSHPrivateKeyFile: Sendable {
     case encrypted(EncryptedOpenSSHPrivateKey)
 }
 
+/// What an OpenSSH private key file's unencrypted header says, read without touching its
+/// private section (`OpenSSHPrivateKeyParser.header`). Nothing here is checked against the
+/// private section: `parse` does that.
+public struct OpenSSHPrivateKeyHeader: Hashable, Sendable {
+    /// The public key, when it is of a supported type.
+    public let publicKey: SSHPublicKey?
+    /// Whether the private section is passphrase-protected.
+    public let isEncrypted: Bool
+}
+
 /// Reads `openssh-key-v1` private keys (`PROTOCOL.key`), the format `ssh-keygen` writes by
 /// default.
 ///
@@ -70,6 +80,43 @@ public enum OpenSSHPrivateKeyParser {
 
     /// Parses the armored text form.
     public static func parse(armored text: some StringProtocol) throws(SSHKeyImportError) -> OpenSSHPrivateKeyFile {
+        var bytes = try binary(armored: text)
+        defer { wipe(&bytes) }
+        return try parse(binary: bytes)
+    }
+
+    /// Reads only the header of the armored text form: the public key and whether the key is
+    /// encrypted. The private section is skipped, not decoded.
+    public static func header(armored text: some StringProtocol) throws(SSHKeyImportError) -> OpenSSHPrivateKeyHeader {
+        var bytes = try binary(armored: text)
+        defer { wipe(&bytes) }
+        return try header(binary: bytes)
+    }
+
+    /// Reads only the header of the binary form, with the same header rules as `parse`.
+    public static func header(binary bytes: [UInt8]) throws(SSHKeyImportError) -> OpenSSHPrivateKeyHeader {
+        guard bytes.count <= maximumInputLength else { throw .inputTooLarge(byteCount: bytes.count) }
+        guard bytes.starts(with: magic) else { throw .notOpenSSHFormat }
+        var reader = SSHWireReader(bytes[magic.count...])
+        let (cipher, kdfName, kdfOptions, count, publicBlob) = try importing { () throws(SSHWireError) in
+            let cipher = try reader.readText(maximumLength: 64)
+            let kdf = try reader.readText(maximumLength: 64)
+            let kdfOptions = Array(try reader.readString(maximumLength: 1024))
+            let count = try reader.readUInt32()
+            let publicBlob = try SSHKeyBlob(Array(try reader.readString(maximumLength: AgentLimits.maximumKeyBlobLength)))
+            return (cipher, kdf, kdfOptions, count, publicBlob)
+        }
+        guard count == 1 else { throw .unsupportedKeyCount(count) }
+        if cipher == "none" {
+            guard kdfName == "none", kdfOptions.isEmpty else { throw .inconsistentEncryptionHeader }
+        } else {
+            guard kdfName != "none" else { throw .inconsistentEncryptionHeader }
+        }
+        return OpenSSHPrivateKeyHeader(publicKey: try? SSHPublicKey(blob: publicBlob.blob), isEncrypted: cipher != "none")
+    }
+
+    /// The Base64-decoded armor body. The caller zeroes it.
+    private static func binary(armored text: some StringProtocol) throws(SSHKeyImportError) -> [UInt8] {
         let utf8Count = text.utf8.count
         guard utf8Count <= maximumInputLength else { throw .inputTooLarge(byteCount: utf8Count) }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -81,10 +128,9 @@ public enum OpenSSHPrivateKeyParser {
         var base64 = body.filter { !$0.isWhitespace }
         defer { base64.removeAll() }
         guard var data = Data(base64Encoded: base64) else { throw .notOpenSSHFormat }
-        var bytes = Array(data)
+        let bytes = Array(data)
         data.resetBytes(in: 0..<data.count)
-        defer { wipe(&bytes) }
-        return try parse(binary: bytes)
+        return bytes
     }
 
     /// Parses the binary form (the Base64-decoded armor body).

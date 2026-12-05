@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 @testable import SSHAgentCore
+import Synchronization
 import Testing
 
 /// Ed25519 and P-256 keys made in memory, so these tests run without OpenSSH installed.
@@ -47,6 +48,25 @@ struct DispatcherTests {
         }
         #expect(payload.namespace == "git")
         #expect(source.fetched == [key.publicKey])
+    }
+
+    /// Security review of #62, M1: the key lookup in front of a signature is not a listing.
+    /// A source whose listing is used up (a client listing in a loop) still finds the key a
+    /// sign request names, and listing is never asked for on the sign path.
+    @Test func signingLooksUpKeysApartFromListing() async throws {
+        let (key, _) = try memoryKeys()
+        let approver = RecordingApprover(.allow)
+        let source = ListingExhaustedKeySource(key)
+        var connection = AgentConnection(id: AgentConnectionID(7), dispatcher: AgentDispatcher(keys: source, approver: approver))
+        let data = Wire.sshsigSignedData(namespace: "git", message: Array("commit".utf8))
+        let (replies, _) = await connection.send(signRequest(key.publicKey, data))
+        guard case .signature? = replies.first else {
+            Issue.record("expected a signature, got \(replies)")
+            return
+        }
+        #expect(source.listings.withLock { $0 } == 0)
+        #expect(source.lookups.withLock { $0 } == 1)
+        #expect(approver.requests.count == 1)
     }
 
     @Test func deniedApprovalNeverTouchesTheKey() async throws {
@@ -276,6 +296,39 @@ struct SessionBindingTests {
         #expect(try auth.bind(contents(host, [UInt8](repeating: 1, count: 129), false)) == .failure(.invalidSessionID))
     }
 
+    /// Security review of #62, Low 2: a client that keeps sending refused bindings (each may
+    /// cost a signature verification) is cut off after a few; the refusal itself is answered.
+    @Test func repeatedRefusedBindingsCloseTheConnection() async throws {
+        var (connection, _) = makeConnection([], approver: RecordingApprover(.allow))
+        let host = TestHostKey()
+        let refused = bind(host, forwarding: false, signature: TestHostKey().sign(sessionID))
+        for _ in 0..<AgentLimits.maximumRefusedBindings {
+            let (replies, close) = await connection.send(refused)
+            #expect(replies == [.extensionFailure])
+            #expect(close == nil)
+        }
+        let (replies, close) = await connection.send(refused)
+        #expect(replies == [.extensionFailure])
+        #expect(close == .tooManyRefusedBindings)
+    }
+
+    /// Low 2: an RSA public exponent above 2^32 is refused, so a host key cannot make each
+    /// verification a huge modular exponentiation.
+    @Test func anRSAExponentAboveTwoToThe32IsRefused() throws {
+        let modulus = [0xC1] + [UInt8](repeating: 0x5A, count: 254) + [0x01]
+        func blob(exponent: [UInt8]) -> [UInt8] {
+            SSHWireWriter.build {
+                $0.writeString("ssh-rsa")
+                $0.writeMPInt(unsigned: exponent)
+                $0.writeMPInt(unsigned: modulus)
+            }
+        }
+        #expect((try? SSHPublicKey(blob: blob(exponent: [0x01, 0x00, 0x01]))) != nil)
+        #expect((try? SSHPublicKey(blob: blob(exponent: [0xFF, 0xFF, 0xFF, 0xFF]))) != nil)
+        #expect((try? SSHPublicKey(blob: blob(exponent: [0x01, 0x00, 0x00, 0x00, 0x01]))) == nil)
+        #expect((try? SSHPublicKey(blob: blob(exponent: [0x7F] + [UInt8](repeating: 0xFF, count: 200)))) == nil)
+    }
+
     @Test func malformedBindingCloses() async throws {
         var (connection, _) = makeConnection([], approver: RecordingApprover(.allow))
         let host = TestHostKey()
@@ -284,6 +337,29 @@ struct SessionBindingTests {
         var trailing = makeConnection([], approver: RecordingApprover(.allow)).0
         #expect(await trailing.send(full + [0]).close != nil)
     }
+}
+
+/// Lists nothing, as when the listing cap is used up, but finds keys for signing.
+private final class ListingExhaustedKeySource: AgentKeySource {
+    let key: SSHPrivateKey
+    let listings = Mutex(0)
+    let lookups = Mutex(0)
+
+    init(_ key: SSHPrivateKey) {
+        self.key = key
+    }
+
+    func identities(for connection: AgentConnectionID) async -> [AgentIdentity] {
+        listings.withLock { $0 += 1 }
+        return []
+    }
+
+    func signingIdentities(for connection: AgentConnectionID) async -> [AgentIdentity] {
+        lookups.withLock { $0 += 1 }
+        return [AgentIdentity(publicKey: key.publicKey, comment: "lookup")]
+    }
+
+    func privateKey(for identity: AgentIdentity, connection: AgentConnectionID) async throws -> SSHPrivateKey { key }
 }
 
 @Suite("Signed payload classification")

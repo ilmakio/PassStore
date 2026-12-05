@@ -7,18 +7,19 @@ public enum PassStoreSigningIdentifier {
     public static let app = "app.makio.PassStore"
     /// The `passstore` command-line tool.
     public static let cli = "app.makio.PassStore.cli"
+    /// PassStore Agent, the LaunchAgent that hands the tool the app's endpoint.
+    public static let agent = "app.makio.PassStore.agent"
 }
 
-/// The code a peer on `cli.sock` must be (app checks tool), or the listener must be (tool
-/// checks app).
+/// The code a peer must be: the tool, the agent or the app, as each side holds the other to it.
 public enum PeerCodeRequirement: Hashable, Sendable {
     /// `identifier "<signingIdentifier>" and anchor apple generic and certificate
     /// leaf[subject.OU] = "<teamIdentifier>"`. The normal case for any signed build, including a
     /// fork signed with its own team.
     case teamAndIdentifier(teamIdentifier: String, signingIdentifier: String)
-    /// `cdhash H"<hex>"`: exactly one build of the tool, for unsigned and ad-hoc local builds
-    /// and tests. It is never derived automatically: a caller must opt in with
-    /// `DevelopmentPin`, and the app does so only in DEBUG builds.
+    /// `cdhash H"<hex>"`: exactly one build, for tests of unsigned builds. It is never derived
+    /// from our own signature; over XPC only test code can build one
+    /// (`XPCPeerCodeRequirement.developmentPin(cdhash:)`).
     case developmentCDHash(Data)
 
     /// A validated team requirement. Team identifiers are ten upper-case letters or digits;
@@ -65,64 +66,28 @@ public enum PeerCodeRequirement: Hashable, Sendable {
 public enum PeerRequirementError: Error, Hashable, Sendable {
     case invalidTeamIdentifier
     case invalidSigningIdentifier
-    case invalidCDHash
-    /// `SecRequirementCreateWithString` refused the text.
-    case unparsableRequirement(status: Int32)
-}
-
-/// An explicit opt-in to accept one unsigned or ad-hoc build of the peer, by cdhash. Its only
-/// purpose is local development and tests (CI builds are unsigned).
-public struct DevelopmentPin: Hashable, Sendable {
-    public let cdhash: Data
-
-    /// SHA-1 or SHA-256 code directory hashes are 20 bytes (the requirement language compares
-    /// the first 20 bytes).
-    public init(cdhash: Data) throws(PeerRequirementError) {
-        guard cdhash.count == 20 else { throw .invalidCDHash }
-        self.cdhash = cdhash
-    }
-
-    /// The cdhash of the code at `path` on disk (`kSecCodeInfoUnique`).
-    ///
-    /// Meant for single-architecture builds, which local and test builds are. For a universal
-    /// binary Security picks a slice that need not be the one the kernel runs (on arm64,
-    /// `arm64e` versus `arm64e.x1`), and the pin then does not match: it fails closed.
-    public static func ofCode(atPath path: String) throws(PeerRequirementError) -> DevelopmentPin {
-        var staticCode: SecStaticCode?
-        let status = SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &staticCode)
-        guard status == errSecSuccess, let staticCode else { throw .unparsableRequirement(status: status) }
-        var info: CFDictionary?
-        let infoStatus = SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info)
-        guard infoStatus == errSecSuccess, let hash = (info as? [String: Any])?[kSecCodeInfoUnique as String] as? Data
-        else { throw .unparsableRequirement(status: infoStatus) }
-        return try DevelopmentPin(cdhash: hash)
-    }
 }
 
 /// How a server (or client) decides which requirement to hold its peer to.
 public enum PeerRequirementPolicy {
     public enum Unavailable: Error, Hashable, Sendable {
-        /// This build has no verified team, and no development pin was given: the socket must
-        /// stay off ("needs a signed build").
+        /// This build has no verified team: terminal access stays off ("needs a signed
+        /// build").
         case needsSignedBuild
     }
 
     /// The requirement for a peer with `peerSigningIdentifier`, derived from our own signature.
     ///
-    /// - A build signed by a verified team holds the peer to the same team, whatever `pin` says:
-    ///   a development pin never weakens a signed build.
-    /// - A build without a verified team uses `pin` if, and only if, one was given.
-    /// - Otherwise the result is `.needsSignedBuild`. Nothing is accepted silently.
+    /// - A build signed by a verified team holds the peer to the same team.
+    /// - Any other build gets `.needsSignedBuild`. Nothing is accepted silently.
     public static func requirement(
         forPeer peerSigningIdentifier: String,
-        ownIdentity: Observed<CodeIdentity>,
-        developmentPin pin: DevelopmentPin?
+        ownIdentity: Observed<CodeIdentity>
     ) -> Result<PeerCodeRequirement, Unavailable> {
         if let own = ownIdentity.value, own.isSignatureValid, own.anchor == .developerTeam, let team = own.teamIdentifier,
            let requirement = try? PeerCodeRequirement.team(team, signingIdentifier: peerSigningIdentifier) {
             return .success(requirement)
         }
-        if let pin { return .success(.developmentCDHash(pin.cdhash)) }
         return .failure(.needsSignedBuild)
     }
 }

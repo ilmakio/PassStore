@@ -1,11 +1,12 @@
 /// Length-prefixed frames over a byte stream: a `UInt32` big-endian payload length, then the
-/// payload.
+/// payload. The SSH agent protocol is framed this way (`SSHAgentCore`, `SSHSocketServer`).
 ///
 /// Limits are enforced, never worked around: a frame whose declared length is zero or above the
 /// limit is rejected as soon as its 4-byte header arrives, before any of its body is buffered,
 /// and the stream is then unusable. Nothing is ever truncated to fit.
 public enum FrameLimits {
-    /// The maximum payload of one `cli.sock` frame: 1 MiB.
+    /// The maximum payload of one message between the tool and the app (`XPCEnvelope`), and
+    /// the default bound of `FrameDecoder`: 1 MiB.
     public static let cliMaximumPayloadLength = 1 << 20
     /// The size of the length prefix.
     public static let headerLength = 4

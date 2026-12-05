@@ -90,7 +90,7 @@ struct UnixSocketPathTests {
 
     @Test func rejectsEmptyRelativeAndNUL() {
         #expect(throws: UnixSocketPathError.empty) { try UnixSocketPath("") }
-        #expect(throws: UnixSocketPathError.notAbsolute) { try UnixSocketPath("sock/cli.sock") }
+        #expect(throws: UnixSocketPathError.notAbsolute) { try UnixSocketPath("sock/agent.sock") }
         #expect(throws: UnixSocketPathError.containsNUL) { try UnixSocketPath("/tmp/a\0b") }
     }
 
@@ -105,17 +105,6 @@ struct UnixSocketPathTests {
         let stored = withUnsafeBytes(of: &address.sun_path) { Array($0) }
         #expect(Array(stored.prefix(103)) == Array(value.utf8))
         #expect(stored[103] == 0)
-    }
-
-    @Test func containerLocation() throws {
-        let socket = try SocketLocation.path(inContainerData: "/Users/u/Library/Containers/app.makio.PassStore/Data/", socketName: SocketLocation.cliSocketName)
-        #expect(socket.path == "/Users/u/Library/Containers/app.makio.PassStore/Data/sock/cli.sock")
-        // The design's bound: the ssh socket fits for user names up to 38 bytes.
-        func sshPath(user: String) throws -> UnixSocketPath {
-            try SocketLocation.path(inContainerData: "/Users/\(user)/Library/Containers/app.makio.PassStore/Data", socketName: SocketLocation.sshSocketName)
-        }
-        _ = try sshPath(user: String(repeating: "u", count: 38))
-        #expect(throws: UnixSocketPathError.self) { try sshPath(user: String(repeating: "u", count: 39)) }
     }
 }
 

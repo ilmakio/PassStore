@@ -294,7 +294,7 @@ struct XPCTransportTests {
             configuration: .init(peerRequirement: try Self.ownPin(), maximumMessageBytes: 1024),
             handler: { event in
                 events.append(event)
-                if case let .message(peer, payload, _) = event { try? peer.send(payload) }
+                if case let .message(peer, payload, _, _) = event { try? peer.send(payload) }
             }
         )
         listener?.activate()
@@ -384,6 +384,95 @@ struct XPCTransportTests {
     }
 }
 
+// MARK: - Endpoints
+
+@Suite("XPC transport endpoints", .serialized, .timeLimit(.minutes(1)))
+struct XPCEndpointTransportTests {
+    /// A listener that did not ask for endpoints refuses a message carrying one before the
+    /// handler sees it, as any malformed envelope.
+    @Test func aListenerRefusesAnEndpointItDidNotAskFor() async throws {
+        let server = try Server(requirement: XPCTransportTests.ownPin())
+        let other = try Server(requirement: XPCTransportTests.ownPin())
+        let client = try Client(server, requirement: XPCTransportTests.ownPin())
+        try client.connection.send([1], endpoint: other.listener.endpoint())
+        #expect(await client.waitForClose())
+        #expect(await server.waitForRefusals(1))
+        #expect(server.listener.refusals == [.invalidMessage: 1])
+        #expect(server.events.isEmpty)
+    }
+
+    /// Endpoints travel both ways where both ends asked for them, and the endpoint received
+    /// leads to the listener it was made from.
+    @Test func endpointsTravelWhereAccepted() async throws {
+        let target = try Server(requirement: XPCTransportTests.ownPin())
+        let handedOver = Recorder<XPCListenerEndpoint>()
+        let relay = XPCMessageListener(
+            service: .anonymous,
+            configuration: .init(peerRequirement: try XPCTransportTests.ownPin(), acceptsEndpoints: true),
+            handler: { event in
+                if case let .message(peer, payload, _, endpoint) = event, let endpoint {
+                    handedOver.append(endpoint)
+                    try? peer.send(payload, endpoint: endpoint)
+                }
+            }
+        )
+        relay.activate()
+        defer { relay.cancel() }
+
+        let client = try XPCMessageClient(
+            target: .endpoint(relay.endpoint()),
+            serverRequirement: XPCTransportTests.ownPin(),
+            acceptsEndpoints: true
+        )
+        let events = Recorder<XPCMessageClient.Event>()
+        let stream = client.events
+        let task = Task { for await event in stream { events.append(event) } }
+        defer { task.cancel() }
+        try client.send([9], endpoint: target.listener.endpoint())
+        #expect(await waitUntil { events.count >= 1 })
+        guard case let .message(payload, endpoint?) = events.snapshot.first else {
+            Issue.record("no endpoint came back")
+            return
+        }
+        #expect(payload == [9])
+        #expect(handedOver.count == 1)
+
+        let direct = try XPCMessageClient(target: .endpoint(endpoint), serverRequirement: XPCTransportTests.ownPin())
+        try direct.send([4, 2])
+        #expect(await target.waitForMessages(1))
+        #expect(target.messages.map(\.payload) == [[4, 2]])
+        direct.cancel()
+        client.cancel()
+    }
+
+    /// A client that did not ask for endpoints closes on a reply carrying one.
+    @Test func aClientRefusesAnEndpointItDidNotAskFor() async throws {
+        let target = try Server(requirement: XPCTransportTests.ownPin())
+        let endpoint = try target.listener.endpoint()
+        let relay = XPCMessageListener(
+            service: .anonymous,
+            configuration: .init(peerRequirement: try XPCTransportTests.ownPin()),
+            handler: { event in
+                if case let .message(peer, payload, _, _) = event { try? peer.send(payload, endpoint: endpoint) }
+            }
+        )
+        relay.activate()
+        defer { relay.cancel() }
+        let client = try XPCMessageClient(target: .endpoint(relay.endpoint()), serverRequirement: XPCTransportTests.ownPin())
+        let events = Recorder<XPCMessageClient.Event>()
+        let stream = client.events
+        let task = Task { for await event in stream { events.append(event) } }
+        defer { task.cancel() }
+        try client.send([1])
+        #expect(await waitUntil { events.count >= 1 })
+        guard case let .closed(closure) = events.snapshot.first else {
+            Issue.record("the reply was delivered")
+            return
+        }
+        #expect(closure == .invalidMessage(.unexpectedKeys))
+    }
+}
+
 // MARK: - Envelope
 
 @Suite("XPC envelope")
@@ -430,6 +519,33 @@ struct XPCEnvelopeTests {
         }, maximumBytes: 8) == .failure(.emptyPayload))
         #expect(XPCEnvelope.payload(of: XPCEnvelope.message(carrying: bytes), maximumBytes: 2)
             == .failure(.payloadTooLarge(length: 3, limit: 2)))
+    }
+
+    /// An endpoint rides beside the payload only where the receiver asked for one.
+    @Test func anEndpointIsAcceptedOnlyWhereAllowed() throws {
+        let listener = xpc_connection_create(nil, nil)
+        defer {
+            xpc_connection_set_event_handler(listener) { _ in }
+            xpc_connection_activate(listener)
+            xpc_connection_cancel(listener)
+        }
+        let endpoint = XPCListenerEndpoint(object: xpc_endpoint_create(listener))
+        let message = XPCEnvelope.message(carrying: [7], endpoint: endpoint)
+
+        #expect(XPCEnvelope.payload(of: message, maximumBytes: 8) == .failure(.unexpectedKeys))
+        #expect(XPCEnvelope.contents(of: message, maximumBytes: 8, allowsEndpoint: false).map(\.payload) == .failure(.unexpectedKeys))
+        let contents = try XPCEnvelope.contents(of: message, maximumBytes: 8, allowsEndpoint: true).get()
+        #expect(contents.payload == [7])
+        #expect(contents.endpoint != nil)
+        // Without one, an endpoint-accepting receiver still gets the payload alone.
+        #expect(try XPCEnvelope.contents(of: XPCEnvelope.message(carrying: [7]), maximumBytes: 8, allowsEndpoint: true).get().endpoint == nil)
+
+        let wrongType = XPCEnvelope.message(carrying: [7])
+        xpc_dictionary_set_string(wrongType, "e", "not an endpoint")
+        #expect(XPCEnvelope.contents(of: wrongType, maximumBytes: 8, allowsEndpoint: true).map(\.payload) == .failure(.invalidEndpoint))
+        let wrongKey = XPCEnvelope.message(carrying: [7])
+        xpc_dictionary_set_value(wrongKey, "x", endpoint.object)
+        #expect(XPCEnvelope.contents(of: wrongKey, maximumBytes: 8, allowsEndpoint: true).map(\.payload) == .failure(.unexpectedKeys))
     }
 }
 
@@ -487,7 +603,7 @@ private final class Server: Sendable {
             ),
             handler: { event in
                 recorded.append(event)
-                if case let .message(peer, payload, _) = event {
+                if case let .message(peer, payload, _, _) = event {
                     for _ in 0 ..< replies { try? peer.send(payload.reversed()) }
                 }
             }
@@ -498,7 +614,7 @@ private final class Server: Sendable {
     var events: [XPCMessageListener.Event] { recorded.snapshot }
 
     var messages: [Received] {
-        events.compactMap { if case let .message(peer, payload, sender) = $0 { Received(peerID: peer.id, payload: payload, sender: sender) } else { nil } }
+        events.compactMap { if case let .message(peer, payload, sender, _) = $0 { Received(peerID: peer.id, payload: payload, sender: sender) } else { nil } }
     }
 
     var closures: [Closed] {
@@ -511,7 +627,7 @@ private final class Server: Sendable {
 
     var peers: [XPCPeer] {
         var seen: [XPCPeer] = []
-        for case let .message(peer, _, _) in events where !seen.contains(where: { $0 === peer }) { seen.append(peer) }
+        for case let .message(peer, _, _, _) in events where !seen.contains(where: { $0 === peer }) { seen.append(peer) }
         return seen
     }
 
@@ -548,7 +664,7 @@ private final class Client: Sendable {
     }
 
     var messages: [[UInt8]] {
-        events.snapshot.compactMap { if case let .message(payload) = $0 { payload } else { nil } }
+        events.snapshot.compactMap { if case let .message(payload, _) = $0 { payload } else { nil } }
     }
 
     var closure: XPCPeerClosure? {

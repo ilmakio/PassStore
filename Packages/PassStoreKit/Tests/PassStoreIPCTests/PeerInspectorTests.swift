@@ -46,7 +46,8 @@ struct PeerInspectorSystemTests {
         let connection = try socket.accept()
         defer { close(connection) }
 
-        let (token, description) = try inspector.describePeer(ofSocket: connection)
+        let token = try PeerAuditToken.ofPeer(socket: connection)
+        let description = inspector.describe(token)
         #expect(token.pid == child.pid)
         #expect(token.euid == geteuid())
         #expect(token.pidVersion != 0)

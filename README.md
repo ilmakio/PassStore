@@ -44,6 +44,80 @@ PassStore keeps your API keys, database credentials, S3 configs, SSH logins, .en
 - **Remappable global shortcut**, open at login, and an optional menu-bar-only mode
 - **Custom templates** for reusable secret types
 - **Bulk edit** across a multi-selection
+- **Terminal access and SSH agent** (Labs, off by default): a `passstore` command for scripts and shells, and an SSH agent for `ssh` and `git`, both approved in PassStore
+
+## Terminal access
+
+> Labs feature, off by default. It needs a signed build, such as the download from
+> [passstore.makio.app](https://passstore.makio.app). It is not in the App Store version.
+
+The `passstore` command reads values from your vault without the value ever passing through a
+file. PassStore asks you to approve every request, and shows which program is asking.
+
+1. Open **Settings › Terminal** and turn on **Terminal access**. Confirm, and allow PassStore in
+   the background if macOS asks (System Settings › General › Login Items & Extensions).
+2. Move PassStore to your Applications folder, then put the command on your PATH. Settings shows
+   this command with a Copy button:
+   ```bash
+   /Applications/PassStore.app/Contents/Helpers/passstore install
+   ```
+   It creates a link in `~/.local/bin` (if that is on your PATH) or `/usr/local/bin`, so app
+   updates also update the command.
+
+```bash
+passstore status                                          # running? locked? (asks nothing)
+passstore list --workspace api --env Prod                 # titles and field names, never values
+passstore get ps://api/Prod/Stripe/secretKey | pbcopy     # one value, piped
+passstore copy ps://-/-/GitHub/password                   # to the clipboard, cleared later
+passstore run --workspace api --env Dev -- npm start      # .env items as environment variables
+passstore run --var STRIPE_KEY=ps://api/Prod/Stripe/secretKey -- ./deploy.sh
+passstore scan .env config/                               # vault values sitting in files
+```
+
+`get` refuses to print a value to the terminal unless you add `--reveal`. `run` passes values
+only in the command's environment, never in arguments or on disk. Run `passstore help` and
+`passstore help references` for the full syntax.
+
+**Pre-commit hook.** `passstore scan --staged` checks what the next commit contains for values
+that are in your vault. It reports file, line and item, never the value:
+
+```bash
+printf '#!/bin/sh\nexec passstore scan --staged\n' > .git/hooks/pre-commit
+chmod +x .git/hooks/pre-commit
+```
+
+It never holds a commit up: if PassStore is locked, not running or does not answer within 25
+seconds, it warns and lets the commit through. Only a value found, or a request you deny, stops
+the commit. Add `--strict` to fail instead. If your git client cannot find `passstore`, use the
+full path of the link.
+
+## SSH agent
+
+> Labs feature, off by default, with the same requirements as terminal access.
+
+PassStore can act as the SSH agent for `ssh`, `git` and `ssh-keygen -Y sign`, with keys from
+your Key Pair and Server / SSH items. Private keys never leave PassStore.
+
+1. In **Settings › Terminal**, turn on **SSH agent** and confirm.
+2. Under the key list, choose for each key whether it is offered: **Not offered**, **Ask for
+   every signature** or **Allow 10 minutes per terminal**. Offering a key asks for Touch
+   ID or your login password. Only unencrypted OpenSSH keys can be offered.
+3. Point SSH at the agent. In `~/.ssh/config`:
+   ```
+   Host *
+     IdentityAgent ~/.passstore/agent.sock
+   ```
+   For git commit signing with `ssh-keygen -Y sign`, also add this to your shell profile:
+   ```bash
+   export SSH_AUTH_SOCK="$HOME/.passstore/agent.sock"
+   ```
+
+PassStore never edits your SSH configuration. The agent works while PassStore is closed: the
+first request opens it in the background. Forwarded connections (`ssh -A`) are refused, and
+adding keys with `ssh-add` is not supported: keys are managed in PassStore.
+
+See [SECURITY.md](SECURITY.md#terminal-access-and-ssh-agent) for how both features are built and
+what they protect against.
 
 ## Security
 
@@ -122,6 +196,9 @@ PassStore/
 ├── Data/          # Repositories, security, storage, import/export
 ├── Presentation/  # Views, view models, components, menu bar
 └── Support/       # Utilities, preview data, UTType definitions
+PassStoreAgent/    # PassStore Agent: rendezvous and SSH socket relay (holds no secrets)
+PassStoreTool/     # The passstore command, embedded in the app
+Packages/PassStoreKit/  # Code shared by the app, the agent and the command
 ```
 
 ## Contributing

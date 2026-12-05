@@ -43,6 +43,8 @@ public struct SessionBindingState: Hashable, Sendable {
     public private(set) var bindings: [Binding] = []
     /// Whether any `session-bind` arrived, accepted or not.
     public private(set) var bindAttempted = false
+    /// How many `session-bind` requests were refused on this connection.
+    public private(set) var refusedBindings = 0
     private var forwardingClaimed = false
 
     public init() {}
@@ -63,6 +65,12 @@ public struct SessionBindingState: Hashable, Sendable {
     /// the extension name). A structural error throws and the connection is to be closed;
     /// otherwise the result is the binding now in force for that session, or the refusal.
     public mutating func bind(_ contents: [UInt8]) throws(SSHWireError) -> Result<Binding, SessionBindRefusal> {
+        let result = try bindOnce(contents)
+        if case .failure = result { refusedBindings += 1 }
+        return result
+    }
+
+    private mutating func bindOnce(_ contents: [UInt8]) throws(SSHWireError) -> Result<Binding, SessionBindRefusal> {
         var reader = SSHWireReader(contents)
         let hostKeyBlob = Array(try reader.readString(maximumLength: AgentLimits.maximumKeyBlobLength))
         let sessionID = Array(try reader.readString(maximumLength: 64 * 1024))

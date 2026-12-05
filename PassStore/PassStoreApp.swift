@@ -1,4 +1,5 @@
 import AppKit
+import PassStoreAgentCore
 import SwiftUI
 
 @main
@@ -61,6 +62,10 @@ struct PassStoreApp: App {
             AppView(viewModel: viewModel)
                 .background(MainWindowIdentifierMarker().frame(width: 0, height: 0))
         }
+        // Opened by PassStore Agent for a terminal request: no window, the menu bar item only.
+        // Read through an observable: the agent's marker arrives with the opening Apple event,
+        // after this body was first evaluated (see `BackgroundLaunch`).
+        .defaultLaunchBehavior(BackgroundLaunch.shared.isRequested ? .suppressed : .automatic)
         .commands {
             PassStoreCommands(viewModel: viewModel)
         }
@@ -85,6 +90,13 @@ struct PassStoreApp: App {
 
 enum PassStoreScene {
     static let mainWindowID = "main"
+
+    /// Whether the command line asks for a background launch (`--background-request`, X4): no
+    /// main window; the approval panel still appears when a request needs it. PassStore Agent
+    /// marks its launches in the opening Apple event instead (`BackgroundLaunch`).
+    static func isBackgroundRequest(arguments: [String] = ProcessInfo.processInfo.arguments) -> Bool {
+        arguments.dropFirst().contains(PassStoreAgentNames.backgroundRequestArgument)
+    }
 }
 
 // MARK: - Menu bar extra

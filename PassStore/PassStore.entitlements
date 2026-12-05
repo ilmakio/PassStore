@@ -12,11 +12,13 @@
 	<!-- Persist user-selected .env file and project folder access across launches. -->
 	<key>com.apple.security.files.bookmarks.app-scope</key>
 	<true/>
-	<!-- Required for Sparkle to launch the InstallerLauncher XPC (sandboxed apps). -->
+	<!-- Sparkle's InstallerLauncher XPC (-spks, -spki), and PassStore Agent's service where
+	     the app registers its terminal-access endpoint (.agent.app; agent held to our team). -->
 	<key>com.apple.security.temporary-exception.mach-lookup.global-name</key>
 	<array>
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER)-spks</string>
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER)-spki</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).agent.app</string>
 	</array>
 	<key>com.apple.security.temporary-exception.shared-preference.read-write</key>
 	<array>

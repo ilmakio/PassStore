@@ -126,7 +126,9 @@ public struct SSHPublicKey: Hashable, Sendable {
         let modulus = BigUInt(bigEndian: n)
         let exponent = BigUInt(bigEndian: e)
         guard allowedBits.contains(modulus.bitWidth) else { throw .rsaKeySizeOutOfRange(bits: modulus.bitWidth) }
-        guard modulus.isOdd, exponent.isOdd, BigUInt.one < exponent, exponent < modulus else {
+        guard modulus.isOdd, exponent.isOdd, BigUInt.one < exponent, exponent < modulus,
+              exponent.bitWidth <= RSAKeySize.maximumExponentBits
+        else {
             throw .invalidPublicKey
         }
         type = .rsa
