@@ -74,6 +74,9 @@ enum VaultCryptoError: LocalizedError, Equatable {
     /// An upgrade to format 2 found a `vault.v2` already there: another Mac upgraded the vault
     /// first. Nothing was written over it, and the session locked.
     case vaultUpgradedElsewhere
+    /// The session saved the vault while it was being upgraded: the upgrade, which holds the
+    /// vault as it was before that save, stopped before writing anything.
+    case vaultChangedDuringUpgrade
 
     var errorDescription: String? {
         switch self {
@@ -147,6 +150,8 @@ enum VaultCryptoError: LocalizedError, Equatable {
             "The vault file in the folder is another vault, or a copy older than the one this Mac last opened. Nothing was changed. Save your changes as a backup, or lock."
         case .vaultUpgradedElsewhere:
             "This vault was upgraded to the PassStore 2 format on another Mac while it was open here, so nothing was written over it. Unlock it with its master password."
+        case .vaultChangedDuringUpgrade:
+            "The vault was saved while it was being upgraded, so the upgrade stopped before changing anything. Your changes are saved; try again."
         }
     }
 }
@@ -575,6 +580,13 @@ final class VaultMemoryStore {
         }
         load(snapshot)
         contentRevision &+= 1
+    }
+
+    /// A read-only session the owner chose to write after all (an older format 1 copy, §5.2): the
+    /// contents stay as loaded, and writes go to `persistHandler` from now on.
+    func allowWriting(persistHandler: @escaping () throws -> Void) {
+        access = .readWrite
+        self.persistHandler = persistHandler
     }
 
     func clear() {
@@ -1828,8 +1840,10 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
         try? removeExistingFiles(leftoverTemporaryFiles(olderThan: Self.staleTemporaryFileAge))
         // An upgrade that never reached its commit (§7.2 M2): a staged format 2 rollback copy
         // with no `vault.v2` to belong to. It opens only with that upgrade's discarded key.
+        // The name is shared by every Mac: a recent one may be another Mac's upgrade between its
+        // M2 and its commit, whose undo copy this would take away. Only an old one is abandoned.
         let pending = directoryURL.appendingPathComponent(VaultArtifacts.formatV2RollbackPending, isDirectory: false)
-        if fileSystem.linkStatus(at: formatV2URL) == nil, fileSystem.linkStatus(at: pending) != nil {
+        if fileSystem.linkStatus(at: formatV2URL) == nil, fileSystem.linkStatus(at: pending) != nil, isOlderThanStaleAge(pending) {
             try? removeExistingFiles([pending])
         }
         guard fileSystem.fileExists(at: rollbackPackageURL),
@@ -2158,30 +2172,161 @@ extension FileEncryptedVaultStore: FormatV2VaultSource {
         guard try folderClassifier().readPackageState() == expected else { throw VaultCryptoError.vaultChangedElsewhere }
         let savedAt = (try? readBoundedData(from: primaryPackageURL))
             .flatMap { try? JSONDecoder.vaultDecoder.decode(PrimaryPackage.self, from: $0) }?.metadata.updatedAt
-        // One second apart at most per name; a second set-aside within the same second waits for
-        // the next free name rather than writing over the first.
-        var stamp = date
-        var name = VaultSetAsidePackage.fileName(at: stamp)
-        while fileSystem.linkStatus(at: directoryURL.appendingPathComponent(name, isDirectory: false)) != nil {
-            stamp = stamp.addingTimeInterval(1)
-            name = VaultSetAsidePackage.fileName(at: stamp)
-        }
-        try fileSystem.renameExclusively(primaryPackageURL, to: directoryURL.appendingPathComponent(name, isDirectory: false))
-        _ = try? fileSystem.synchronizeDirectory(at: directoryURL, .full)
-        return VaultSetAsidePackage(fileName: name, savedAt: savedAt)
+        let names = try setAside([VaultArtifacts.package], at: date)
+        return VaultSetAsidePackage(fileNames: names, savedAt: savedAt)
     }
 
-    func removeFormatV1Leftovers(temporaryFiles: Bool) {
-        // Interrupted format 1 writes too (`.vault.package.<uuid>.tmp` can hold a whole package
-        // under the format 1 key), once old enough not to be another Mac's write in progress.
-        let leftovers = [metadataURL, envelopeURL, rollbackPackageURL, rollbackMetadataURL, rollbackEnvelopeURL]
-            .filter { fileSystem.linkStatus(at: $0) != nil }
-            + (temporaryFiles ? leftoverTemporaryFiles(olderThan: Self.staleTemporaryFileAge) : [])
-                .filter { !VaultArtifacts.isFormatV2TemporaryFile($0.lastPathComponent) }
-        guard !leftovers.isEmpty,
-              case .stub? = try? folderClassifier().readPackageState(),
-              synchronizeFormatV2Folder() else { return }
-        try? removeExistingFiles(leftovers)
+    /// Renames each format 1 file `bases` names to `<base>.1x-<stamp>`, one stamp for all of them,
+    /// exclusively: a set-aside copy is never written over. The stamp moves on a second at a time
+    /// until every name is free. Returns the names that were taken; throws only when none was.
+    private func setAside(_ bases: [String], at date: Date) throws -> [String] {
+        var stamp = date
+        func names(at stamp: Date) -> [String] { bases.map { VaultSetAsidePackage.fileName($0, at: stamp) } }
+        while names(at: stamp).contains(where: { fileSystem.linkStatus(at: directoryURL.appendingPathComponent($0, isDirectory: false)) != nil }) {
+            stamp = stamp.addingTimeInterval(1)
+        }
+        var moved: [String] = []
+        var failure: Error?
+        for (base, name) in zip(bases, names(at: stamp)) {
+            do {
+                try fileSystem.renameExclusively(
+                    directoryURL.appendingPathComponent(base, isDirectory: false),
+                    to: directoryURL.appendingPathComponent(name, isDirectory: false)
+                )
+                moved.append(name)
+            } catch {
+                failure = failure ?? error
+            }
+        }
+        _ = try? fileSystem.synchronizeDirectory(at: directoryURL, .full)
+        if moved.isEmpty, let failure { throw failure }
+        return moved
+    }
+
+    func settleFormatV1Leftovers(
+        openedWith header: VaultFormatV2.Header,
+        alsoKept: [VaultSetAsidePackage],
+        at date: Date
+    ) -> [VaultSetAsidePackage] {
+        guard case .stub? = try? folderClassifier().readPackageState(),
+              // What is kept cannot be read right now: nothing is judged until the next open.
+              let kept = try? keptFormatV1Packages(openedWith: header, alsoKept: alsoKept) else { return [] }
+        var movedAside: [VaultSetAsidePackage] = []
+        var removable: [URL] = []
+        let groups: [(bases: [String], belongs: (FormatV1Leftover) -> Bool)] = [
+            // The 1.1.1 mirror: the same contents as a kept package, and not newer than it.
+            ([VaultArtifacts.mirrorMetadata, VaultArtifacts.mirrorEnvelope], { leftover in
+                kept.contains { $0.envelope == leftover.envelope && leftover.metadata.writeCounter <= $0.metadata.writeCounter }
+            }),
+            // A rollback copy holds an earlier version, so its contents cannot match: it belongs
+            // when it is this vault's under the password of the upgrade, and not newer than B₁.
+            ([VaultArtifacts.rollbackPackage], { leftover in
+                kept.contains { $0.metadata.wrappedVaultKey == leftover.metadata.wrappedVaultKey && leftover.metadata.writeCounter <= $0.metadata.writeCounter }
+            }),
+            ([VaultArtifacts.rollbackMirrorMetadata, VaultArtifacts.rollbackMirrorEnvelope], { leftover in
+                kept.contains { $0.metadata.wrappedVaultKey == leftover.metadata.wrappedVaultKey && leftover.metadata.writeCounter <= $0.metadata.writeCounter }
+            }),
+        ]
+        for group in groups {
+            let urls = group.bases.map { directoryURL.appendingPathComponent($0, isDirectory: false) }
+            let present = zip(group.bases, urls).filter { fileSystem.linkStatus(at: $0.1) != nil }
+            guard !present.isEmpty else { continue }
+            // A file that cannot be read right now waits for the next open.
+            let leftover: FormatV1Leftover?
+            do {
+                leftover = try readFormatV1Leftover(group.bases)
+            } catch {
+                continue
+            }
+            if let leftover, !group.belongs(leftover) {
+                if let names = try? setAside(present.map(\.0), at: date) {
+                    movedAside.append(VaultSetAsidePackage(fileNames: names, savedAt: leftover.metadata.updatedAt))
+                }
+            } else {
+                // Kept elsewhere, or nothing PassStore 1.x can open (a half pair, or bytes that do
+                // not decode).
+                removable += present.map(\.1)
+            }
+        }
+        // Interrupted format 1 writes of the vault this one was upgraded from
+        // (`.vault.package.<uuid>.tmp` can hold a whole package under K₁), once old enough not to
+        // be another Mac's write in progress. Only for an upgraded vault: otherwise they are not
+        // this vault's to judge.
+        if header.migratedFrom != nil {
+            removable += leftoverTemporaryFiles(olderThan: Self.staleTemporaryFileAge)
+                .filter { VaultArtifacts.isFormatV1TemporaryFile($0.lastPathComponent) }
+        }
+        // Right only for the `vault.v2` just opened, which must be durable first.
+        if !removable.isEmpty, synchronizeFormatV2Folder() {
+            try? removeExistingFiles(removable)
+        }
+        return movedAside
+    }
+
+    /// A format 1 package, mirror pair or rollback copy, as far as the leftover check reads it.
+    private struct FormatV1Leftover {
+        let metadata: VaultMetadata
+        let envelope: VaultEnvelope
+    }
+
+    /// The packages whose contents stay in the folder: B₁, from the pre-v2 copy when its digest is
+    /// the one `header.migratedFrom` records (its counter capped at that record's), and the
+    /// packages set aside in this open. Throws when one of them is there and cannot be read.
+    private func keptFormatV1Packages(openedWith header: VaultFormatV2.Header, alsoKept: [VaultSetAsidePackage]) throws -> [FormatV1Leftover] {
+        var kept: [FormatV1Leftover] = []
+        if let migratedFrom = header.migratedFrom,
+           try fileSystem.entryStatus(at: preV2CopyURL) != nil,
+           case let bytes = try readBoundedData(from: preV2CopyURL),
+           VaultFormatV2.constantTimeEquals(Data(SHA256.hash(data: bytes)), migratedFrom.v1PackageDigest),
+           let package = try? JSONDecoder.vaultDecoder.decode(PrimaryPackage.self, from: bytes),
+           UInt64(max(0, package.metadata.writeCounter)) <= migratedFrom.v1WriteCounter {
+            kept.append(FormatV1Leftover(metadata: package.metadata, envelope: package.envelope))
+        }
+        for name in alsoKept.flatMap(\.fileNames) where name.hasPrefix(VaultArtifacts.setAsidePrefix) {
+            let bytes = try readBoundedData(from: directoryURL.appendingPathComponent(name, isDirectory: false))
+            if let package = try? JSONDecoder.vaultDecoder.decode(PrimaryPackage.self, from: bytes) {
+                kept.append(FormatV1Leftover(metadata: package.metadata, envelope: package.envelope))
+            }
+        }
+        return kept
+    }
+
+    /// Reads a leftover: a package (`vault.rollback`) or a metadata and envelope pair (the mirror,
+    /// the 1.2 beta rollback pair). Nil when it is not one 1.x can open: a half pair, or bytes that
+    /// do not decode. Throws when it cannot be read right now.
+    private func readFormatV1Leftover(_ bases: [String]) throws -> FormatV1Leftover? {
+        struct Package: Decodable {
+            let metadata: VaultMetadata
+            let envelope: VaultEnvelope
+        }
+        let urls = bases.map { directoryURL.appendingPathComponent($0, isDirectory: false) }
+        guard urls.allSatisfy({ fileSystem.linkStatus(at: $0) != nil }) else { return nil }
+        let data: [Data]
+        do {
+            data = try urls.map(readBoundedData(from:))
+        } catch VaultCryptoError.vaultContentsTooLarge {
+            return nil
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && Self.persistentReadErrors.contains(Int32(error.code)) {
+            return nil
+        }
+        if data.count == 1 {
+            guard let package = try? JSONDecoder.vaultDecoder.decode(Package.self, from: data[0]) else { return nil }
+            return FormatV1Leftover(metadata: package.metadata, envelope: package.envelope)
+        }
+        guard let metadata = try? JSONDecoder.vaultDecoder.decode(VaultMetadata.self, from: data[0]),
+              let envelope = try? JSONDecoder.vaultDecoder.decode(VaultEnvelope.self, from: data[1]) else { return nil }
+        return FormatV1Leftover(metadata: metadata, envelope: envelope)
+    }
+
+    /// `readData` failures that the same file gives every time: a directory, a symbolic link, a
+    /// FIFO or a device in place of a vault file. Anything else (`EIO`, `EACCES` on a network
+    /// volume, …) may pass.
+    nonisolated static let persistentReadErrors: Set<Int32> = [EISDIR, ELOOP, EFTYPE, ENOTDIR]
+
+    func pendingFormatV2RollbackIsUnder(_ header: VaultFormatV2.Header) -> Bool {
+        guard let data = try? fileSystem.readData(at: formatV2RollbackURL(pending: true), upToCount: VaultFolderClassifier.headerProbeLength),
+              let staged = VaultFolderClassifier.header(fromPrefix: data, kind: .rollback)?.preamble else { return false }
+        return Self.isUnderKey(of: header, staged)
     }
 }
 

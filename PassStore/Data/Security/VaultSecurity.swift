@@ -866,14 +866,15 @@ final class VaultSessionManager {
                 rewrapped = try await cryptoService.wrapVaultKeyOffMain(opened.vaultKey, password: password)
             }
             try requireCurrentSecurityOperation(operation, expectedState: .locked)
-            // Format 1 has no feature list, so it is always read-write.
+            // Format 1 has no feature list, so it is read-write, unless it is an older copy of a
+            // vault this Mac has opened in format 2 (§5.2).
             try applyUnlock(
                 metadata: metadata,
                 envelope: envelope,
                 vaultKey: opened.vaultKey,
                 snapshot: opened.snapshot,
                 rewrappedKey: rewrapped,
-                access: .readWrite
+                access: formatOneAccess(forKey: opened.vaultKey, requested: .readWrite)
             )
             await upgradeAfterPasswordUnlock(password: password, operation: operation)
             return lockState == .unlocked
@@ -926,7 +927,7 @@ final class VaultSessionManager {
                 vaultKey: vaultKey,
                 snapshot: snapshot,
                 rewrappedKey: rewrapped,
-                access: access
+                access: formatOneAccess(forKey: vaultKey, requested: access)
             )
             upgradeAfterPasswordUnlockSynchronously(password: password)
             return lockState == .unlocked
@@ -1079,8 +1080,10 @@ final class VaultSessionManager {
             }.value
             defer { Self.overwrite(&opened.0) }
             try requireCurrentSecurityOperation(operation, expectedState: .locked)
-            // Format 1 has no feature list, so it is always read-write.
-            let activationWarning = activate(snapshot: opened.1, key: opened.0, metadata: metadata, access: .readWrite)
+            // Format 1 has no feature list, so it is read-write, unless it is an older copy of a
+            // vault this Mac has opened in format 2 (§5.2).
+            let access = formatOneAccess(forKey: opened.0, requested: .readWrite)
+            let activationWarning = activate(snapshot: opened.1, key: opened.0, metadata: metadata, access: access)
             clearLockout()
             lastErrorMessage = activationWarning
             offerUpgradeAfterTouchIDUnlock()
@@ -2309,12 +2312,16 @@ extension VaultSessionManager {
         headerBytes: Data,
         package: VaultFolderPackageState?,
         withPassword: Bool,
-        parentEpoch: UInt32? = nil
+        parentEpoch: UInt32? = nil,
+        recordsVersion: Bool = true
     ) {
         let header = opened.header
         // Taken before the record moves to this version, which may be older than one seen here.
         let floor = generationFloor(for: header)
-        formatV2LocalState.recordAccepted(header, parentEpoch: parentEpoch)
+        // `recordsVersion` false: an upgrade whose `vault.v2` may not be durable yet. A record
+        // ahead of the folder would make the format 1 vault a power cut leaves look like an older
+        // copy put back; without one, the next open is trust on first use.
+        if recordsVersion { formatV2LocalState.recordAccepted(header, parentEpoch: parentEpoch) }
         // An unlock is the end of whatever rotation this Mac left unfinished (§4 R2).
         formatV2LocalState.endKeyChange(for: header.vaultID)
         let warning = withPassword ? syncFormatV2TouchID(opened) : nil
@@ -2344,16 +2351,20 @@ extension VaultSessionManager {
             // a newer vault instead of opening or creating one there. Best effort; the next unlock
             // tries again. Read again just before the write: it may have changed since the
             // inspection, which ran before Argon2id, or minutes before when the owner was asked.
-            var finishesUpgrade = false
-            if let package {
-                let settled = settleFormatV2Package(for: header, seen: package)
-                finishesUpgrade = settled.finishesUpgrade
-                if let setAside = settled.setAside { notices.append(setAside.notice) }
+            var setAside: [VaultSetAsidePackage] = []
+            if let package, let settled = settleFormatV2Package(for: header, seen: package) {
+                setAside.append(settled)
             }
             // What an interrupted rotation, write or upgrade left behind (§4 recovery, R7, M5).
             // Needs no key. The staged rollback copy is put in place before the format 1 one goes.
+            // Format 1 files that hold something not kept elsewhere are set aside, not removed (P4).
             formatV2Source?.tidyFormatV2Folder(openedWith: header)
-            formatV2Source?.removeFormatV1Leftovers(temporaryFiles: finishesUpgrade)
+            setAside += formatV2Source?.settleFormatV1Leftovers(openedWith: header, alsoKept: setAside, at: .now) ?? []
+            notices += setAside.map(\.notice)
+            // M6 for every Mac: the format 1 Touch ID item holds K₁, which opens the pre-v2 copy
+            // and whatever 1.x set aside. The Mac that upgraded removed its own; any other Mac
+            // that used Touch ID with format 1, or one that crashed before M6, removes it here.
+            if header.migratedFrom != nil, let failure = removeFormatV1TouchIDItem() { notices.append(failure) }
         }
         hasPreUpgradeCopy = formatV2Source?.hasPreV2Copy() ?? false
         lastErrorMessage = notices.isEmpty ? nil : notices.joined(separator: " ")
@@ -3444,14 +3455,17 @@ extension VaultSessionManager {
 
     /// "Not Now". P6 is asked once per vault on this Mac; the upgrade stays in Settings › Data.
     func declineFormatUpgrade() {
+        guard formatUpgradeOffer != .olderCopy else { return }
         if formatUpgradeOffer == .askOnce, let key = activeVaultKey, let vaultID = try? VaultFormatV2.vaultID(fromV1Key: key) {
             formatV2LocalState.declineUpgrade(vaultID: vaultID)
         }
         formatUpgradeOffer = nil
     }
 
-    /// Settings › Data: removes `vault.package.pre-v2`. It is the only file that opens with the
-    /// format 1 key, and the last way back to PassStore 1.x short of a backup export.
+    /// Settings › Data: removes `vault.package.pre-v2`, the copy of the vault from before the
+    /// upgrade, which opens with the format 1 key and the password of that time, and the last way
+    /// back to PassStore 1.x short of a backup export. Files PassStore 1.x wrote after the upgrade
+    /// and that were set aside (`*.1x-<stamp>`) are not touched: they are not this vault's copy.
     func removePreUpgradeCopy() throws {
         guard formatV2Session?.vault != nil, let source = formatV2Source else { throw VaultCryptoError.vaultLocked }
         try requireWritableSession()
@@ -3462,13 +3476,15 @@ extension VaultSessionManager {
     // MARK: At unlock (§7.1)
 
     private func upgradePolicyAfterUnlock() -> VaultFormatUpgradePolicy {
+        // §5.2: this Mac has opened this vault in format 2, and finds it in format 1 now. It opened
+        // read-only; the owner decides (`useOlderFormatCopy`, or lock).
+        if access == .olderFormatCopy {
+            formatUpgradeOffer = .olderCopy
+            return .none
+        }
         guard canUpgradeVaultFormat, let key = activeVaultKey, let metadata, let source = formatV2Source,
               let vaultID = try? VaultFormatV2.vaultID(fromV1Key: key) else { return .none }
         let seenBefore = formatV2LocalState.seenRecord(for: vaultID) != nil
-        if seenBefore {
-            // §5.2: this Mac has opened this vault in format 2, and finds it in format 1 now.
-            lastErrorMessage = "This Mac has already opened this vault in the PassStore 2 format, and the folder now holds an older-format copy. A sync service or a restored backup can put an older copy back — so can someone with access to the folder. It was not upgraded."
-        }
         return VaultFormatUpgradePolicy.decide(
             writesFormatV2: true,
             canWrite: true,
@@ -3547,7 +3563,7 @@ extension VaultSessionManager {
     /// After a Touch ID unlock of a format 1 vault: the upgrade needs the master password.
     private func offerUpgradeAfterTouchIDUnlock() {
         switch upgradePolicyAfterUnlock() {
-        case .none: formatUpgradeOffer = nil
+        case .none: break
         case .ask: formatUpgradeOffer = .askOnce
         case .automatic: formatUpgradeOffer = .needsPassword
         }
@@ -3585,13 +3601,20 @@ extension VaultSessionManager {
         }
         // The undo copy of the last import. One that cannot be read right now (an I/O error)
         // stops the upgrade before anything is written, rather than costing the owner that undo;
-        // one that does not decode cannot be carried, and the owner is told it is gone.
+        // one that does not decode, or that no read will ever return (too large, a directory or
+        // a symbolic link in its place), cannot be carried, and the owner is told it is gone.
+        // Stopping for those would stop every upgrade for good.
         var rollback: RollbackCopy?
         var rollbackIsDamaged = false
         do {
             rollback = try vaultStore.loadRollbackCopy()
         } catch VaultCryptoError.metadataMissing {
         } catch is DecodingError {
+            rollbackIsDamaged = true
+        } catch VaultCryptoError.vaultContentsTooLarge {
+            rollbackIsDamaged = true
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain
+            && FileEncryptedVaultStore.persistentReadErrors.contains(Int32(error.code)) {
             rollbackIsDamaged = true
         }
         return VaultFormatV2PreparedMigration.Source(
@@ -3614,14 +3637,26 @@ extension VaultSessionManager {
             prepared.wipe()
             throw VaultCryptoError.vaultLocked
         }
+        let header = prepared.sealed.header
+        var wrotePreV2 = false
         do {
+            // A save this session made while Argon2id ran is newer than F₂, which holds the vault
+            // as it was at M0: out with what is still owed, then compare.
+            flushPendingWrites()
             // Still B₁, read again just before the first write: Argon2id ran for a while.
             let package = try source.readFormatV1PackageBytes()
             guard prepared.basePackage == .absent ? package == nil : package == prepared.v1Package else {
+                // This session's own save: not a change elsewhere. F₂ is behind it, so the upgrade
+                // stops; the next unlock (or "Upgrade…") starts again from the saved vault.
+                if let base = header.migratedFrom?.v1WriteCounter, UInt64(max(0, loadedWriteCounter)) != base,
+                   let package, Self.formatOneWriteCounter(of: package) == loadedWriteCounter {
+                    throw VaultCryptoError.vaultChangedDuringUpgrade
+                }
                 foreignChange = .changedElsewhere
                 throw VaultCryptoError.vaultChangedElsewhere
             }
             try source.writePreV2Copy(prepared.v1Package)                                   // M1
+            wrotePreV2 = true
             if let rollback = prepared.rollback {
                 try source.writeFormatV2Rollback(rollback.bytes, pending: true)             // M2
             }
@@ -3636,24 +3671,42 @@ extension VaultSessionManager {
             lastErrorMessage = VaultFileSystemError.replacedDuringRename(name).localizedDescription
             throw VaultFileSystemError.replacedDuringRename(name)
         } catch {
-            if prepared.rollback != nil { try? source.removeFormatV2Rollback(pending: true) }
-            prepared.wipe()
+            // The staged name is shared by every Mac: only this upgrade's own copy is removed.
+            // One under another key is another Mac's upgrade, perhaps the one that landed first.
+            if prepared.rollback != nil, source.pendingFormatV2RollbackIsUnder(header) {
+                try? source.removeFormatV2Rollback(pending: true)
+            }
             if case VaultFileSystemError.destinationExists = error {
                 // Another Mac upgraded first. Its `vault.v2` is the vault now, and opens with the
-                // password it was upgraded under.
+                // password it was upgraded under; its pre-v2 copy is the same B₁, and stays.
+                prepared.wipe()
                 memoryStore.discardPendingPersist()
                 lock()
                 lastErrorMessage = VaultCryptoError.vaultUpgradedElsewhere.localizedDescription
                 throw VaultCryptoError.vaultUpgradedElsewhere
             }
+            // Nothing committed: the vault stays format 1, and a pre-v2 copy would only be one
+            // more file that opens with the password of today, kept after it is changed. Removed
+            // while the folder is still exactly what this attempt was based on.
+            if wrotePreV2, Self.isStillBase(of: prepared, in: source) { try? source.removePreV2Copy() }
+            prepared.wipe()
             throw error
         }
-        // Committed. M5's first half once the commit is durable, as a rotation's R5: the staged
-        // copy is put in place now, so nothing later depends on reading it again.
-        if prepared.rollback != nil, source.synchronizeFormatV2Folder() {
-            try? source.promotePendingFormatV2Rollback()
+        // Committed. Nothing below can undo it; what does not happen now, the next unlock does.
+        // The folder is flushed once: the staged copy is put in place, and this Mac's record
+        // written, only once `vault.v2` is durable (as a rotation's R5).
+        let durable = source.synchronizeFormatV2Folder()
+        if let rollback = prepared.rollback, durable {
+            if source.pendingFormatV2RollbackIsUnder(header) {
+                try? source.promotePendingFormatV2Rollback()
+            } else {
+                // Another Mac's upgrade staged its copy under the same name since M2. This one
+                // still has R₂ in memory, under the key just committed.
+                try? source.writeFormatV2Rollback(rollback.bytes, pending: false)
+            }
         }
-        // The format 1 key goes, and with it the Touch ID item that holds it (M6).
+        // The format 1 key goes, and with it the Touch ID item that holds it (M6; retried and
+        // reported by `activateFormatV2`).
         try? keyStore.deleteVaultKey()
         if activeVaultKey != nil { Self.overwrite(&activeVaultKey!) }
         activeVaultKey = nil
@@ -3662,7 +3715,7 @@ extension VaultSessionManager {
         formatUpgradeOffer = nil
         let opened = VaultFormatV2Reader.Opened(
             snapshot: prepared.snapshot,
-            header: prepared.sealed.header,
+            header: header,
             key: prepared.vault.key,
             slotState: .proven(prepared.vault),
             access: .readWrite
@@ -3673,11 +3726,28 @@ extension VaultSessionManager {
             opened,
             headerBytes: PreparedFormatV2Write.headerBytes(of: prepared.sealed),
             package: prepared.basePackage,
-            withPassword: true
+            withPassword: true,
+            recordsVersion: durable
         )
         if prepared.dropsRollback {
             let notice = "The copy saved before your last import could not be carried over to the new format, so it was removed. Undoing that import is no longer possible."
             lastErrorMessage = [lastErrorMessage, notice].compactMap { $0 }.joined(separator: " ")
+        }
+    }
+
+    /// The write counter of a format 1 package, or nil when it does not decode.
+    private static func formatOneWriteCounter(of package: Data) -> Int? {
+        (try? JSONDecoder.vaultDecoder.decode(FormatV1PackageMetadata.self, from: package))?.metadata.writeCounter
+    }
+
+    /// The folder still holds exactly what `prepared` was based on, and no `vault.v2`.
+    private static func isStillBase(of prepared: VaultFormatV2PreparedMigration, in source: FormatV2VaultSource) -> Bool {
+        do {
+            guard try source.readFormatV2Header() == nil else { return false }
+            let package = try source.readFormatV1PackageBytes()
+            return prepared.basePackage == .absent ? package == nil : package == prepared.v1Package
+        } catch {
+            return false
         }
     }
 
@@ -3689,22 +3759,68 @@ extension VaultSessionManager {
     private func settleFormatV2Package(
         for header: VaultFormatV2.Header,
         seen: VaultFolderPackageState
-    ) -> (setAside: VaultSetAsidePackage?, finishesUpgrade: Bool) {
+    ) -> VaultSetAsidePackage? {
         guard let source = formatV2Source, let current = try? source.folderClassifier().readPackageState(),
-              current == seen else { return (nil, false) }
+              current == seen else { return nil }
         switch current.resolve(against: header) {
         case .none:
-            return (nil, false)
+            return nil
         case .rewriteStub:
             try? writeFormatV2Stub(vaultID: header.vaultID, replacing: current)
-            return (nil, false)
+            return nil
         case .finishMigration:
+            // B₁ is replaced only once `vault.v2` is durable: a power cut must not leave the stub
+            // and lose the file it points to. A volume that cannot flush a folder goes ahead (as
+            // `writeDurably` does there); a flush that failed waits for the next unlock.
+            guard source.synchronizeFormatV2Folder() else { return nil }
             try? writeFormatV2Stub(vaultID: header.vaultID, replacing: current)
-            return (nil, true)
+            return nil
         case .setAsideForeignPackage:
-            guard let setAside = try? source.setAsideFormatV1Package(expected: current, at: .now) else { return (nil, false) }
+            guard let setAside = try? source.setAsideFormatV1Package(expected: current, at: .now) else { return nil }
             try? writeFormatV2Stub(vaultID: header.vaultID, replacing: .absent)
-            return (setAside, false)
+            return setAside
+        }
+    }
+
+    /// The access of a format 1 session: `requested`, unless this Mac has already opened this
+    /// vault in format 2 (its record, by the vaultID the upgrade derives from K₁). The format 1
+    /// file is then an older copy put back (§5.2), and opens read-only until the owner chooses it.
+    /// Only while writing format 2 is on: without it, format 1 behaves exactly as before.
+    private func formatOneAccess(forKey key: Data, requested: VaultSessionAccess) -> VaultSessionAccess {
+        guard requested == .readWrite, settings.writesVaultFormatV2, formatV2Source != nil,
+              let vaultID = try? VaultFormatV2.vaultID(fromV1Key: key),
+              formatV2LocalState.seenRecord(for: vaultID) != nil else { return requested }
+        return .olderFormatCopy
+    }
+
+    /// P3 for a format 1 copy, "Use This Version": the copy becomes the vault this Mac uses. The
+    /// record of the format 2 vault, and its Touch ID item, are forgotten, so the next unlock
+    /// treats the copy as any format 1 vault (and may upgrade it).
+    func useOlderFormatCopy() {
+        guard formatUpgradeOffer == .olderCopy, access == .olderFormatCopy, let key = activeVaultKey else { return }
+        if let vaultID = try? VaultFormatV2.vaultID(fromV1Key: key) {
+            formatV2LocalState.forget(vaultID: vaultID)
+            try? formatV2Keys?.deleteFormatV2Key(vaultID: vaultID)
+        }
+        access = .readWrite
+        memoryStore.allowWriting { [weak self] in
+            try self?.saveCurrentVault()
+        }
+        formatUpgradeOffer = nil
+    }
+
+    /// Removes the format 1 Touch ID item, trying twice. A message when it stays.
+    private func removeFormatV1TouchIDItem() -> String? {
+        do {
+            try keyStore.deleteVaultKey()
+            return nil
+        } catch {
+            do {
+                try keyStore.deleteVaultKey()
+                return nil
+            } catch {
+                return "The Touch ID item of this vault's older format could not be removed (\(error.localizedDescription)). It holds the key that opens the copy from before the upgrade. PassStore tries again at every unlock; you can also delete the PassStore item in Keychain Access."
+            }
         }
     }
 }

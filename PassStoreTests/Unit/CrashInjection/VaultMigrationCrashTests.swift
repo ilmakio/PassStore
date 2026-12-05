@@ -100,9 +100,11 @@ struct VaultMigrationCrashTests {
             }
         } verify: { outcome in
             let label = outcome.description
+            // The record of the upgrade is written only once `vault.v2` is durable (PR 53 review
+            // F2), so not even failed folder flushes leave it ahead of the folder.
             Self.check(
                 SimulatedVaultFileSystem(outcome.restarted.snapshot), label,
-                recordMayBeAhead: outcome.mode == .directoryFlushFailure,
+                recordMayBeAhead: false,
                 inheriting: live, suites: suites
             )
             // A second crash, during the recovery of an upgrade that committed and did not finish.

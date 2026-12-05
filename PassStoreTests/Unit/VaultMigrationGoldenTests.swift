@@ -121,7 +121,13 @@ struct VaultMigrationGoldenTests {
         }
         let titles = ["Staging database", "Payments API key"]
         fixtures.append(Fixture(name: "package-with-mirror", about: "vault.package and the 1.1.1 mirror, as every format 1 save writes them", titles: titles, files: dump(plain)))
-        fixtures.append(Fixture(name: "package-only", about: "vault.package alone", titles: titles, files: dump(plain, dropping: ["vault.meta", "vault.enc"])))
+        // Written by 1.4.0's own save (`V140Reference.save`: its encoding of the package), with the
+        // mirror that save adds best effort taken away again.
+        let written140 = SimulatedVaultFileSystem()
+        try written140.createDirectory(at: F.folder, permissions: 0o700)
+        let source = F.reference(plain)
+        try F.reference(written140).save(metadata: try source.loadMetadata(), envelope: try source.loadEnvelope())
+        fixtures.append(Fixture(name: "package-only", about: "vault.package alone, as PassStore 1.4.0's save encodes it", titles: titles, files: dump(written140, dropping: ["vault.meta", "vault.enc"])))
         fixtures.append(Fixture(name: "mirror-only-1.1.1", about: "only vault.meta and vault.enc, as PassStore 1.1.1 wrote", titles: titles, files: dump(plain, dropping: ["vault.package"])))
 
         let withRollback = try vault { app in

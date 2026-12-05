@@ -187,11 +187,15 @@ nonisolated enum VaultFormatUpgradeOffer: Equatable, Sendable {
     /// The vault would have been upgraded by itself, but Touch ID unlocked it: the upgrade needs
     /// the master password for its new password slot.
     case needsPassword
+    /// Not an upgrade: P3 for a format 1 copy of a vault this Mac has already opened in format 2
+    /// (§5.2). It opened read-only; "Lock" (the default) or "Use This Version".
+    case olderCopy
 
     var title: String {
         switch self {
         case .askOnce: "Upgrade This Vault to the PassStore 2 Format?"
         case .needsPassword: "Finish Upgrading This Vault"
+        case .olderCopy: "This Vault Is Older Than the One This Mac Last Opened"
         }
     }
 
@@ -201,26 +205,50 @@ nonisolated enum VaultFormatUpgradeOffer: Equatable, Sendable {
             "It detects older copies being put back and keeps data that older versions would throw away. After upgrading, PassStore 1.x on your other Macs will not open this vault until they are updated."
         case .needsPassword:
             "Enter your master password to upgrade this vault to the PassStore 2 format. It then detects older copies being put back and keeps data that older versions would throw away."
+        case .olderCopy:
+            "This Mac has already opened this vault in the PassStore 2 format, and the folder now holds an older-format copy. A sync service or a restored backup can put an older copy back — so can someone with access to the folder. It is open read-only. Use this version only if you put it back yourself."
         }
     }
 }
 
-/// A format 1 package that PassStore 1.x wrote beside an upgraded vault, moved aside (P4).
+/// Format 1 files that PassStore 1.x wrote beside an upgraded vault, moved aside (P4): a package,
+/// a 1.1.1 mirror pair, or a rollback copy.
 nonisolated struct VaultSetAsidePackage: Equatable, Sendable {
-    /// `vault.package.1x-<UTC yyyyMMdd-HHmmss>`.
-    let fileName: String
+    /// `vault.package.1x-<UTC yyyyMMdd-HHmmss>`, or the mirror pair `vault.meta.1x-…` and
+    /// `vault.enc.1x-…`, or `vault.rollback.1x-…`.
+    let fileNames: [String]
     /// When 1.x saved it, from its unauthenticated metadata; nil when that does not decode.
     let savedAt: Date?
+
+    init(fileName: String, savedAt: Date?) {
+        self.init(fileNames: [fileName], savedAt: savedAt)
+    }
+
+    init(fileNames: [String], savedAt: Date?) {
+        self.fileNames = fileNames
+        self.savedAt = savedAt
+    }
+
+    /// The first (for a package, the only) name.
+    var fileName: String { fileNames.first ?? "" }
 
     /// P4, as the owner reads it after the unlock.
     var notice: String {
         let when = savedAt.map { " on \(Self.formatter.string(from: $0))" } ?? ""
-        return "PassStore 1.x on another Mac saved changes to this vault's old-format file\(when). They are not in your vault. The file was kept in the vault's folder as \(fileName)."
+        let kept = fileNames.count == 1
+            ? "The file was kept in the vault's folder as \(fileName)."
+            : "The files were kept in the vault's folder as \(fileNames.dropLast().joined(separator: ", ")) and \(fileNames.last ?? "")."
+        return "PassStore 1.x on another Mac saved changes to this vault's old-format file\(when). They are not in your vault. \(kept)"
     }
 
     /// The name for a package set aside at `date`.
     static func fileName(at date: Date) -> String {
-        VaultArtifacts.setAsidePrefix + stampFormatter.string(from: date)
+        fileName(VaultArtifacts.package, at: date)
+    }
+
+    /// The name for the format 1 file `base` set aside at `date`: `<base>.1x-<stamp>`.
+    static func fileName(_ base: String, at date: Date) -> String {
+        base + VaultArtifacts.setAsideInfix + stampFormatter.string(from: date)
     }
 
     private static let stampFormatter: DateFormatter = {

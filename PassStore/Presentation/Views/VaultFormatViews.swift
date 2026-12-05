@@ -75,7 +75,8 @@ struct UpgradeVaultFormatSheet: View {
 }
 
 /// P6, and the password prompt after a Touch ID unlock (design §7.1), over the main window.
-/// "Not Now" keeps the vault in format 1; P6 is then not asked again on this Mac.
+/// "Not Now" keeps the vault in format 1; P6 is then not asked again on this Mac. Also P3 for a
+/// format 1 copy of a vault this Mac already opened in format 2 (§5.2): "Lock" or "Use This Version".
 struct VaultFormatUpgradePrompts: ViewModifier {
     @Bindable var sessionManager: VaultSessionManager
     @State private var isEnteringPassword = false
@@ -86,9 +87,14 @@ struct VaultFormatUpgradePrompts: ViewModifier {
                 sessionManager.formatUpgradeOffer?.title ?? "",
                 isPresented: isOffering,
                 presenting: sessionManager.formatUpgradeOffer
-            ) { _ in
-                Button("Upgrade…") { isEnteringPassword = true }
-                Button("Not Now", role: .cancel) { sessionManager.declineFormatUpgrade() }
+            ) { offer in
+                if offer == .olderCopy {
+                    Button("Use This Version") { sessionManager.useOlderFormatCopy() }
+                    Button("Lock", role: .cancel) { sessionManager.lock() }
+                } else {
+                    Button("Upgrade…") { isEnteringPassword = true }
+                    Button("Not Now", role: .cancel) { sessionManager.declineFormatUpgrade() }
+                }
             } message: { offer in
                 Text(offer.message)
             }
@@ -106,7 +112,7 @@ struct VaultFormatUpgradePrompts: ViewModifier {
 
     /// The sheet was cancelled: the same as "Not Now".
     private func notNowIfStillOffered() {
-        if sessionManager.formatUpgradeOffer != nil { sessionManager.declineFormatUpgrade() }
+        if let offer = sessionManager.formatUpgradeOffer, offer != .olderCopy { sessionManager.declineFormatUpgrade() }
     }
 }
 
@@ -135,7 +141,7 @@ struct VaultFormatSettingsSection: View {
                 Button("Delete Copy", role: .destructive, action: removePreUpgradeCopy)
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("It is the last copy of this vault that PassStore 1.x opens. To use the vault with PassStore 1.x afterwards, you need a backup.")
+                Text("It is the last copy of this vault from before the upgrade that PassStore 1.x opens. To use the vault with PassStore 1.x afterwards, you need a backup. Files PassStore 1.x saved after the upgrade, kept as *.1x-<date>, stay in the folder.")
             }
         }
     }
@@ -160,7 +166,7 @@ struct VaultFormatSettingsSection: View {
         VStack(alignment: .leading, spacing: VaultSpacing.s) {
             VaultNote(text: "Vault format 2. PassStore 1.x does not open this vault.")
             if sessionManager.hasPreUpgradeCopy {
-                VaultNote(text: "A copy from before the upgrade is kept in the vault's folder (vault.package.pre-v2). It opens with the master password you had then, and goes when you next change it.")
+                VaultNote(text: "A copy from before the upgrade is kept in the vault's folder (vault.package.pre-v2). It opens with the master password you had then, and goes when you next change it. Files PassStore 1.x saved after the upgrade are kept apart, as *.1x-<date>, and are not removed.")
                 Button("Delete Copy from Before the Upgrade…") { isConfirmingRemoval = true }
                     .buttonStyle(VaultButtonStyle(.secondary))
                     .controlSize(.small)

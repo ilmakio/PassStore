@@ -228,8 +228,19 @@ nonisolated final class InMemoryVaultKeyStore: VaultKeyStore, VaultFormatV2KeySt
         return key
     }
 
+    /// Test hook: how many of the next `deleteVaultKey` calls fail, as a Keychain that refuses can.
+    var failingVaultKeyDeletions: Int {
+        get { lock.withLock { vaultKeyDeletionFailures } }
+        set { lock.withLock { vaultKeyDeletionFailures = newValue } }
+    }
+    private var vaultKeyDeletionFailures = 0
+
     func deleteVaultKey() throws {
-        lock.withLock {
+        try lock.withLock {
+            if vaultKeyDeletionFailures > 0 {
+                vaultKeyDeletionFailures -= 1
+                throw VaultKeyStoreError.unexpectedStatus(errSecInteractionNotAllowed)
+            }
             if key != nil {
                 key!.withUnsafeMutableBytes { buffer in
                     guard let base = buffer.baseAddress else { return }
