@@ -32,29 +32,150 @@ struct VaultFormatV2RotationCrashTests {
     fileprivate static let biometricsKey = "settings.biometricsEnabled"
     private static let raisedKDF = V2.KDFParameters(opsLimit: 2, memoryKiB: 16)
 
-    /// Preference suites of one test, reused across runs. The restarted app inherits the disturbed
-    /// process's record, Touch ID flags and key change journal.
+    /// Fresh preferences for each app a test builds, kept in memory (`InMemoryUserDefaults`). The
+    /// restarted app inherits the disturbed process's record, Touch ID flags and key change journal.
     private final class Suites {
-        let scope = UUID().uuidString
-        private(set) var names: Set<String> = []
+        /// What a restarted app inherits: all that `fresh(_:from:)` copies.
+        static let inherited = [
+            VaultFormatV2LocalState.seenKey, VaultFormatV2LocalState.touchIDKey, VaultFormatV2LocalState.keyChangeKey,
+            VaultFormatV2RotationCrashTests.biometricsKey,
+        ]
 
         func fresh(_ role: String, from source: UserDefaults? = nil) -> UserDefaults {
-            let name = "VaultFormatV2RotationCrashTests-\(scope)-\(role)"
-            names.insert(name)
-            let defaults = UserDefaults(suiteName: name)!
-            defaults.removePersistentDomain(forName: name)
+            let defaults = InMemoryUserDefaults()
             defaults.set(true, forKey: AppSettingsStore.vaultFormatV2Key)
-            for key in [
-                VaultFormatV2LocalState.seenKey, VaultFormatV2LocalState.touchIDKey, VaultFormatV2LocalState.keyChangeKey,
-                VaultFormatV2RotationCrashTests.biometricsKey,
-            ] {
+            for key in Self.inherited {
                 if let value = source?.object(forKey: key) { defaults.set(value, forKey: key) }
             }
             return defaults
         }
+    }
 
-        func removeAll() {
-            for name in names { UserDefaults(suiteName: name)?.removePersistentDomain(forName: name) }
+    /// Which logical write of a crash matrix produced each file, temporary file name, stored
+    /// preference and Touch ID key, so that `RestartedState` can compare states by what was
+    /// written rather than by the random bytes it was written with.
+    ///
+    /// Every run of an operation from one state takes the same steps until it is disturbed: the
+    /// harness checks that (`CrashMatrix`). Up to the first call that throws a disturbance, each
+    /// run so writes the same things in the same order, differing only in the random values drawn
+    /// (keys, salts, nonces, temporary file names) and the clock. A value is named here after its
+    /// context (the matrix, or the state a recovery matrix runs from), its channel and its place
+    /// in that order; after a disturbance threw, the disturbance is part of the name. Two
+    /// restarted states that agree on these names were left by the same writes. The same bytes
+    /// written under two names are compared as bytes.
+    private final class Provenance {
+        private enum Entry: Equatable {
+            case token(String)
+            case ambiguous
+        }
+
+        private var values: [Data: Entry] = [:]
+        private var paths: [String: Entry] = [:]
+        private var contexts: [RestartedState: Int] = [:]
+
+        /// A name for the context of a recovery matrix from `state`.
+        func context(from state: RestartedState) -> String {
+            if let index = contexts[state] { return "recovery\(index)" }
+            contexts[state] = contexts.count
+            return "recovery\(contexts.count - 1)"
+        }
+
+        private static func register<Key: Hashable>(_ key: Key, as token: String, in entries: inout [Key: Entry]) {
+            if let entry = entries[key], entry != .token(token) {
+                entries[key] = .ambiguous
+            } else {
+                entries[key] = .token(token)
+            }
+        }
+
+        /// From now on, what `fileSystem`, `defaults` and `keys` store is registered as written in
+        /// `context`.
+        func follow(
+            _ fileSystem: SimulatedVaultFileSystem,
+            defaults: UserDefaults,
+            keys: FlakyFormatV2KeyStore?,
+            context: String
+        ) {
+            var counts: [String: Int] = [:]
+            let name: (String) -> String = { [weak fileSystem] channel in
+                counts[channel, default: 0] += 1
+                guard let fileSystem else { return "" }
+                let token = "\(context)/\(channel)\(counts[channel]!)@\(fileSystem.steps.count)"
+                return fileSystem.fault.map { "\(token) after \($0)" } ?? token
+            }
+            fileSystem.didCreateFile = { [unowned self] _, path in Self.register(path, as: name("file"), in: &paths) }
+            fileSystem.didWrite = { [unowned self] _, _, contents in Self.register(contents, as: name("write"), in: &values) }
+            (defaults as! InMemoryUserDefaults).didSet = { [unowned self] _, encoded in
+                Self.register(encoded, as: name("setting"), in: &values)
+            }
+            keys?.didSave = { [unowned self] key in Self.register(key, as: name("key"), in: &values) }
+        }
+
+        func canonical(_ value: Data) -> Data {
+            guard case let .token(token) = values[value] else { return value }
+            return Data("<\(token)>".utf8)
+        }
+
+        func canonical(path: String) -> String {
+            guard case let .token(token) = paths[path] else { return path }
+            return (path as NSString).deletingLastPathComponent + "/<\(token)>"
+        }
+
+        func isWritten(_ value: Data) -> Bool {
+            if case .token = values[value] { return true }
+            return false
+        }
+    }
+
+    /// Everything a check of a restarted folder (and a recovery matrix from it) depends on besides
+    /// the constants of its matrix: the folder, with what is not yet durable and which files are
+    /// past the housekeeping age now, how the disturbance is judged, the preferences the
+    /// restarted app inherits, and the Touch ID items, each written value by the write that
+    /// produced it (`Provenance`). Crashes at different steps often leave the same state (every
+    /// read between two writes, for one), and checking it again under the same conditions proves
+    /// nothing new, so each is checked, and recovered from, once.
+    private struct RestartedState: Hashable {
+        let volume: SimulatedVaultFileSystem.Snapshot
+        let flushesFailed: Bool
+        let crashed: Bool
+        let recordMayBeAhead: Bool
+        let inherited: [String: Data]
+        let keychain: [Data: Data]?
+
+        init(
+            _ fileSystem: SimulatedVaultFileSystem,
+            mode: CrashMatrix.Mode?,
+            crashed: Bool,
+            recordMayBeAhead: Bool,
+            inheriting defaults: UserDefaults,
+            keys: FlakyFormatV2KeyStore?,
+            provenance: Provenance
+        ) {
+            // The store only asks of a file date whether it is past the housekeeping age.
+            let now = Date()
+            volume = fileSystem.snapshot.mapped(
+                dates: { now.timeIntervalSince($0) >= FileEncryptedVaultStore.staleTemporaryFileAge ? .distantPast : .distantFuture },
+                contents: provenance.canonical,
+                paths: provenance.canonical(path:)
+            )
+            // `reopen` and the recovery runs only tell this mode from the others.
+            flushesFailed = mode == .directoryFlushFailure
+            self.crashed = crashed
+            self.recordMayBeAhead = recordMayBeAhead
+            var inherited = (defaults as! InMemoryUserDefaults).encodedValues(for: Suites.inherited)
+            // The seen record's `acceptedAt` is only read to tell which vault was accepted least
+            // recently: of one that was not written in this matrix, keep only that order.
+            if let data = inherited[VaultFormatV2LocalState.seenKey], !provenance.isWritten(data),
+               let stored = defaults.data(forKey: VaultFormatV2LocalState.seenKey),
+               var records = try? JSONSerialization.jsonObject(with: stored) as? [String: [String: Any]] {
+                let dates = Set(records.values.compactMap { $0["acceptedAt"] as? Double }).sorted()
+                for (vault, record) in records {
+                    records[vault]?["acceptedAt"] = (record["acceptedAt"] as? Double).flatMap(dates.firstIndex(of:))
+                }
+                inherited[VaultFormatV2LocalState.seenKey] = try? JSONSerialization.data(withJSONObject: records, options: .sortedKeys)
+            }
+            self.inherited = inherited.mapValues(provenance.canonical)
+            keychain = keys?.storedItems.mapValues(provenance.canonical)
         }
     }
 
@@ -244,6 +365,12 @@ struct VaultFormatV2RotationCrashTests {
         expectNothingRetired(in: later, passwords: passwords, strict: true, "\(label), later")
     }
 
+    /// Whether the folder holds a file whose date the store looks at: a temporary file, or a
+    /// staged rollback copy.
+    private static func fileDatesMatter(in fileSystem: SimulatedVaultFileSystem) -> Bool {
+        fileSystem.files(in: folder).keys.contains { VaultArtifacts.isTemporaryFile($0) || $0 == "vault.v2.rollback.pending" }
+    }
+
     /// What recovery at the next unlock has to deal with.
     private static func needsRecovery(_ fileSystem: SimulatedVaultFileSystem) -> Bool {
         let names = fileSystem.files(in: folder).keys
@@ -271,11 +398,14 @@ struct VaultFormatV2RotationCrashTests {
 
     private func runRotationMatrix(changesPassword: Bool, touchID: Bool = false) async throws {
         let suites = Suites()
-        defer { suites.removeAll() }
         let setupKeys = touchID ? FlakyFormatV2KeyStore() : nil
         let (initial, setupDefaults, initialKeyID) = try Self.vaultAfterAnImport(in: suites, keys: setupKeys)
         if let setupKeys { #expect(setupKeys.itemCount == 1) }
         let passwords = [Self.oldPassword, changesPassword ? Self.newPassword : Self.oldPassword, Self.chosenPassword]
+        let provenance = Provenance()
+        /// States already checked, and those a recovery matrix already ran from (`RestartedState`).
+        var checked: Set<RestartedState> = []
+        var recovered: Set<RestartedState> = []
 
         /// One folder after a disturbance: checks it, and returns it ready for a recovery run.
         func check(
@@ -287,6 +417,11 @@ struct VaultFormatV2RotationCrashTests {
             inheriting live: UserDefaults,
             keys: FlakyFormatV2KeyStore?
         ) async {
+            let state = RestartedState(
+                restarted, mode: mode, crashed: crashed, recordMayBeAhead: recordMayBeAhead, inheriting: live, keys: keys,
+                provenance: provenance
+            )
+            guard checked.insert(state).inserted else { return }
             let opening = Self.passwords(opening: restarted, among: passwords)
             guard opening.count == 1, var current = opening.first else {
                 Issue.record("\(label): opens with \(opening.count) of the known passwords")
@@ -330,15 +465,26 @@ struct VaultFormatV2RotationCrashTests {
             #expect(Self.file("vault.v2.rollback.pending", in: reopenedSystem) == nil, "\(label)")
             app.manager.lock()
             await Task.yield()
-            Self.expectNothingLeftOnceStale(
-                reopenedSystem, password: current, passwords: retired, defaults: suites.fresh("later", from: reopenedDefaults),
-                keys: reopenedKeys, label
-            )
-            await Task.yield()
+            // File dates only matter to temporary files, and to a staged copy without a vault
+            // file. Without either, the folder behaves the same once old, and the next unlock
+            // below stands for the later one.
+            let ageMatters = Self.fileDatesMatter(in: reopenedSystem)
+            if ageMatters {
+                Self.expectNothingLeftOnceStale(
+                    reopenedSystem, password: current, passwords: retired, defaults: suites.fresh("later", from: reopenedDefaults),
+                    keys: reopenedKeys, label
+                )
+                await Task.yield()
+            }
             let restoring = Self.makeApp(reopenedSystem, defaults: reopenedDefaults, keys: reopenedKeys)
             guard restoring.manager.unlockWithPasswordSynchronously(current) else {
                 Issue.record("\(label): the vault does not open again")
                 return
+            }
+            if !ageMatters {
+                let leftovers = reopenedSystem.files(in: Self.folder).keys.filter(VaultArtifacts.isFormatV2TemporaryFile)
+                #expect(leftovers.isEmpty, "\(label), again: \(leftovers.sorted())")
+                Self.expectNothingRetired(in: reopenedSystem, passwords: retired, strict: true, "\(label), again")
             }
             do {
                 try restoring.manager.restoreRollbackCopy()
@@ -359,6 +505,7 @@ struct VaultFormatV2RotationCrashTests {
             live = suites.fresh("live", from: setupDefaults)
             liveKeys = setupKeys?.copy()
             notice = nil
+            provenance.follow(fileSystem, defaults: live, keys: liveKeys, context: "rotation")
             let app = Self.makeApp(fileSystem, defaults: live, keys: liveKeys)
             guard app.manager.unlockWithPasswordSynchronously(Self.oldPassword) else { throw UnlockFailed() }
             // R6 meets a Keychain that refuses everything.
@@ -396,12 +543,19 @@ struct VaultFormatV2RotationCrashTests {
             // A second crash during the recovery: the next unlock, interrupted in turn.
             guard outcome.crashed, Self.needsRecovery(SimulatedVaultFileSystem(restarted)),
                   let current = Self.passwords(opening: SimulatedVaultFileSystem(restarted), among: passwords).first else { return }
+            let start = RestartedState(
+                SimulatedVaultFileSystem(restarted), mode: outcome.mode, crashed: true, recordMayBeAhead: false,
+                inheriting: liveAfter, keys: keysAfter, provenance: provenance
+            )
+            guard recovered.insert(start).inserted else { return }
+            let context = provenance.context(from: start)
             secondRuns += 1
             var recoveryDefaults = liveAfter
             var recoveryKeys = keysAfter
             try await CrashMatrix.run(from: restarted, modes: CrashMatrix.Mode.crashes) { fileSystem in
                 recoveryDefaults = suites.fresh("recovery", from: liveAfter)
                 recoveryKeys = keysAfter?.copy()
+                provenance.follow(fileSystem, defaults: recoveryDefaults, keys: recoveryKeys, context: context)
                 let app = Self.makeApp(fileSystem, defaults: recoveryDefaults, keys: recoveryKeys)
                 if !app.manager.unlockWithPasswordSynchronously(current) {
                     guard let decision = app.manager.pendingVersionDecision, decision.possiblePowerLoss,
@@ -456,7 +610,6 @@ struct VaultFormatV2RotationCrashTests {
     /// readable with the old password, its replacement stays staged for good, and restoring fails.
     @Test func onAVolumeThatCannotFlushFoldersARotationStillMovesTheUndoCopyToTheNewKey() async throws {
         let suites = Suites()
-        defer { suites.removeAll() }
         let volume = SimulatedVaultFileSystem().snapshot.withLiveClock().withoutDirectoryFlushes()
         let (initial, setupDefaults, initialKeyID) = try Self.vaultAfterAnImport(in: suites, on: volume)
 
@@ -506,7 +659,6 @@ struct VaultFormatV2RotationCrashTests {
 
     @Test func everyStepOfWritingTheRollbackCopyLeavesTheVaultAndAWholeCopy() async throws {
         let suites = Suites()
-        defer { suites.removeAll() }
         let (initial, setupDefaults, _) = try Self.vaultAfterAnImport(in: suites)
 
         var live = setupDefaults
@@ -536,7 +688,6 @@ struct VaultFormatV2RotationCrashTests {
 
     @Test func everyStepOfRestoringTheRollbackCopyLeavesTheImportOrTheCopyAndRunsAgain() async throws {
         let suites = Suites()
-        defer { suites.removeAll() }
         let (initial, setupDefaults, _) = try Self.vaultAfterAnImport(in: suites)
 
         var live = setupDefaults
@@ -575,7 +726,6 @@ struct VaultFormatV2RotationCrashTests {
 
     @Test func everyStepOfAKDFRewrapLeavesAVaultThatOpensWithThePassword() async throws {
         let suites = Suites()
-        defer { suites.removeAll() }
         let (initial, setupDefaults, keyID) = try Self.vaultAfterAnImport(in: suites)
         let raised = V2.KDFPolicy.testing(writeParameters: Self.raisedKDF)
 

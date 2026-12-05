@@ -18,6 +18,8 @@ nonisolated final class FlakyFormatV2KeyStore: VaultFormatV2KeyStore, @unchecked
     private var deletesFail = false
 
     let isBiometricHardwareAvailable = true
+    /// Called after each key is saved, with the key: lets a test tell which step saved what.
+    var didSave: ((Data) -> Void)?
 
     init(items: [Data: Data] = [:]) {
         self.items = items
@@ -38,6 +40,9 @@ nonisolated final class FlakyFormatV2KeyStore: VaultFormatV2KeyStore, @unchecked
 
     var itemCount: Int { lock.withLock { items.count } }
 
+    /// Every item, by vault ID.
+    var storedItems: [Data: Data] { lock.withLock { items } }
+
     func item(for vaultID: Data) -> Data? {
         lock.withLock { items[vaultID] }
     }
@@ -48,6 +53,7 @@ nonisolated final class FlakyFormatV2KeyStore: VaultFormatV2KeyStore, @unchecked
             if savesFail { throw Failure() }
             items[vaultID] = key
         }
+        didSave?(key)
     }
 
     func readFormatV2Key(vaultID: Data, prompt: String) throws -> Data {

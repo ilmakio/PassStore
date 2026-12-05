@@ -102,19 +102,19 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
 
     // MARK: - State
 
-    fileprivate struct Inode: Equatable {
+    fileprivate struct Inode: Hashable {
         var contents: Data
         var permissions: mode_t
         var modified: Date
     }
 
-    fileprivate struct Directory: Equatable {
+    fileprivate struct Directory: Hashable {
         var permissions: mode_t
         var entries: [String: Int] = [:]
     }
 
     /// One complete file system: what is live, or what is on the medium.
-    fileprivate struct Volume: Equatable {
+    fileprivate struct Volume: Hashable {
         var directories: [String: Directory] = ["/": Directory(permissions: 0o755)]
         var inodes: [Int: Inode] = [:]
 
@@ -175,7 +175,7 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
         }
     }
 
-    fileprivate enum Operation: Equatable {
+    fileprivate enum Operation: Hashable {
         case createDirectory(String, mode_t)
         case createFile(String, Int, mode_t, Date)
         case contents(Int, Data, Date)
@@ -196,8 +196,10 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
         }
     }
 
-    /// A frozen copy of the whole file system, from which any number of runs can start.
-    struct Snapshot: Sendable {
+    /// A frozen copy of the whole file system, from which any number of runs can start. Two
+    /// snapshots are equal when they hold the same files, dates included, with the same
+    /// operations not yet durable: every run from them goes the same way.
+    struct Snapshot: Hashable, Sendable {
         fileprivate var live: Volume
         /// What is certainly on the medium.
         fileprivate var durable: Volume
@@ -230,6 +232,45 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
             copy.pending = pending.map { $0.aged(by: interval) }
             return copy
         }
+
+        /// The same snapshot with every file date, file contents and path passed through the given
+        /// functions: what a test compares to tell states apart while ignoring what cannot change
+        /// the outcome (a random value, a date only compared with the housekeeping age).
+        func mapped(dates: (Date) -> Date, contents: (Data) -> Data, paths: (String) -> String) -> Snapshot {
+            func map(_ volume: Volume) -> Volume {
+                var mapped = Volume()
+                mapped.directories = [:]
+                for (path, directory) in volume.directories {
+                    var entries: [String: Int] = [:]
+                    for (entry, id) in directory.entries {
+                        let full = path == "/" ? "/" + entry : path + "/" + entry
+                        let renamed = name(of: paths(full))
+                        precondition(entries[renamed] == nil, "two entries of \(path) map to \(renamed)")
+                        entries[renamed] = id
+                    }
+                    mapped.directories[paths(path)] = Directory(permissions: directory.permissions, entries: entries)
+                }
+                mapped.inodes = volume.inodes.mapValues {
+                    Inode(contents: contents($0.contents), permissions: $0.permissions, modified: dates($0.modified))
+                }
+                return mapped
+            }
+            var copy = self
+            copy.live = map(live)
+            copy.durable = map(durable)
+            copy.pending = pending.map { operation in
+                switch operation {
+                case let .createDirectory(path, permissions): .createDirectory(paths(path), permissions)
+                case let .createFile(path, id, permissions, modified): .createFile(paths(path), id, permissions, dates(modified))
+                case let .contents(id, data, modified): .contents(id, contents(data), dates(modified))
+                case let .rename(source, destination): .rename(paths(source), paths(destination))
+                case let .remove(path): .remove(paths(path))
+                case let .setPermissions(path, permissions): .setPermissions(paths(path), permissions)
+                case .barrier: .barrier
+                }
+            }
+            return copy
+        }
     }
 
     private let lock = NSRecursiveLock()
@@ -248,6 +289,30 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
     /// Called before each step, outside any other call to it: lets a test act as another writer
     /// at an exact point of an operation. Its own steps are recorded as usual.
     var beforeStep: ((Step) -> Void)?
+    /// Called when a file is created, with the step's index and the path, and after each write,
+    /// with the file's contents so far: lets a test tell which step wrote what.
+    var didCreateFile: ((_ step: Int, _ path: String) -> Void)?
+    var didWrite: ((_ step: Int, _ path: String, _ contents: Data) -> Void)?
+    private var firstFault: String?
+    /// Where and how the first disturbance was thrown (`processGone`, `injected`, or the error of
+    /// a failing volume), or nil while none was: until then the run has gone exactly as an
+    /// undisturbed one. Two runs that agree on this went the same way after it too: after a crash
+    /// every call fails alike, whether the power then goes or not, and a volume that fails from
+    /// some step on fails every later call of the same kind.
+    var fault: String? { lock.withLock { firstFault } }
+
+    private func noteFault() {
+        guard firstFault == nil else { return }
+        let kind = switch interruption {
+        case .processDeath, .powerLoss: "crash"
+        case .failure: "failure"
+        case .diskFull: "diskFull"
+        case .ioError: "ioError"
+        case .directoryFlushFailure: "directoryFlushFailure"
+        case nil: "none"
+        }
+        firstFault = "\(kind) at #\(stepsTaken.count - (crashed ? 0 : 1))"
+    }
 
     var steps: [Step] { lock.withLock { stepsTaken } }
     var hasCrashed: Bool { lock.withLock { crashed } }
@@ -468,6 +533,7 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
             let id = nextInode
             nextInode += 1
             record(.createFile(key, id, permissions, clock))
+            didCreateFile?(stepsTaken.count - 1, key)
             finish()
             return VaultFileHandle(descriptor: Int32(id), url: url)
         }
@@ -481,6 +547,7 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
             // Not recorded: unflushed writes never reach the medium in this model.
             live.inodes[id]!.contents.append(data)
             live.inodes[id]!.modified = clock
+            didWrite?(stepsTaken.count - 1, Self.key(file.url), live.inodes[id]!.contents)
             finish()
         }
     }
@@ -553,7 +620,10 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
     private var clock: Date { clockStart.addingTimeInterval(TimeInterval(stepsTaken.count)) }
 
     private func requireAlive() throws {
-        if crashed { throw Fault.processGone }
+        if crashed {
+            noteFault()
+            throw Fault.processGone
+        }
     }
 
     private func record(_ operation: Operation) {
@@ -576,17 +646,16 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
         }
         let index = stepsTaken.count
         stepsTaken.append(Step(index: index, kind: kind, path: path, destination: destination))
-        switch interruption {
-        case .failure(atStep: index):
-            throw Fault.injected
-        case let .diskFull(fromStep) where index >= fromStep && allocates:
-            throw Self.posix(ENOSPC)
-        case let .ioError(fromStep) where index >= fromStep:
-            throw Self.posix(EIO)
-        case let .directoryFlushFailure(fromStep) where index >= fromStep && flushesDirectory:
-            throw Self.posix(EIO)
-        default:
-            break
+        let fault: Error? = switch interruption {
+        case .failure(atStep: index): Fault.injected
+        case let .diskFull(fromStep) where index >= fromStep && allocates: Self.posix(ENOSPC)
+        case let .ioError(fromStep) where index >= fromStep: Self.posix(EIO)
+        case let .directoryFlushFailure(fromStep) where index >= fromStep && flushesDirectory: Self.posix(EIO)
+        default: nil
+        }
+        if let fault {
+            noteFault()
+            throw fault
         }
     }
 
