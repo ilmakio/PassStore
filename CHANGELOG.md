@@ -2,7 +2,9 @@
 
 All notable changes to PassStore are documented here.
 
-## [Unreleased]
+## [2.0.0] - 2026-12-05
+
+PassStore 2.0 brings a new vault format, secret sharing, Key Pair items and, as Labs features that are off by default, terminal access and an SSH agent.
 
 ### Added
 
