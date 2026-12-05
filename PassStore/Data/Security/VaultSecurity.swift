@@ -119,6 +119,13 @@ final class AppSettingsStore {
         didSet { defaults.set(terminalAccessEnabled, forKey: Keys.terminalAccessEnabled) }
     }
 
+    /// Labs: the SSH agent (`~/.passstore/agent.sock`, served by PassStore Agent and answered
+    /// here). Off by default; with it off the socket does not exist. Which keys it offers is a
+    /// separate, per-key choice (`SSHAgentKeySettings`). Not part of a backup.
+    var sshAgentEnabled: Bool {
+        didSet { defaults.set(sshAgentEnabled, forKey: Keys.sshAgentEnabled) }
+    }
+
     /// Labs, for development until vault format 2 is complete (design §11, PR 9 turns it on):
     /// create new vaults in format 2 and save format 2 vaults. With it off, a format 2 vault
     /// opens read-only. There is no switch in Settings: `defaults write` the key `vaultFormatV2Key`
@@ -244,6 +251,7 @@ final class AppSettingsStore {
         static let lastListDestination = "settings.list.lastDestination"
         static let lastSelectedItemID = "settings.list.lastSelectedItemID"
         static let terminalAccessEnabled = "labs.terminalAccess"
+        static let sshAgentEnabled = "labs.sshAgent"
         static let terminalAccessAllowsPasswordFallback = "settings.terminalAccess.allowsPasswordFallback"
         static let lastBackupExportedAt = "settings.backup.lastExportedAt"
         static let backupRemindersEnabled = "settings.backup.remindersEnabled"
@@ -277,6 +285,7 @@ final class AppSettingsStore {
             lastListDestination,
             lastSelectedItemID,
             terminalAccessEnabled,
+            sshAgentEnabled,
             terminalAccessAllowsPasswordFallback,
             lastBackupExportedAt,
             backupRemindersEnabled,
@@ -337,6 +346,7 @@ final class AppSettingsStore {
         self.lastSelectedItemID = defaults.string(forKey: Keys.lastSelectedItemID)
             .flatMap(UUID.init(uuidString:))
         self.terminalAccessEnabled = defaults.bool(forKey: Keys.terminalAccessEnabled)
+        self.sshAgentEnabled = defaults.bool(forKey: Keys.sshAgentEnabled)
         self.terminalAccessAllowsPasswordFallback = defaults.object(forKey: Keys.terminalAccessAllowsPasswordFallback) as? Bool ?? true
         self.lastBackupExportedAt = defaults.object(forKey: Keys.lastBackupExportedAt) as? Date
         self.backupRemindersEnabled = defaults.object(forKey: Keys.backupRemindersEnabled) as? Bool ?? true
@@ -554,6 +564,7 @@ final class AppSettingsStore {
         lastListDestinationToken = nil
         lastSelectedItemID = nil
         terminalAccessEnabled = false
+        sshAgentEnabled = false
         terminalAccessAllowsPasswordFallback = true
         lastBackupExportedAt = nil
         backupRemindersEnabled = true

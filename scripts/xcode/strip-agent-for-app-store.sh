@@ -1,8 +1,8 @@
 #!/bin/bash
-# App Store variant (R7): remove PassStore Agent and its launchd plist from the built app.
+# App Store variant (R7): remove PassStore Agent and its launchd plists from the built app.
 #
 # Runs as a build phase of the PassStore target, after the phases that copy the agent into
-# Contents/Helpers and its plist into Contents/Library/LaunchAgents, and before Xcode signs
+# Contents/Helpers and its plists into Contents/Library/LaunchAgents, and before Xcode signs
 # the app (signing comes after every build phase, so the app's seal never covers them).
 #
 # One build setting governs the variant: PASSSTORE_APP_STORE = YES. It also selects
@@ -28,4 +28,4 @@ rmdir "${APP}/Contents/Helpers" 2>/dev/null || true
 rmdir "${APP}/Contents/Library" 2>/dev/null || true
 
 [[ ! -e "$AGENT" && ! -e "$LAUNCH_AGENTS" ]] || { echo "error: could not remove PassStore Agent from ${APP}" >&2; exit 1; }
-echo "strip-agent-for-app-store: removed PassStore Agent and its launchd plist (App Store variant)"
+echo "strip-agent-for-app-store: removed PassStore Agent and its launchd plists (App Store variant)"

@@ -19,7 +19,7 @@ No signing and no host app are needed.
 | `PassStoreIPC` | `cli.sock` wire protocol: framing, messages, version handshake, request validation, scan upload limits, exit codes, UNIX socket path checks. Peer inspection (`Peer*.swift`): audit token, `PeerInspector`, code-signing checks over audit tokens, origin classification, requester formatting. |
 | `PassStorePolicy` | `PolicyEngine` (deny / ask / covered by a window), approval prompt model, approval queue, `AccessLogEntry` model. Pure and clock-injected; it never touches a vault and shows no UI. |
 | `SSHAgentCore` | SSH agent protocol core: wire codec, message framing, dispatcher, session binding and forwarding refusal, classification of signed data, Ed25519/ECDSA/RSA keys and signatures, `openssh-key-v1` import. No socket server and no vault access. |
-| `PassStoreAgentCore` | PassStore Agent (the LaunchAgent at `Contents/Helpers/PassStoreAgent`): its two Mach services, the rendezvous that hands the tool the app's endpoint, the agent protocol, and where the agent finds its app. Holds no secret and links no vault code; the app links it for the protocol and its tests. |
+| `PassStoreAgentCore` | PassStore Agent (the LaunchAgent at `Contents/Helpers/PassStoreAgent`): its two Mach services, the rendezvous that hands the tool the app's endpoint, the app's link, the SSH socket and its relay to the app, the agent protocol, and where the agent finds its app. Holds no secret and links no vault code; the app links it for the protocol and its tests. |
 
 ## Wire protocol (version 2)
 
@@ -128,19 +128,23 @@ registers with PassStore Agent; no shipped tool speaks protocol 3 yet.
 
 ## PassStore Agent (`PassStoreAgentCore`)
 
-A LaunchAgent the app registers with `SMAppService.agent` only while terminal access is on. It
-is the rendezvous between the `passstore` tool and the sandboxed app, which cannot host a Mach
-service itself.
+A LaunchAgent the app registers with `SMAppService.agent` only while terminal access or the SSH
+agent is on. It is the rendezvous between the `passstore` tool and the sandboxed app, which
+cannot host a Mach service itself, and the owner of the SSH agent socket.
 
-- **`app.makio.PassStore.agent.app`**: peers must be the app (our team). One `register {build}`
-  with the app's anonymous listener endpoint attached, answered `registered` or `refused`
-  (`unsupportedProtocol`, `otherBuild`, `missingEndpoint`, `alreadyRegistered`). The connection
-  then stays open without traffic; when it ends, the registration ends. While it lasts, another
-  app instance is refused `alreadyRegistered` and retries later; the registered one is never
-  displaced.
+- **`app.makio.PassStore.agent.app`**: peers must be the app (our team). One `register {build}`,
+  carrying no endpoint, answered `registered` with the endpoint of an anonymous listener made
+  for this registration (the *link*), or `refused` (`unsupportedProtocol`, `otherBuild`,
+  `alreadyRegistered`); the agent then ends the connection.
+- **The link** (one connection, held to the app's requirement): `hello` → `ready`, then
+  `attach {terminal}` with the terminal server's endpoint when terminal access is on →
+  `attached`, then the SSH relay. The app's endpoint thus reaches only a process that has
+  answered as our agent. The registration lives as long as the link; one not attached within
+  10 s lapses. While it lives, another app instance is refused `alreadyRegistered` and retries
+  later; the registered one is never displaced.
 - **`app.makio.PassStore.agent.cli`**: peers must be the tool (our team). One `endpoint`
   request, answered with the app's endpoint, or `appStarting` and later the endpoint or
-  `appUnavailable` (`timedOut`, `launchFailed`, `busy`). The tool then talks to the app
+  `appUnavailable` (`timedOut`, `launchFailed`, `busy`, `terminalAccessOff`). The tool then talks to the app
   directly and holds it to the app's requirement: the agent sees no request and no value.
 - **App not running.** The agent opens the app it lives in (found from its own path at start,
   never from a message) in the background with `--background-request`, once for all the tools
@@ -148,13 +152,24 @@ service itself.
   next request opens the app again.
 - **Signed builds only.** Both requirements come from the agent's own team signature; an
   unsigned agent serves nothing and exits.
-- **Lifetime.** Launched on demand only (no `KeepAlive`, no `RunAtLoad`). It exits when idle
-  for a minute and launchd starts it again on the next lookup. An app of another build is
+- **SSH socket** (`--ssh-agent`, the SSH job only): `~/.passstore` (0700, a real directory
+  owned by the user) and `agent.sock` (0600; a stale one is replaced, a live one left alone).
+  The agent reads each agent-protocol frame (at most 256 KiB) and relays it to the app over the
+  link with the client's audit token at `sshOpened`; the app answers with the bytes to write.
+  The agent parses, signs and keeps nothing. A client that writes while no app is attached
+  waits like a tool (the app is opened); if the app does not come, its connection is closed.
+- **Lifetime.** Two launchd jobs, one registered at a time. Terminal access only:
+  `app.makio.PassStore.agent.plist`, launched on demand (no `KeepAlive`, no `RunAtLoad`); it
+  exits when idle for a minute and launchd starts it again on the next lookup. SSH agent on:
+  `app.makio.PassStore.agent.ssh.plist`, `RunAtLoad` and `KeepAlive {SuccessfulExit: false}`,
+  never idle (its socket must exist while the app is closed); SIGTERM (the job unregistered)
+  removes the socket. An app of another build is
   answered `otherBuild`; the agent then exits only if its own bundle on disk holds another build
   than the one it started from (an update), so launchd starts the installed one. An old copy of
   the app cannot make the current agent exit.
 - **Tests** run the agent's services on anonymous listeners in the test process
-  (`AgentServiceTests`); nothing registers with launchd.
+  (`AgentServiceTests`), and the SSH socket in a temporary folder (`SSHRelayTests`); nothing
+  registers with launchd.
 
 ## Policy
 

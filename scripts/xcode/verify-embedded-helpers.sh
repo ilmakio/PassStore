@@ -11,12 +11,17 @@
 #     - no helper carries code coverage instrumentation, unless Xcode is instrumenting this build
 #       (CLANG_COVERAGE_MAPPING=YES, which the scheme's coverage setting turns on for build,
 #       build-for-testing and test). Never in an archive (ACTION=install) or an export.
-#     - Contents/Library/LaunchAgents/app.makio.PassStore.agent.plist is there, is a valid
-#       plist, has exactly the keys Label, BundleProgram, AssociatedBundleIdentifiers,
-#       MachServices, LimitLoadToSessionType and ProcessType (no KeepAlive, RunAtLoad, program
-#       arguments, environment or sockets), with the expected values, and MachServices declares
-#       exactly the agent's two services. It is sealed by the app's signature; SMAppService
-#       refuses a plist whose BundleProgram is missing.
+#     - Contents/Library/LaunchAgents/app.makio.PassStore.agent.plist (terminal access only,
+#       started on demand) is there, is a valid plist, has exactly the keys Label,
+#       BundleProgram, AssociatedBundleIdentifiers, MachServices, LimitLoadToSessionType and
+#       ProcessType (no KeepAlive, RunAtLoad, program arguments, environment or sockets), with
+#       the expected values, and MachServices declares exactly the agent's two services.
+#     - Contents/Library/LaunchAgents/app.makio.PassStore.agent.ssh.plist (registered instead
+#       while the SSH agent is on) has the same keys and values except its Label, plus exactly
+#       ProgramArguments [PassStoreAgent, --ssh-agent], RunAtLoad true and
+#       KeepAlive {SuccessfulExit: false}: its socket must exist while the app is closed.
+#     Both are sealed by the app's signature; SMAppService refuses a plist whose BundleProgram
+#     is missing.
 #   Signed builds (ad-hoc included), additionally:
 #     - each helper's signature is valid, with its expected identifier (the peer requirements
 #       name it) and the hardened runtime;
@@ -53,7 +58,10 @@ HELPERS=(
 AGENT_LABEL="app.makio.PassStore.agent"
 APP_IDENTIFIER="app.makio.PassStore"
 AGENT_PLIST_RELATIVE="Contents/Library/LaunchAgents/${AGENT_LABEL}.plist"
+SSH_AGENT_LABEL="${AGENT_LABEL}.ssh"
+SSH_AGENT_PLIST_RELATIVE="Contents/Library/LaunchAgents/${SSH_AGENT_LABEL}.plist"
 EXPECTED_PLIST_KEYS="AssociatedBundleIdentifiers BundleProgram Label LimitLoadToSessionType MachServices ProcessType"
+EXPECTED_SSH_PLIST_KEYS="AssociatedBundleIdentifiers BundleProgram KeepAlive Label LimitLoadToSessionType MachServices ProcessType ProgramArguments RunAtLoad"
 EXPECTED_MACH_SERVICES="${AGENT_LABEL}.app ${AGENT_LABEL}.cli"
 EXPORTED=0
 APP_STORE=0
@@ -129,6 +137,7 @@ if [[ $APP_STORE -eq 1 ]]; then
     [[ ! -e "${APP}/Contents/Helpers/${name}" ]] || fail "the App Store variant must not contain Contents/Helpers/${name}"
   done
   [[ ! -e "${APP}/${AGENT_PLIST_RELATIVE}" ]] || fail "the App Store variant must not contain ${AGENT_PLIST_RELATIVE}"
+  [[ ! -e "${APP}/${SSH_AGENT_PLIST_RELATIVE}" ]] || fail "the App Store variant must not contain ${SSH_AGENT_PLIST_RELATIVE}"
   [[ ! -e "${APP}/Contents/Library/LaunchAgents" ]] || fail "the App Store variant must not contain Contents/Library/LaunchAgents"
   if is_signed_build; then
     app_entitlements=$(entitlements_of "$APP")
@@ -162,32 +171,58 @@ for entry in "${HELPERS[@]}"; do
   fi
 done
 
-PLIST="${APP}/${AGENT_PLIST_RELATIVE}"
-[[ -f "$PLIST" ]] || fail "missing ${PLIST}"
-/usr/bin/plutil -lint -s "$PLIST" >/dev/null || fail "${PLIST} is not a valid plist"
-if ! plist_xml=$(/usr/bin/plutil -convert xml1 -o - "$PLIST" 2>&1); then
-  fail "${PLIST} could not be read: ${plist_xml}"
-fi
-# plutil writes one tab per level: top-level keys have one, MachServices' keys two (the only
-# nested dictionary; AssociatedBundleIdentifiers is an array of strings).
-top_keys=$(grep -E $'^\t<key>' <<<"$plist_xml" | sed -E 's#^[[:space:]]*<key>([^<]*)</key>.*#\1#' | sort | tr '\n' ' ' | sed 's/ $//' || true)
-[[ "$top_keys" == "$EXPECTED_PLIST_KEYS" ]] || fail "${PLIST}: keys are '${top_keys}', expected exactly '${EXPECTED_PLIST_KEYS}'"
-[[ "$(plist_value "$PLIST" Label)" == "$AGENT_LABEL" ]] || fail "${PLIST}: Label is not ${AGENT_LABEL}"
-[[ "$(plist_value "$PLIST" BundleProgram)" == "Contents/Helpers/PassStoreAgent" ]] \
-  || fail "${PLIST}: BundleProgram is not Contents/Helpers/PassStoreAgent"
-[[ "$(plist_value "$PLIST" AssociatedBundleIdentifiers.0)" == "$APP_IDENTIFIER" && -z "$(plist_value "$PLIST" AssociatedBundleIdentifiers.1)" ]] \
-  || fail "${PLIST}: AssociatedBundleIdentifiers is not [${APP_IDENTIFIER}]"
-[[ "$(plist_value "$PLIST" LimitLoadToSessionType)" == "Aqua" ]] || fail "${PLIST}: LimitLoadToSessionType is not Aqua"
-[[ "$(plist_value "$PLIST" ProcessType)" == "Interactive" ]] || fail "${PLIST}: ProcessType is not Interactive"
-mach_keys=$(grep -E $'^\t\t<key>' <<<"$plist_xml" | sed -E 's#^[[:space:]]*<key>([^<]*)</key>.*#\1#' | sort | tr '\n' ' ' | sed 's/ $//' || true)
-[[ "$mach_keys" == "$EXPECTED_MACH_SERVICES" ]] || fail "${PLIST}: MachServices declares '${mach_keys}', expected exactly '${EXPECTED_MACH_SERVICES}'"
-for service in $EXPECTED_MACH_SERVICES; do
-  [[ "$(plist_value "$PLIST" "MachServices.${service//./\\.}")" == "true" ]] \
-    || fail "${PLIST}: MachServices does not declare ${service}"
-done
+# Prints the sorted keys of the dictionary at a key path of a plist (the top level with "."),
+# on one line.
+dictionary_keys() {
+  local xml
+  if [[ "$2" == "." ]]; then
+    xml=$(/usr/bin/plutil -convert xml1 -o - "$1" 2>/dev/null) || fail "$1 could not be read"
+  else
+    xml=$(/usr/bin/plutil -extract "$2" xml1 -o - "$1" 2>/dev/null) || fail "$1: $2 is missing"
+  fi
+  # plutil writes one tab per level: the dictionary's own keys have exactly one.
+  grep -E $'^\t<key>' <<<"$xml" | sed -E 's#^[[:space:]]*<key>([^<]*)</key>.*#\1#' | sort | tr '\n' ' ' | sed 's/ $//' || true
+}
+
+# Checks one launchd plist: $1 path, $2 label, $3 expected top-level keys.
+check_agent_plist() {
+  local plist=$1 label=$2 expected_keys=$3
+  [[ -f "$plist" ]] || fail "missing ${plist}"
+  /usr/bin/plutil -lint -s "$plist" >/dev/null || fail "${plist} is not a valid plist"
+  local top_keys
+  top_keys=$(dictionary_keys "$plist" .)
+  [[ "$top_keys" == "$expected_keys" ]] || fail "${plist}: keys are '${top_keys}', expected exactly '${expected_keys}'"
+  [[ "$(plist_value "$plist" Label)" == "$label" ]] || fail "${plist}: Label is not ${label}"
+  [[ "$(plist_value "$plist" BundleProgram)" == "Contents/Helpers/PassStoreAgent" ]] \
+    || fail "${plist}: BundleProgram is not Contents/Helpers/PassStoreAgent"
+  [[ "$(plist_value "$plist" AssociatedBundleIdentifiers.0)" == "$APP_IDENTIFIER" && -z "$(plist_value "$plist" AssociatedBundleIdentifiers.1)" ]] \
+    || fail "${plist}: AssociatedBundleIdentifiers is not [${APP_IDENTIFIER}]"
+  [[ "$(plist_value "$plist" LimitLoadToSessionType)" == "Aqua" ]] || fail "${plist}: LimitLoadToSessionType is not Aqua"
+  [[ "$(plist_value "$plist" ProcessType)" == "Interactive" ]] || fail "${plist}: ProcessType is not Interactive"
+  local mach_keys
+  mach_keys=$(dictionary_keys "$plist" MachServices)
+  [[ "$mach_keys" == "$EXPECTED_MACH_SERVICES" ]] || fail "${plist}: MachServices declares '${mach_keys}', expected exactly '${EXPECTED_MACH_SERVICES}'"
+  local service
+  for service in $EXPECTED_MACH_SERVICES; do
+    [[ "$(plist_value "$plist" "MachServices.${service//./\\.}")" == "true" ]] \
+      || fail "${plist}: MachServices does not declare ${service}"
+  done
+}
+
+check_agent_plist "${APP}/${AGENT_PLIST_RELATIVE}" "$AGENT_LABEL" "$EXPECTED_PLIST_KEYS"
+
+SSH_PLIST="${APP}/${SSH_AGENT_PLIST_RELATIVE}"
+check_agent_plist "$SSH_PLIST" "$SSH_AGENT_LABEL" "$EXPECTED_SSH_PLIST_KEYS"
+[[ "$(plist_value "$SSH_PLIST" ProgramArguments.0)" == "PassStoreAgent" \
+  && "$(plist_value "$SSH_PLIST" ProgramArguments.1)" == "--ssh-agent" \
+  && -z "$(plist_value "$SSH_PLIST" ProgramArguments.2)" ]] \
+  || fail "${SSH_PLIST}: ProgramArguments is not [PassStoreAgent, --ssh-agent]"
+[[ "$(plist_value "$SSH_PLIST" RunAtLoad)" == "true" ]] || fail "${SSH_PLIST}: RunAtLoad is not true"
+[[ "$(dictionary_keys "$SSH_PLIST" KeepAlive)" == "SuccessfulExit" && "$(plist_value "$SSH_PLIST" KeepAlive.SuccessfulExit)" == "false" ]] \
+  || fail "${SSH_PLIST}: KeepAlive is not {SuccessfulExit: false}"
 
 if ! is_signed_build; then
-  echo "note: code signing disabled; helpers and the agent plist are embedded but signatures are not checked (unsigned build)"
+  echo "note: code signing disabled; helpers and the agent plists are embedded but signatures are not checked (unsigned build)"
   exit 0
 fi
 

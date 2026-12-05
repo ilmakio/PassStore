@@ -85,5 +85,71 @@ struct AgentProtocolTests {
         #expect(PassStoreAgentNames.appService == "app.makio.PassStore.agent.app")
         #expect(PassStoreAgentNames.toolService == "app.makio.PassStore.agent.cli")
         #expect(PassStoreAgentNames.bundleProgram == "Contents/Helpers/PassStoreAgent")
+        #expect(PassStoreAgentNames.sshLabel == "app.makio.PassStore.agent.ssh")
+        #expect(PassStoreAgentNames.sshPlistName == "app.makio.PassStore.agent.ssh.plist")
+        #expect(PassStoreAgentNames.sshAgentArgument == "--ssh-agent")
+        #expect(PassStoreAgentNames.socketDirectoryName + "/" + PassStoreAgentNames.socketName == ".passstore/agent.sock")
+    }
+
+    // MARK: The link
+
+    @Test func linkMessagesRoundTrip() throws {
+        let frame: [UInt8] = [0, 0, 0, 1, 11]
+        let fromApp: [AgentLinkAppMessage] = [
+            .hello, .attach(terminal: true), .attach(terminal: false),
+            .sshReply(connection: 7, bytes: [0, 0, 0, 1, 5]), .sshClose(connection: AgentLinkProtocol.maximumConnectionID),
+        ]
+        for message in fromApp {
+            #expect(try AgentLinkCodec.decodeAppMessage(AgentLinkCodec.encode(message)) == message)
+        }
+        let fromAgent: [AgentLinkAgentMessage] = [
+            .ready, .attached, .sshOpened(connection: 1, auditToken: Array(repeating: 9, count: 32)),
+            .sshData(connection: 2, frame: frame), .sshClosed(connection: 3),
+        ]
+        for message in fromAgent {
+            #expect(try AgentLinkCodec.decodeAgentMessage(AgentLinkCodec.encode(message)) == message)
+        }
+        #expect(String(decoding: AgentLinkCodec.encode(AgentLinkAppMessage.attach(terminal: true)), as: UTF8.self)
+            == #"{"terminal":true,"type":"attach"}"#)
+        #expect(String(decoding: AgentLinkCodec.encode(AgentLinkAgentMessage.sshData(connection: 2, frame: frame)), as: UTF8.self)
+            == #"{"connection":2,"frame":"AAAAAQs=","type":"sshData"}"#)
+    }
+
+    @Test func linkMessagesAreDecodedStrictly() {
+        #expect(throws: AgentMessageError.invalidField("endpoint")) {
+            try AgentLinkCodec.decodeAppMessage(json(#"{"type":"hello","endpoint":1}"#))
+        }
+        #expect(throws: AgentMessageError.invalidField("terminal")) {
+            try AgentLinkCodec.decodeAppMessage(json(#"{"type":"attach","terminal":1}"#))
+        }
+        #expect(throws: AgentMessageError.invalidField("connection")) {
+            try AgentLinkCodec.decodeAppMessage(json(#"{"type":"sshClose","connection":0}"#))
+        }
+        #expect(throws: AgentMessageError.invalidField("connection")) {
+            try AgentLinkCodec.decodeAppMessage(json(#"{"type":"sshClose","connection":-1}"#))
+        }
+        #expect(throws: AgentMessageError.invalidField("connection")) {
+            try AgentLinkCodec.decodeAppMessage(json(#"{"type":"sshClose","connection":4503599627370497}"#))
+        }
+        #expect(throws: AgentMessageError.invalidField("connection")) {
+            try AgentLinkCodec.decodeAppMessage(json(#"{"type":"sshClose","connection":1.5}"#))
+        }
+        #expect(throws: AgentMessageError.invalidField("bytes")) {
+            try AgentLinkCodec.decodeAppMessage(json(#"{"type":"sshReply","connection":1,"bytes":"not base64!"}"#))
+        }
+        // A frame must hold at least a length and one byte.
+        #expect(throws: AgentMessageError.invalidField("frame")) {
+            try AgentLinkCodec.decodeAgentMessage(json(#"{"type":"sshData","connection":1,"frame":"AAAAAA=="}"#))
+        }
+        #expect(throws: AgentMessageError.invalidField("auditToken")) {
+            try AgentLinkCodec.decodeAgentMessage(json(#"{"type":"sshOpened","connection":1,"auditToken":""}"#))
+        }
+        let tooLarge = Data(repeating: 1, count: AgentLinkProtocol.maximumFrameBytes + 1).base64EncodedString()
+        #expect(throws: AgentMessageError.invalidField("frame")) {
+            try AgentLinkCodec.decodeAgentMessage(json(#"{"type":"sshData","connection":1,"frame":"\#(tooLarge)"}"#))
+        }
+        // What one side sends, the other refuses.
+        #expect(throws: AgentMessageError.unknownType) { try AgentLinkCodec.decodeAgentMessage(AgentLinkCodec.encode(AgentLinkAppMessage.hello)) }
+        #expect(throws: AgentMessageError.unknownType) { try AgentLinkCodec.decodeAppMessage(AgentLinkCodec.encode(AgentLinkAgentMessage.ready)) }
     }
 }

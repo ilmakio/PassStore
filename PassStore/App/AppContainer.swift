@@ -77,7 +77,8 @@ final class AppContainer {
             itemRepository: itemRepository,
             clipboard: clipboard,
             // Previews and tests never reach launchd.
-            agentEnvironment: inMemory ? nil : TerminalAgentEnvironment.live(defaults: defaults)
+            agentEnvironment: inMemory ? nil : TerminalAgentEnvironment.live(defaults: defaults),
+            sshKeySettings: SSHAgentKeySettings(defaults: defaults)
         )
         self.terminalAccess = terminalAccess
 

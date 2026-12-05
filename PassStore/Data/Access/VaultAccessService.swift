@@ -794,6 +794,121 @@ final class VaultAccessService: IPCRequestHandling {
         return SecretBuffer(OneTimeCodeGenerator.code(for: configuration, at: clock.now()))
     }
 
+    // MARK: - SSH agent
+
+    /// Whether SSH connection `ticket` may see the offered keys (§5: no approval while unlocked;
+    /// while locked, the unlock flow first, and an empty list if it does not complete). Remote
+    /// and headless origins, a locked screen and the rate limits refuse it as for the tool.
+    func authorizeSSHIdentities(peer: PeerDescription, ticket: IPCConnectionID, isWanted: @escaping () -> Bool) async -> Bool {
+        if !vault.isUnlocked {
+            guard await waitForSSHUnlock(.sshIdentities, summary: "list the SSH keys PassStore offers", peer: peer, ticket: ticket, isWanted: isWanted)
+            else { return false }
+        }
+        let decision = policy.evaluate(.sshIdentities, from: peer, environment: environment())
+        log(AccessLogEntry(time: clock.now(), request: .sshIdentities, peer: peer, decision: decision))
+        if case .allow = decision { return true }
+        return false
+    }
+
+    /// Whether SSH connection `ticket` may have this signature: the policy (forwarded agents,
+    /// origins, windows), then the prompt with user presence. `allowsWindow` is the key's own
+    /// setting (X6): without it, the prompt never offers a window. Nothing is signed unless this
+    /// returns true, and it returns true only while the vault is unlocked and the connection
+    /// is still open.
+    func authorizeSSHSignature(
+        _ access: SSHSignAccess,
+        peer: PeerDescription,
+        ticket: IPCConnectionID,
+        extraLines: [String],
+        allowsWindow: Bool,
+        isWanted: @escaping () -> Bool
+    ) async -> Bool {
+        let request = AccessRequest.sshSign(access)
+        if !vault.isUnlocked {
+            let summary = Self.cappedText("sign with the SSH key \(ApprovalText.visible(access.keyName))", limit: Self.maximumSummaryLength)
+            guard await waitForSSHUnlock(request, summary: summary, peer: peer, ticket: ticket, isWanted: isWanted) else { return false }
+        }
+        let decision = policy.evaluate(request, from: peer, environment: environment())
+        switch decision {
+        case .allow:
+            auditLog.record(AccessLogEntry(time: clock.now(), request: request, peer: peer, decision: decision))
+            return vault.isUnlocked && isWanted()
+        case .deny, .failOpen, .needsUnlock:
+            log(AccessLogEntry(time: clock.now(), request: request, peer: peer, decision: decision))
+            return false
+        case let .needsApproval(prompt):
+            func record(_ resolution: ApprovalResolution) {
+                auditLog.record(AccessLogEntry(time: clock.now(), request: request, peer: peer, prompt: prompt, resolution: resolution))
+            }
+            guard isWanted() else {
+                _ = policy.resolve(prompt, outcome: .cancelled)
+                record(.refused(.cancelled))
+                return false
+            }
+            let generation = eventGeneration
+            guard let resolution = await approvals.requestApproval(prompt, for: ticket, extraLines: extraLines, allowsWindow: allowsWindow) else {
+                _ = policy.resolve(prompt, outcome: .cancelled)
+                auditLog.record(AccessLogEntry(time: clock.now(), verb: request.verb, outcome: .rateLimited, reason: "queueFull",
+                                               targets: AccessLogEntry.Targets(request), requester: AccessLogEntry.Requester(peer)))
+                return false
+            }
+            guard case .granted = resolution else {
+                record(resolution)
+                return false
+            }
+            guard generation == eventGeneration, vault.isUnlocked, isWanted() else {
+                record(.refused(.expired))
+                return false
+            }
+            record(resolution)
+            onApprovedInteraction()
+            return true
+        }
+    }
+
+    /// The unlock flow for an SSH request made while the vault is locked. False if the policy
+    /// refuses the request outright, or the vault stays locked.
+    private func waitForSSHUnlock(
+        _ request: AccessRequest,
+        summary: String,
+        peer: PeerDescription,
+        ticket: IPCConnectionID,
+        isWanted: @escaping () -> Bool
+    ) async -> Bool {
+        let decision = policy.evaluate(request, from: peer, environment: environment())
+        switch decision {
+        case .deny, .failOpen:
+            log(AccessLogEntry(time: clock.now(), request: request, peer: peer, decision: decision))
+            return false
+        case let .needsApproval(prompt):
+            // The prompt is built again once the vault is open.
+            _ = policy.resolve(prompt, outcome: .cancelled)
+        case .needsUnlock, .allow:
+            break
+        }
+        guard isWanted() else { return false }
+        let generation = eventGeneration
+        let model = UnlockRequestModel(id: ticket, summary: summary, requester: formatter.present(peer))
+        let result = await approvals.waitForUnlock(model)
+        if result == .unlocked, vault.isUnlocked, generation == eventGeneration, isWanted() { return true }
+        let outcome: AccessOutcome = switch result {
+        case .timedOut: .lockedTimeout
+        case .denied: .denied
+        case .unlocked, .cancelled, .expired: .cancelled
+        }
+        let reason: String = switch result {
+        case .timedOut: "timeout"
+        case .denied: "user"
+        case .cancelled: "cancelled"
+        case .unlocked, .expired: "expired"
+        }
+        auditLog.record(AccessLogEntry(
+            time: clock.now(), verb: request.verb, outcome: outcome, reason: reason,
+            targets: AccessLogEntry.Targets(request), requester: AccessLogEntry.Requester(peer)
+        ))
+        return false
+    }
+
     // MARK: - Helpers
 
     private func environment() -> PolicyEnvironment {
