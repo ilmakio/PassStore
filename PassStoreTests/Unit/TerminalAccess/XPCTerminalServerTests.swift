@@ -375,6 +375,7 @@ struct XPCTerminalServerTests {
         let client = try XPCTestClient(server)
         try client.hello()
         #expect(await eventuallyAcrossThreads { describer.entered })
+        #expect(!describer.enteredOnCooperativePool)
 
         #expect(await eventuallyAcrossThreads({ client.closure != nil }, timeout: 5))
         #expect(client.messages.map(\.errorCode) == [.malformedRequest])
@@ -638,12 +639,19 @@ nonisolated final class GatedDescriber: IPCPeerDescribing, @unchecked Sendable {
     private let gate = DispatchSemaphore(value: 0)
     private let state = NSLock()
     private var hasEntered = false
+    private var hasEnteredOnPool = false
     private var isReleased = false
 
     var entered: Bool { state.withLock { hasEntered } }
+    /// Whether the description that waits here held a thread of Swift's cooperative pool.
+    var enteredOnCooperativePool: Bool { state.withLock { hasEnteredOnPool } }
 
     func describe(_ token: PeerAuditToken) -> PeerDescription {
-        state.withLock { hasEntered = true }
+        let onPool = isOnCooperativePool()
+        state.withLock {
+            hasEntered = true
+            if onPool { hasEnteredOnPool = true }
+        }
         gate.wait()
         gate.signal()
         return PeerFixture.localTerminal()

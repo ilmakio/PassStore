@@ -152,6 +152,45 @@ final class NewPtyPerConnectionDescriber: IPCPeerDescribing, @unchecked Sendable
     }
 }
 
+// MARK: - Swift's cooperative pool
+
+/// Whether the calling thread is one of Swift's cooperative pool. Nothing that waits on other
+/// work may run there: the pool has one thread per core (three on the CI runner), and once
+/// every one of them waits, nothing async runs any more, including what they wait for. That
+/// stopped whole CI runs until the job was cancelled (`BlockingWork`).
+func isOnCooperativePool() -> Bool {
+    String(cString: __dispatch_queue_get_label(nil)).hasSuffix(".cooperative")
+}
+
+/// Accepts and describes every requester, and records how many of those calls ran on Swift's
+/// cooperative pool.
+final class PoolRecordingPeerChecks: IPCPeerVerifying, IPCPeerDescribing, @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+    private var callsOnPool = 0
+
+    var callCount: Int { lock.withLock { calls } }
+    var callsOnCooperativePool: Int { lock.withLock { callsOnPool } }
+
+    func verify(_ token: PeerAuditToken) -> PeerRequirementResult {
+        record()
+        return .satisfied
+    }
+
+    func describe(_ token: PeerAuditToken) -> PeerDescription {
+        record()
+        return PeerFixture.localTerminal()
+    }
+
+    private func record() {
+        let onPool = isOnCooperativePool()
+        lock.withLock {
+            calls += 1
+            if onPool { callsOnPool += 1 }
+        }
+    }
+}
+
 /// Answers with `response`, or holds every request until it is released or cancelled.
 @MainActor
 final class ScriptedHandler: IPCRequestHandling {

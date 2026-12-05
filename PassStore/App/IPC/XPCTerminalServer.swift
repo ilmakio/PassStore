@@ -240,10 +240,11 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
         // (finding N3).
         connection.requestDeadline = .now() + configuration.requestTimeout
         scheduleRequestTimeout(connection)
-        // Describing walks the process tree and reads code signatures: off this queue. The
-        // tool sends nothing more before the reply (`XPCMessageClient`'s send order).
+        // Describing walks the process tree, reads code signatures and asks the main thread
+        // about running apps: off this queue, and off Swift's cooperative pool (`BlockingWork`).
+        // The tool sends nothing more before the reply (`XPCMessageClient`'s send order).
         let describer = describer
-        Task.detached { [weak self, connection] in
+        BlockingWork.start { [weak self, connection] in
             let peer = describer.describe(token)
             self?.queue.async { self?.described(connection, as: peer, reply: reply) }
         }

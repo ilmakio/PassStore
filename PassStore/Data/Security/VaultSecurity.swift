@@ -1066,10 +1066,12 @@ final class VaultSessionManager {
             }
             let envelope = try vaultStore.loadEnvelope()
             // `SecItemCopyMatching` blocks its thread for as long as the Touch ID sheet is up,
-            // so it cannot run on the main actor without freezing the window behind the sheet.
+            // so it cannot run on the main actor without freezing the window behind the sheet,
+            // nor on Swift's cooperative pool, where a few such waits leave nothing to run the
+            // rest of the app (`BlockingWork`).
             let keyStore = self.keyStore
             let cryptoService = self.cryptoService
-            var opened = try await Task.detached(priority: .userInitiated) { () -> (Data, VaultSnapshot) in
+            var opened = try await BlockingWork.run { () -> (Data, VaultSnapshot) in
                 var vaultKey = try keyStore.readVaultKey(prompt: "Unlock PassStore")
                 do {
                     return (vaultKey, try cryptoService.decryptVault(envelope, using: vaultKey))
@@ -1077,7 +1079,7 @@ final class VaultSessionManager {
                     VaultCryptoService.overwrite(&vaultKey)
                     throw error
                 }
-            }.value
+            }
             defer { Self.overwrite(&opened.0) }
             try requireCurrentSecurityOperation(operation, expectedState: .locked)
             // Format 1 has no feature list, so it is read-write, unless it is an older copy of a
@@ -2481,12 +2483,12 @@ extension VaultSessionManager {
         let opened: VaultFormatV2Reader.Opened
         do {
             // `SecItemCopyMatching` blocks while the Touch ID sheet is up; see `unlockWithBiometrics`.
-            opened = try await Task.detached(priority: .userInitiated) {
+            opened = try await BlockingWork.run {
                 var data = try keys.readFormatV2Key(vaultID: preamble.vaultID, prompt: "Unlock PassStore")
                 let material = SensitiveBytes(consuming: &data)
                 defer { material.wipe() }
                 return try reader.open(container, restoringKey: material, slotProof: flag.slotProof)
-            }.value
+            }
         } catch VaultCryptoError.vaultKeyChangedElsewhere {
             formatV2LocalState.removeTouchIDFlag(for: preamble.vaultID)
             try? keys.deleteFormatV2Key(vaultID: preamble.vaultID)
