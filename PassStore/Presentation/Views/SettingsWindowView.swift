@@ -3,7 +3,7 @@ import SwiftUI
 /// The content of the `Settings` scene.
 ///
 /// The panes are built only while the vault is open and setup is over (`settingsAvailability`).
-/// Locking replaces them with a placeholder, so whatever a pane had presented — changing the
+/// Locking replaces each one with a placeholder, so whatever a pane had presented — changing the
 /// master password, the sharing key, contacts, erasing the vault — goes with it, drafts
 /// included, the same way dismissing the old Settings sheet took them down. The panes are also
 /// rebuilt per unlock (`lockGeneration`), so nothing typed before a lock is waiting after it.
@@ -23,12 +23,28 @@ struct SettingsWindowView: View {
             }
     }
 
-    @ViewBuilder
+    /// Always the tab view, whatever the vault's state. Swapping the tab view itself in and out
+    /// (for the locked placeholder, or with `.id` on every unlock) left the Settings window's
+    /// toolbar with one blank tab: SwiftUI builds that toolbar once for the window and does not
+    /// rebuild it when the root view changes. The tabs stay; what each tab shows changes.
     private var content: some View {
-        switch viewModel.settingsAvailability {
+        AppSettingsView(settings: viewModel.container.settings, viewModel: viewModel)
+    }
+}
+
+/// What one Settings tab shows: its pane while the vault is open, otherwise the placeholder.
+///
+/// The pane is rebuilt per unlock (`lockGeneration`), so nothing typed before a lock is waiting
+/// after it, and locking tears it down along with anything it presented.
+struct SettingsPaneGate<Pane: View>: View {
+    let availability: SettingsAvailability
+    let lockGeneration: Int
+    @ViewBuilder let pane: () -> Pane
+
+    var body: some View {
+        switch availability {
         case .available:
-            AppSettingsView(settings: viewModel.container.settings, viewModel: viewModel)
-                .id(viewModel.lockGeneration)
+            pane().id(lockGeneration)
         case .locked:
             SettingsUnavailablePlaceholder(
                 title: "PassStore Is Locked",
