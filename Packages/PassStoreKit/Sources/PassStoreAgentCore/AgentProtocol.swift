@@ -18,10 +18,10 @@ import Foundation
 /// | `….agent.app` | app → agent | `register` | `protocol`, `build` | none (refused if attached) |
 /// | | agent → app | `registered` | — | this registration's link listener, required |
 /// | | agent → app | `refused` | `reason` (`unsupportedProtocol`, `otherBuild`, `alreadyRegistered`) | — |
-/// | `….agent.cli` | tool → agent | `endpoint` | `protocol` | — |
+/// | `….agent.cli` | tool → agent | `endpoint` | `protocol`, optional `launch` (`false`: never open the app) | — |
 /// | | agent → tool | `appStarting` | — | — |
 /// | | agent → tool | `endpoint` | — | the app's listener |
-/// | | agent → tool | `appUnavailable` | `reason` (`timedOut`, `launchFailed`, `busy`, `terminalAccessOff`) | — |
+/// | | agent → tool | `appUnavailable` | `reason` (`timedOut`, `launchFailed`, `busy`, `notRunning`, `terminalAccessOff`) | — |
 /// | | agent → tool | `unsupportedProtocol` | `agentProtocol` | — |
 ///
 /// The app's endpoint never travels on the Mach service (review F1 of PR 3): the opening
@@ -77,7 +77,12 @@ public enum AgentAppReply: Hashable, Sendable {
 
 /// Tool → agent, on `….agent.cli`.
 public enum AgentToolRequest: Hashable, Sendable {
+    /// The app's endpoint; the agent opens the app if it is not registered (X4).
     case endpoint
+    /// The app's endpoint only if the app is registered now: the agent never opens it, and
+    /// answers `appUnavailable(.notRunning)` instead. `passstore status` and a pre-commit
+    /// `scan --staged` (D10) ask this way. On the wire: `endpoint` with `"launch": false`.
+    case endpointIfRunning
     case otherProtocol(Int)
 }
 
@@ -90,6 +95,8 @@ public enum AgentAppUnavailable: String, Hashable, Sendable, CaseIterable {
     case busy
     /// The app is running for the SSH agent only: terminal access is off.
     case terminalAccessOff
+    /// The app is not registered and the tool asked not to open it (`endpointIfRunning`).
+    case notRunning
 }
 
 /// Agent → tool. `appStarting` may precede the final reply; every other reply is final.
@@ -124,6 +131,7 @@ public enum AgentCodec {
     public static func encode(_ request: AgentToolRequest) -> [UInt8] {
         switch request {
         case .endpoint: object(["type": "endpoint", "protocol": AgentProtocol.version])
+        case .endpointIfRunning: object(["type": "endpoint", "protocol": AgentProtocol.version, "launch": false])
         case let .otherProtocol(version): object(["type": "endpoint", "protocol": version])
         }
     }
@@ -143,8 +151,17 @@ public enum AgentCodec {
         guard type == "endpoint" else { throw .unknownType }
         let version = try integer(fields, "protocol")
         guard version == AgentProtocol.version else { return .otherProtocol(version) }
-        try requireKeys(fields, ["type", "protocol"])
-        return .endpoint
+        guard fields["launch"] != nil else {
+            try requireKeys(fields, ["type", "protocol"])
+            return .endpoint
+        }
+        try requireKeys(fields, ["type", "protocol", "launch"])
+        // A JSON boolean only (`NSNumber` of the boolean type), and only `false`: `true` is
+        // the default and is never sent, so one request has one spelling.
+        guard let launch = fields["launch"] as? NSNumber, CFGetTypeID(launch) == CFBooleanGetTypeID(), !launch.boolValue else {
+            throw .invalidField("launch")
+        }
+        return .endpointIfRunning
     }
 
     // MARK: Replies

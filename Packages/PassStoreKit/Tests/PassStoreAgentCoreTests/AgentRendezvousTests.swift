@@ -44,6 +44,15 @@ struct AgentRendezvousTests {
         #expect(rendezvous.waitingToolCount == 0)
     }
 
+    @Test func aToolThatMustNotOpenTheAppIsToldItIsNotRunning() {
+        var rendezvous = Rendezvous()
+        #expect(Self.steps(rendezvous.toolRequested(1, now: t0, opensApp: false)) == [.unavailable(1, .notRunning)])
+        #expect(rendezvous.waitingToolCount == 0)
+        #expect(rendezvous.isIdle)
+        _ = rendezvous.appRegistered(id: 1, endpoint: "e1")
+        #expect(Self.steps(rendezvous.toolRequested(2, now: t0, opensApp: false)) == [.give(2, "e1")])
+    }
+
     @Test func toolsWaitingTogetherOpenTheAppOnce() {
         var rendezvous = Rendezvous(configuration: .init(launchTimeout: 10))
         #expect(Self.steps(rendezvous.toolRequested(1, now: t0)) == [.starting(1), .open(1), .wake(t0 + 10)])

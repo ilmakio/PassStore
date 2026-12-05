@@ -84,6 +84,26 @@ struct AgentServiceTests {
         #expect(await tool.finalReply() == .appUnavailable(.launchFailed))
     }
 
+    @Test func aToolThatMustNotOpenTheAppIsToldItIsNotRunning() async throws {
+        let agent = try Agent(launchTimeout: 120)
+        let tool = try ToolClient(agent)
+        try tool.client.send(AgentCodec.encode(AgentToolRequest.endpointIfRunning))
+        #expect(await tool.firstReply() == .appUnavailable(.notRunning))
+        #expect(await tool.waitForClose() != nil)
+        #expect(agent.launcher.openCount == 0)
+        #expect(agent.service.waitingToolCount == 0)
+
+        // Once the app is registered, the same request gets the endpoint.
+        let app = try FakeApp()
+        let registration = try app.register(with: agent)
+        #expect(await registration.reply() == .registered)
+        let second = try ToolClient(agent)
+        try second.client.send(AgentCodec.encode(AgentToolRequest.endpointIfRunning))
+        #expect(await second.finalReply() == .endpoint)
+        #expect(second.endpoint != nil)
+        #expect(agent.launcher.openCount == 0)
+    }
+
     @Test func theRegistrationEndsWithTheAppsConnection() async throws {
         let agent = try Agent(launchTimeout: 120)
         let app = try FakeApp()

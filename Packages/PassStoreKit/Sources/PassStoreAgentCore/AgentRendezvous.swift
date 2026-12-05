@@ -96,9 +96,12 @@ public struct AgentRendezvous<Endpoint, Tool: Hashable> {
         if registration?.id == id { registration = nil }
     }
 
-    public mutating func toolRequested(_ tool: Tool, now: Date) -> [Action] {
+    /// - Parameter opensApp: `false` for `endpointIfRunning`: without a registration the tool
+    ///   is told `notRunning` at once, and nothing is opened or waited for.
+    public mutating func toolRequested(_ tool: Tool, now: Date, opensApp: Bool = true) -> [Action] {
         if let registration { return [.giveEndpoint(tool, registration.endpoint)] }
         guard !waiters.contains(where: { $0.tool == tool }) else { return [] }
+        guard opensApp else { return [.tellUnavailable(tool, .notRunning)] }
         guard waiters.count < configuration.maximumWaiters else { return [.tellUnavailable(tool, .busy)] }
         let deadline = now.addingTimeInterval(configuration.launchTimeout)
         waiters.append(Waiter(tool: tool, deadline: deadline))

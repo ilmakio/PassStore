@@ -27,7 +27,8 @@ public protocol AgentAppLaunching: Sendable {
 ///   proved, on the link, to be our agent (review F1 of PR 3).
 /// - `….agent.cli` (`toolService`): every peer is held to `Configuration.toolRequirement` (the
 ///   `passstore` tool, our team). One message per connection: `endpoint`, answered with the
-///   endpoint, or `appStarting` and later the endpoint or `appUnavailable`. The agent ends the
+///   endpoint, or `appStarting` and later the endpoint or `appUnavailable` (`endpoint` with
+///   `launch: false` never opens the app: `appUnavailable(.notRunning)` instead). The agent ends the
 ///   connection after its final reply; a second message from the tool ends it at once.
 /// - **SSH** (`Configuration.sshSocket`, only while the SSH agent is on): the agent serves
 ///   `~/.passstore/agent.sock` and relays each frame to the app over the link, and the app's
@@ -486,9 +487,9 @@ public final class AgentService: @unchecked Sendable {
                 refusalCounts[.unsupportedProtocol, default: 0] += 1
                 try? peer.send(AgentCodec.encode(AgentToolReply.unsupportedProtocol(agentProtocol: AgentProtocol.version)))
                 peer.cancel()
-            case .endpoint:
+            case .endpoint, .endpointIfRunning:
                 tools[peer.id] = peer
-                perform(rendezvous.toolRequested(peer.id, now: now()))
+                perform(rendezvous.toolRequested(peer.id, now: now(), opensApp: request == .endpoint))
             }
         case let .closed(peer, _):
             answered.remove(ObjectIdentifier(peer))
