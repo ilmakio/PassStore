@@ -375,6 +375,7 @@ struct XPCTerminalServerTests {
         let client = try XPCTestClient(server)
         try client.hello()
         #expect(await eventuallyAcrossThreads { describer.entered })
+        #expect(!describer.enteredOnCooperativePool)
 
         #expect(await eventuallyAcrossThreads({ client.closure != nil }, timeout: 5))
         #expect(client.messages.map(\.errorCode) == [.malformedRequest])
@@ -404,6 +405,49 @@ struct XPCTerminalServerTests {
         describer.release()
         try await Task.sleep(for: .milliseconds(200))
         #expect(handler.finished.isEmpty && handler.refusals.isEmpty && handler.requests.isEmpty)
+    }
+
+    /// A description outlives its connection, and each one holds a GCD thread while it waits
+    /// (in the app, for the main thread). A requester that says hello and hangs up at once, again
+    /// and again, frees its listener slot every time; the descriptions still running must stay
+    /// within `maximumConnections`, and a hello beyond that is refused until they come back.
+    @Test func descriptionsThatOutliveTheirConnectionsAreBounded() async throws {
+        let handler = ScriptedHandler()
+        let describer = GatedDescriber()
+        defer { describer.release() }
+        let server = try makeServer(handler: handler, describer: describer) { $0.maximumConnections = 2 }
+        defer { server.stop() }
+        let hello = ClientMessage.hello(ClientHello(proto: 3, cliVersion: "2.0.0", cliBuild: "1", auditToken: try PeerAuditToken.current().data))
+
+        for attempt in 1...4 {
+            let client = try RawXPCTestClient(server)
+            try client.send(hello)
+            if attempt <= 2 {
+                #expect(await eventuallyAcrossThreads { describer.enteredCount == attempt })
+            } else {
+                #expect(await eventuallyAcrossThreads { client.isClosed })
+                #expect(client.messages.map(\.errorCode) == [.unavailable])
+            }
+            client.cancel()
+            #expect(await eventuallyAcrossThreads { server.connectionCount == 0 })
+        }
+        #expect(describer.enteredCount == 2)
+        #expect(server.describesInFlightCount == 2)
+        #expect(server.refusals == [.tooManyBeingDescribed: 2])
+        // Every hello reached the server: the listener refused nobody.
+        #expect(server.listenerRefusals.isEmpty)
+
+        describer.release()
+        #expect(await eventuallyAcrossThreads { server.describesInFlightCount == 0 })
+        // The connections described are gone: nothing was introduced to the handler.
+        #expect(handler.finished.isEmpty && handler.refusals.isEmpty && handler.requests.isEmpty)
+        let client = try XPCTestClient(server)
+        try client.hello()
+        #expect(await client.waitForMessages(1))
+        guard case .hello? = client.messages.first else {
+            Issue.record("expected the app's hello, got \(client.messages)")
+            return
+        }
     }
 
     /// N1: a message the listener delivers after the server closed its connection (here, the
@@ -637,13 +681,22 @@ extension XPCTerminalServerTests {
 nonisolated final class GatedDescriber: IPCPeerDescribing, @unchecked Sendable {
     private let gate = DispatchSemaphore(value: 0)
     private let state = NSLock()
-    private var hasEntered = false
+    private var entries = 0
+    private var hasEnteredOnPool = false
     private var isReleased = false
 
-    var entered: Bool { state.withLock { hasEntered } }
+    var entered: Bool { state.withLock { entries > 0 } }
+    /// Descriptions that have started, released or not.
+    var enteredCount: Int { state.withLock { entries } }
+    /// Whether the description that waits here held a thread of Swift's cooperative pool.
+    var enteredOnCooperativePool: Bool { state.withLock { hasEnteredOnPool } }
 
     func describe(_ token: PeerAuditToken) -> PeerDescription {
-        state.withLock { hasEntered = true }
+        let onPool = isOnCooperativePool()
+        state.withLock {
+            entries += 1
+            if onPool { hasEnteredOnPool = true }
+        }
         gate.wait()
         gate.signal()
         return PeerFixture.localTerminal()
@@ -685,6 +738,11 @@ nonisolated final class RawXPCTestClient: @unchecked Sendable {
 
     var messages: [ServerMessage] { lock.withLock { received } }
     var isClosed: Bool { lock.withLock { closed } }
+
+    /// Hangs up.
+    func cancel() {
+        xpc_connection_cancel(connection)
+    }
 
     func send(_ message: ClientMessage) throws {
         xpc_connection_send_message(connection, XPCEnvelope.message(carrying: try MessageCodec.encode(message)))

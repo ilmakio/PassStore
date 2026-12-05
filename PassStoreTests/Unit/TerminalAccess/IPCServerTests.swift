@@ -16,11 +16,12 @@ struct IPCServerTests {
         in directory: TemporarySocketDirectory,
         handler: ScriptedHandler,
         verifier: any IPCPeerVerifying = AcceptingVerifier(),
+        describer: any IPCPeerDescribing = FixedDescriber(),
         configure: (inout IPCServer.Configuration) -> Void = { _ in }
     ) throws -> IPCServer {
         var configuration = IPCServer.Configuration(socketPath: try directory.socketPath, app: app)
         configure(&configuration)
-        return IPCServer(configuration: configuration, verifier: verifier, describer: FixedDescriber(), handler: handler)
+        return IPCServer(configuration: configuration, verifier: verifier, describer: describer, handler: handler)
     }
 
     // MARK: Socket
@@ -357,6 +358,37 @@ struct IPCServerTests {
         }
         #expect(error.code == .malformedRequest)
         #expect(handler.requests.isEmpty)
+    }
+
+    /// Checking and describing the requester can wait on other processes and on the main
+    /// thread, so it never runs on Swift's cooperative pool, and neither does the wait for the
+    /// hang-up watch. Blocking waits there once stopped whole CI runs.
+    @Test func theRequesterIsCheckedAndDescribedOffTheCooperativePool() async throws {
+        // The probe tells a pool thread from another one.
+        #expect(await Task.detached { isOnCooperativePool() }.value)
+        #expect(!isOnCooperativePool())
+
+        let directory = try TemporarySocketDirectory()
+        defer { directory.remove() }
+        let handler = ScriptedHandler()
+        let checks = PoolRecordingPeerChecks()
+        let watchStops = PoolRecordingPeerChecks()
+        let server = try makeServer(in: directory, handler: handler, verifier: checks, describer: checks) {
+            $0.afterHangUpWatchStopped = { watchStops.record() }
+        }
+        try server.start()
+        defer { server.stop() }
+
+        let client = try TestIPCClient(path: try directory.socketPath)
+        try client.hello()
+        try client.send(.status(StatusRequest()))
+        #expect(await client.receiveAll().last == .status(StatusResult(isLocked: false)))
+        // The check at capture, the description, and the checks before and after handling.
+        #expect(checks.callCount >= 4)
+        #expect(checks.callsOnCooperativePool == 0)
+        // The wait for the hang-up watch's thread.
+        #expect(watchStops.callCount == 1)
+        #expect(watchStops.callsOnCooperativePool == 0)
     }
 
     // MARK: Tear-down

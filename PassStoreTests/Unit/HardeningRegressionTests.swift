@@ -144,7 +144,7 @@ struct HardeningRegressionTests {
         session.lock()
         defer { keyStore.releaseAllReads() }
 
-        // The Keychain read runs on a detached task, so its start is awaited rather than hoped for.
+        // The Keychain read runs on another thread, so its start is awaited rather than hoped for.
         var startedReads = keyStore.startedReads.makeAsyncIterator()
         let first = Task { await session.unlockWithBiometrics() }
         #expect(await startedReads.next() == 0)
@@ -168,6 +168,8 @@ struct HardeningRegressionTests {
         #expect(await second.value)
         #expect(!session.isBusy)
         #expect(!session.isPresentingBiometricPrompt)
+        // Both reads blocked at once: on the pool, that took two of the runner's three threads.
+        #expect(keyStore.readsOnCooperativePool == 0)
     }
 
     @Test func metadataWriteFailureCannotReturnFalseWhileLeavingTheVaultUnlocked() {
@@ -1367,6 +1369,7 @@ nonisolated private final class BlockingBiometricKeyStore: VaultKeyStore, @unche
     private let lock = NSLock()
     private var key: Data?
     private var readCount = 0
+    private var readsOnPool = 0
     private let releases = [DispatchSemaphore(value: 0), DispatchSemaphore(value: 0)]
     private let startedReadsContinuation: AsyncStream<Int>.Continuation
 
@@ -1379,6 +1382,9 @@ nonisolated private final class BlockingBiometricKeyStore: VaultKeyStore, @unche
     }
 
     var startedReadCount: Int { lock.withLock { readCount } }
+    /// Reads that blocked a thread of Swift's cooperative pool, as a read waiting for the
+    /// Touch ID sheet must not.
+    var readsOnCooperativePool: Int { lock.withLock { readsOnPool } }
 
     func saveVaultKey(_ key: Data, requireBiometrics: Bool) throws {
         guard requireBiometrics, key.count == 32 else { throw VaultKeyStoreError.invalidData }
@@ -1386,9 +1392,11 @@ nonisolated private final class BlockingBiometricKeyStore: VaultKeyStore, @unche
     }
 
     func readVaultKey(prompt: String) throws -> Data {
+        let onPool = isOnCooperativePool()
         let (index, storedKey): (Int, Data?) = lock.withLock {
             let index = readCount
             readCount += 1
+            if onPool { readsOnPool += 1 }
             return (index, key)
         }
         guard index < releases.count else { throw VaultKeyStoreError.invalidData }

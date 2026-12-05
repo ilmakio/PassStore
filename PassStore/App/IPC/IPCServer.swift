@@ -205,6 +205,9 @@ nonisolated final class IPCServer: @unchecked Sendable {
         /// to make capture happen late, as when the app was paused (`SIGSTOP`) or busy while
         /// the connection waited in the listen queue — the timing an attacker can choose.
         var beforeCapture: (@Sendable (Int32) -> Void)?
+        /// Runs right after the hang-up watch of a handled request has stopped, on the thread
+        /// that waited for it. Nil in the app; tests use it to see where that wait ran.
+        var afterHangUpWatchStopped: (@Sendable () -> Void)?
         /// Time from `connect()` to a complete `hello`.
         /// The app speaks first, so a tool answers its challenge at once: a silent client is
         /// refused (and counted) after this.
@@ -449,12 +452,20 @@ nonisolated final class IPCServer: @unchecked Sendable {
 
         // 1. Who is it? The token is remembered: the kernel reports whichever process used the
         // socket last, in the image it runs now, so it is checked again at every step below
-        // (`PeerBinding`). A refusal here is logged and counted like any other.
-        configuration.beforeCapture?(connection.descriptor)
-        guard let binding = try? PeerBinding.capture(socket: connection.descriptor) else { return }
-        let token = binding.token
-        guard verifier.verify(token).isSatisfied else {
-            await reportRefusal(id, observed: describer.describe(token), reason: "requirementNotSatisfied")
+        // (`PeerBinding`). A refusal here is logged and counted like any other. The requester is
+        // also described now, at capture. Capturing, checking the code signature and describing
+        // can wait on other processes and on the main thread (`AppProcessInfoSource`), so they
+        // run off Swift's cooperative pool (`BlockingWork`).
+        guard let captured = await BlockingWork.run({ [self] () -> CapturedPeer? in
+            configuration.beforeCapture?(connection.descriptor)
+            guard let binding = try? PeerBinding.capture(socket: connection.descriptor) else { return nil }
+            let isSatisfied = verifier.verify(binding.token).isSatisfied
+            return CapturedPeer(binding: binding, isSatisfied: isSatisfied, peer: describer.describe(binding.token))
+        }) else { return }
+        let binding = captured.binding
+        let peer = captured.peer
+        guard captured.isSatisfied else {
+            await reportRefusal(id, observed: peer, reason: "requirementNotSatisfied")
             await connection.send(.error(ErrorResponse(
                 code: .unavailable,
                 message: "PassStore accepts requests only from the passstore tool inside its own app bundle."
@@ -462,10 +473,8 @@ nonisolated final class IPCServer: @unchecked Sendable {
             return
         }
 
-        // 2. Describe the requester now, at capture, and hold it to its session's and its app's
-        // share of the connections (a new pty is a new session, not a new app) before it is
-        // sent anything.
-        let peer = describer.describe(token)
+        // 2. Hold the requester to its session's and its app's share of the connections (a new
+        // pty is a new session, not a new app) before it is sent anything.
         let session = OriginClassifier.classify(peer).sessionAnchor
         let application = session?.application
         if let session {
@@ -559,7 +568,7 @@ nonisolated final class IPCServer: @unchecked Sendable {
             await connection.send(.error(ErrorResponse(code: .malformedRequest, message: "The hello did not carry this connection's challenge.")))
             return
         }
-        switch checkBinding(binding, on: connection) {
+        switch await checkBindingOffPool(binding, on: connection) {
         case .intact: break
         case .peerGone: return
         case let .broken(current):
@@ -597,7 +606,7 @@ nonisolated final class IPCServer: @unchecked Sendable {
 
         // 6. The request must come from the process that was checked and is shown in the
         // prompt. Then hand it over while watching for the tool going away.
-        switch checkBinding(binding, on: connection) {
+        switch await checkBindingOffPool(binding, on: connection) {
         case .intact: break
         case .peerGone: return
         case let .broken(current):
@@ -608,12 +617,16 @@ nonisolated final class IPCServer: @unchecked Sendable {
             Task { @MainActor [weak handler] in handler?.cancel(id) }
         }
         let response = await handler.handle(request, context: context)
-        watch.stop()
+        // `stop()` waits for the watch's thread to end.
+        await BlockingWork.run { [configuration] in
+            watch.stop()
+            configuration.afterHangUpWatchStopped?()
+        }
         // 7. Nothing goes out unless the same process is still the one on the connection; then
         // the connection is shut down at once. A process that merely waits on a shared
         // descriptor (`poll`, `select`) cannot be detected and can still read this one answer:
         // only the tool's descriptor hygiene prevents that.
-        switch checkBinding(binding, on: connection) {
+        switch await checkBindingOffPool(binding, on: connection) {
         case .intact:
             await connection.send(response)
             connection.shutDown()
@@ -651,6 +664,19 @@ nonisolated final class IPCServer: @unchecked Sendable {
 
     /// Refusals not reported individually (over `maximumRefusalReportsPerSecond`).
     var droppedRefusalReportCount: Int { lock.withLock { droppedRefusalReports } }
+
+    /// The peer as captured when the connection was accepted.
+    private struct CapturedPeer: Sendable {
+        let binding: PeerBinding
+        let isSatisfied: Bool
+        let peer: PeerDescription
+    }
+
+    /// `checkBinding`, off Swift's cooperative pool: the code requirement check can wait on
+    /// other processes.
+    private func checkBindingOffPool(_ binding: PeerBinding, on connection: IPCConnection) async -> PeerBindingCheck {
+        await BlockingWork.run { [self] in checkBinding(binding, on: connection) }
+    }
 
     /// Re-reads the peer token and holds it to the captured one and to the code requirement.
     private func checkBinding(_ binding: PeerBinding, on connection: IPCConnection) -> PeerBindingCheck {
