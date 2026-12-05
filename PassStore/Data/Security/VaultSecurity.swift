@@ -2424,6 +2424,11 @@ extension VaultSessionManager {
         } catch {
             formatV2LocalState.removeTouchIDFlag(for: vaultID)
             settings.biometricsEnabled = false
+            // This build cannot use the Keychain at all: it could not have stored a key, and it
+            // cannot remove one either. Say that once, plainly, instead of a removal failure.
+            if error.isMissingKeychainEntitlement {
+                return Self.touchIDUnavailableInThisBuildMessage
+            }
             // The item is replaced by deleting it, then adding the new one: when the delete is what
             // failed, the item may still hold an earlier key (after a rotation, the retired one).
             // Touch ID is off now, so every password unlock tries to remove it again.
@@ -2436,11 +2441,18 @@ extension VaultSessionManager {
         }
     }
 
+    static let touchIDUnavailableInThisBuildMessage =
+        "Touch ID is not available in this build of PassStore, because it cannot use the Keychain. Touch ID is now off for this vault; unlock with your master password."
+
     /// Flag first, then the item, so the flag never offers a key that is not there.
     private func removeFormatV2TouchID(vaultID: Data) -> String? {
         formatV2LocalState.removeTouchIDFlag(for: vaultID)
         do {
             try formatV2Keys?.deleteFormatV2Key(vaultID: vaultID)
+            return nil
+        } catch where error.isMissingKeychainEntitlement {
+            // A build without Keychain access can neither see nor remove the item; a build that
+            // has access removes it at its next unlock, since Touch ID stays off until then.
             return nil
         } catch {
             return "Touch ID is disabled, but its old Keychain item could not be removed: \(error.localizedDescription)"

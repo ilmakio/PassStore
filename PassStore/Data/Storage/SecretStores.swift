@@ -24,6 +24,17 @@ enum VaultKeyStoreError: LocalizedError {
     }
 }
 
+extension Error {
+    /// The build cannot use the Keychain at all (an unsigned or ad-hoc build lacks the
+    /// entitlement), so nothing can be stored, read or removed there, and retrying won't help.
+    var isMissingKeychainEntitlement: Bool {
+        if case let VaultKeyStoreError.unexpectedStatus(status) = self {
+            return status == errSecMissingEntitlement
+        }
+        return false
+    }
+}
+
 nonisolated final class KeychainVaultKeyStore: VaultKeyStore, @unchecked Sendable {
     fileprivate let service: String
     private let account: String
