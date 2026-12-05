@@ -263,7 +263,7 @@ actor AgentRegistration {
                 do {
                     try await other.unregister()
                 } catch {
-                    state = .failed(error.localizedDescription)
+                    state = .failed(Self.reason(for: error, removing: true))
                     return state
                 }
             }
@@ -288,7 +288,7 @@ actor AgentRegistration {
             if decision == .reregister { try await service.unregister() }
             try service.register()
         } catch {
-            state = service.status == .requiresApproval ? .requiresApproval : .failed(error.localizedDescription)
+            state = service.status == .requiresApproval ? .requiresApproval : .failed(Self.reason(for: error, removing: false))
             if state == .requiresApproval { recorded = current }
             return state
         }
@@ -299,6 +299,49 @@ actor AgentRegistration {
         case .notRegistered, .notFound: state = .failed("macOS did not keep PassStore Agent registered.")
         }
         return state
+    }
+
+    /// What Settings says when `SMAppService` throws: a sentence that says what to do, not
+    /// "The operation couldn’t be completed. Operation not permitted". macOS answers `EPERM`
+    /// when it will not register this agent at all, for example when the agent is not
+    /// sandboxed like the app ("SMAppService target executable must be sandboxed because the
+    /// app is sandboxed"): a build or signing problem the owner fixes by reinstalling. A
+    /// registration waiting for approval in Login Items is not a failure and never gets here.
+    nonisolated static func reason(for error: any Error, removing: Bool) -> String {
+        let reinstall = "Install PassStore again from its official download, then turn this on again."
+        for error in Self.errorChain(error) {
+            let serviceManagement = error.domain == SMAppServiceErrorDomain || error.domain == (kSMErrorDomainFramework as String)
+            if (error.domain == NSPOSIXErrorDomain || serviceManagement) && error.code == Int(EPERM) {
+                return "macOS did not allow PassStore Agent to run in the background (operation not permitted). "
+                    + "This copy of PassStore may be damaged or signed incorrectly. " + reinstall
+            }
+            guard serviceManagement else { continue }
+            switch error.code {
+            case kSMErrorLaunchDeniedByUser:
+                return "PassStore Agent is turned off in Login Items. Allow PassStore in System Settings › General › Login Items, then choose Check Again."
+            case kSMErrorInvalidSignature, kSMErrorToolNotValid:
+                return "macOS did not accept PassStore Agent’s signature. " + reinstall
+            case kSMErrorJobPlistNotFound, kSMErrorInvalidPlist:
+                return "This copy of PassStore is missing part of PassStore Agent. " + reinstall
+            case kSMErrorServiceUnavailable:
+                return "macOS’s background item service did not answer. Choose Check Again in a moment."
+            default:
+                continue
+            }
+        }
+        let action = removing ? "remove" : "register"
+        return "macOS could not \(action) PassStore Agent: \(error.localizedDescription)"
+    }
+
+    /// The error and the errors underneath it, outermost first.
+    private nonisolated static func errorChain(_ error: any Error) -> [NSError] {
+        var chain: [NSError] = []
+        var next: NSError? = error as NSError
+        while let current = next, chain.count < 8 {
+            chain.append(current)
+            next = current.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return chain
     }
 
     @discardableResult
@@ -313,7 +356,7 @@ actor AgentRegistration {
             do {
                 try await service.unregister()
             } catch {
-                state = .failed(error.localizedDescription)
+                state = .failed(Self.reason(for: error, removing: true))
                 return state
             }
         case .notRegistered, .notFound:

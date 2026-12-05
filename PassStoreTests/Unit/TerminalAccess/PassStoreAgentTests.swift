@@ -4,6 +4,7 @@ import Foundation
 import PassStoreAgentCore
 @_spi(Testing) import PassStoreIPC
 import Synchronization
+import ServiceManagement
 import Testing
 import XPC
 @testable import PassStore
@@ -29,6 +30,9 @@ nonisolated final class FakeAgentServiceManager: AgentServiceManaging, @unchecke
         var status: AgentServiceStatus
         var statusAfterRegister: AgentServiceStatus = .enabled
         var registerError: (any Error)?
+        /// What launchd reports after `register` threw (`requiresApproval` when the owner has
+        /// not allowed the item yet).
+        var statusAfterFailedRegister: AgentServiceStatus?
         var unregisterError: (any Error)?
         var calls: [String] = []
         var callsOnMainThread = 0
@@ -61,6 +65,11 @@ nonisolated final class FakeAgentServiceManager: AgentServiceManaging, @unchecke
         set { state.withLock { $0.registerError = newValue } }
     }
 
+    var statusAfterFailedRegister: AgentServiceStatus? {
+        get { state.withLock { $0.statusAfterFailedRegister } }
+        set { state.withLock { $0.statusAfterFailedRegister = newValue } }
+    }
+
     var unregisterError: (any Error)? {
         get { state.withLock { $0.unregisterError } }
         set { state.withLock { $0.unregisterError = newValue } }
@@ -89,7 +98,10 @@ nonisolated final class FakeAgentServiceManager: AgentServiceManaging, @unchecke
         try state.withLock {
             $0.calls.append("register")
             if pthread_main_np() != 0 { $0.callsOnMainThread += 1 }
-            if let error = $0.registerError { throw error }
+            if let error = $0.registerError {
+                if let status = $0.statusAfterFailedRegister { $0.status = status }
+                throw error
+            }
             // launchd still removing the old job: the new registration collides with it.
             if $0.removing { throw POSIXError(.EBUSY) }
             $0.status = $0.statusAfterRegister
@@ -254,8 +266,53 @@ struct AgentRegistrationTests {
     @Test func aFailedRegistrationIsReportedAndNotRemembered() async {
         let fake = FakeAgentServiceManager()
         fake.registerError = POSIXError(.EPERM)
-        #expect(await registration(fake).turnOn() == .failed(POSIXError(.EPERM).localizedDescription))
+        #expect(await registration(fake).turnOn() == .failed(AgentRegistration.reason(for: POSIXError(.EPERM), removing: false)))
         #expect(recorded == nil)
+    }
+
+    /// macOS refuses with `EPERM` when it will not register the agent at all (an agent that is
+    /// not sandboxed like the app, seen on a signed build). Settings says what to do instead of
+    /// "The operation couldn’t be completed. Operation not permitted".
+    @Test func aRefusedRegistrationSaysWhatToDo() {
+        let refused = [
+            POSIXError(.EPERM) as any Error,
+            NSError(domain: SMAppServiceErrorDomain, code: Int(EPERM)),
+            NSError(domain: SMAppServiceErrorDomain, code: kSMErrorInternalFailure, userInfo: [NSUnderlyingErrorKey: POSIXError(.EPERM) as NSError]),
+        ]
+        for error in refused {
+            let reason = AgentRegistration.reason(for: error, removing: false)
+            #expect(reason.hasPrefix("macOS did not allow PassStore Agent to run in the background"))
+            #expect(reason.contains("Install PassStore again"))
+            #expect(!reason.contains("couldn’t be completed"))
+        }
+        let denied = AgentRegistration.reason(for: NSError(domain: SMAppServiceErrorDomain, code: kSMErrorLaunchDeniedByUser), removing: false)
+        #expect(denied.contains("System Settings › General › Login Items"))
+        #expect(AgentRegistration.reason(for: NSError(domain: SMAppServiceErrorDomain, code: kSMErrorInvalidSignature), removing: false)
+            .hasPrefix("macOS did not accept PassStore Agent’s signature."))
+        #expect(AgentRegistration.reason(for: NSError(domain: SMAppServiceErrorDomain, code: kSMErrorJobPlistNotFound), removing: false)
+            .hasPrefix("This copy of PassStore is missing part of PassStore Agent."))
+        // Anything else keeps macOS's own words, after what PassStore was doing.
+        #expect(AgentRegistration.reason(for: POSIXError(.EBUSY), removing: true)
+            == "macOS could not remove PassStore Agent: \(POSIXError(.EBUSY).localizedDescription)")
+    }
+
+    /// Settings shows the sentence, and approval in Login Items stays its own state.
+    @Test func aRefusedRegistrationIsShownInSettings() async {
+        let fake = FakeAgentServiceManager()
+        fake.registerError = NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+        let state = await registration(fake).turnOn()
+        let shown = TerminalAgentStatusPresentation.make(.active(registration: state, link: .connecting))
+        #expect(shown.title == "Could not register PassStore Agent")
+        #expect(shown.detail.hasPrefix("macOS did not allow PassStore Agent to run in the background"))
+        #expect(!shown.detail.contains("couldn’t be completed"))
+
+        // macOS refusing because the owner has not allowed it yet is "Needs your approval".
+        let waiting = FakeAgentServiceManager()
+        waiting.registerError = NSError(domain: SMAppServiceErrorDomain, code: kSMErrorLaunchDeniedByUser)
+        waiting.statusAfterFailedRegister = .requiresApproval
+        let approval = await registration(waiting).turnOn()
+        #expect(approval == .requiresApproval)
+        #expect(TerminalAgentStatusPresentation.make(.active(registration: approval, link: .connecting)).title == "Needs your approval")
     }
 
     @Test func turningOffUnregistersWhatThisAppRegistered() async {
@@ -286,7 +343,7 @@ struct AgentRegistrationTests {
         record(Self.installed)
         let fake = FakeAgentServiceManager(status: .enabled)
         fake.unregisterError = POSIXError(.EBUSY)
-        #expect(await registration(fake).turnOff() == .failed(POSIXError(.EBUSY).localizedDescription))
+        #expect(await registration(fake).turnOff() == .failed(AgentRegistration.reason(for: POSIXError(.EBUSY), removing: true)))
         #expect(recorded == Self.installed)
     }
 }
@@ -737,6 +794,10 @@ struct TerminalAccessAgentTests {
         let defaults = UserDefaults(suiteName: "PassStoreTerminalAccessAgentTests-\(UUID().uuidString)")!
         let container = AppContainer(inMemory: true, defaults: defaults, pasteboard: PrivatePasteboard())
         let controller = container.terminalAccess
+        // Without the confirmation the flag would not count at all (F7), and the status would be
+        // `.off` whether the agent is there or not.
+        try controller.consent.update { $0.confirmedFeatures.insert(.terminalAccess) }
+        container.settings.terminalAccessEnabled = true
         controller.refresh()
         guard case .unavailable = controller.agentStatus else {
             Issue.record("unexpected status \(controller.agentStatus)")
@@ -795,10 +856,6 @@ struct PassStoreAgentBundleTests {
         #expect(plist["ProcessType"] as? String == "Interactive")
         // Nothing else: no program arguments, environment or sockets the design did not ask for,
         // and no `KeepAlive` or `RunAtLoad` (either one would start the agent without a lookup,
-        // Without the confirmation the flag would not count at all (F7), and the status would be
-        // `.off` whether the agent is there or not.
-        try controller.consent.update { $0.confirmedFeatures.insert(.terminalAccess) }
-        container.settings.terminalAccessEnabled = true
         // against X5's launch on demand).
         #expect(Set(plist.keys) == [
             "Label", "BundleProgram", "AssociatedBundleIdentifiers", "MachServices", "LimitLoadToSessionType", "ProcessType",
