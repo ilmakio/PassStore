@@ -161,6 +161,14 @@ cannot host a Mach service itself, and the owner of the SSH agent socket.
   never from a message) in the background with `--background-request`, once for all the tools
   waiting together, and gives up after 10 s. A launch older than 10 s no longer counts: the
   next request opens the app again.
+- **`run` binds the approval to a file, not a guarantee.** The program's `stat`, `#!` check and
+  cdhash come from one open descriptor (cdhash through `/dev/fd/N`), and the path must still
+  name that file afterwards; the path is checked again just before `execve`. macOS has no
+  `fexecve`, so a writer of the file or its directory can still swap it between that last
+  check and `execve`. Like the environment it hands over, `run` is not a vault-grade boundary
+  (the `run` help says so).
+- **`scan --staged`** without `--strict` has one 25 s deadline for every git command and the
+  whole connection together.
 - **Signed builds only.** Both requirements come from the agent's own team signature; an
   unsigned agent serves nothing and exits.
 - **SSH socket** (`--ssh-agent`, the SSH job only): `~/.passstore` (0700, a real directory
@@ -192,6 +200,14 @@ cannot host a Mach service itself, and the owner of the SSH agent socket.
   "app.makio.PassStore"` and this tool's team: the tool's `hello` (versions and its own audit
   token), then nothing until the app's `hello` has arrived, then the request, events and one
   result. A build mismatch inside the protocol range is only a warning; out of range is exit 7.
+- **`run` binds the approval to a file, not a guarantee.** The program's `stat`, `#!` check and
+  cdhash come from one open descriptor (cdhash through `/dev/fd/N`), and the path must still
+  name that file afterwards; the path is checked again just before `execve`. macOS has no
+  `fexecve`, so a writer of the file or its directory can still swap it between that last
+  check and `execve`. Like the environment it hands over, `run` is not a vault-grade boundary
+  (the `run` help says so).
+- **`scan --staged`** without `--strict` has one 25 s deadline for every git command and the
+  whole connection together.
 - **Signed builds only.** An unsigned or ad-hoc tool connects to nothing ("needs a signed
   build"). No argument or environment variable changes whom it talks to or how it checks them.
 - **Tests** run the tool's code in the test process (`runInProcess`) against the real

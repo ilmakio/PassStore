@@ -126,6 +126,11 @@ public struct StagedFiles {
     public var environment: [String: String]
     /// The longest any one git command may run; it is killed after that.
     public var timeout: TimeInterval = 120
+    /// When set, no git command runs past it (killed then), whatever `timeout` says: one
+    /// budget for all of them (`scan --staged`).
+    public var deadline: ContinuousClock.Instant?
+    /// Called with each git's pid once it started (a test seam).
+    var spawned: (pid_t) -> Void = { _ in }
 
     public init(git: String, workingDirectory: String, environment: [String: String]) {
         self.git = git
@@ -249,6 +254,10 @@ public struct StagedFiles {
     /// streams. `input` is written from another thread so a large answer cannot deadlock the
     /// pipes. A git that runs longer than `timeout` is killed.
     func run(_ arguments: [String], input: Data? = nil) throws(CLIFailure) -> Result {
+        let limit = effectiveTimeout()
+        guard limit > 0 else {
+            throw CLIFailure(.internalError, "git was not run: the check's time ran out.")
+        }
         let child: ChildProcess
         do {
             child = try ChildProcess.spawn(
@@ -262,6 +271,7 @@ public struct StagedFiles {
         } catch {
             throw CLIFailure(.internalError, "git could not be started (\(String(cString: strerror(error.errno)))).")
         }
+        spawned(child.pid)
         if let input, let writer = child.input {
             Thread.detachNewThread {
                 ChildProcess.writeAll(input, to: writer)
@@ -279,13 +289,21 @@ public struct StagedFiles {
         } else {
             finishedReading.signal()
         }
-        guard let status = child.wait(timeout: timeout) else {
+        guard let status = child.wait(timeout: limit) else {
             child.kill()
-            throw CLIFailure(.internalError, "git did not finish within \(Int(timeout)) seconds; it was stopped.")
+            throw CLIFailure(.internalError, "git did not finish within \(Int(limit.rounded(.up))) seconds; it was stopped.")
         }
         // A grandchild that inherited the pipe could keep it open; do not wait for it forever.
         _ = finishedReading.wait(timeout: .now() + 5)
         return Result(status: ChildProcess.exitCode(status) ?? -1, output: collected.data)
+    }
+
+    /// `timeout`, or the time left before `deadline` if that is shorter.
+    func effectiveTimeout() -> TimeInterval {
+        guard let deadline else { return timeout }
+        let left = deadline - ContinuousClock.now
+        let seconds = Double(left.components.seconds) + Double(left.components.attoseconds) / 1e18
+        return min(timeout, max(0, seconds))
     }
 
     final class OutputCollector: @unchecked Sendable {

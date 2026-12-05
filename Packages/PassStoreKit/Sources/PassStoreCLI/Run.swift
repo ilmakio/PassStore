@@ -32,28 +32,50 @@ public struct FileIdentity: Hashable, Sendable {
     public static func of(_ path: String) -> FileIdentity? {
         var status = stat()
         guard stat(path, &status) == 0 else { return nil }
-        return FileIdentity(device: status.st_dev, inode: status.st_ino, size: status.st_size, modified: status.st_mtimespec)
+        return FileIdentity(status)
+    }
+
+    init(device: Int32, inode: UInt64, size: Int64, modified: timespec) {
+        self.device = device
+        self.inode = inode
+        self.size = size
+        self.modified = modified
+    }
+
+    init(_ status: stat) {
+        self.init(device: status.st_dev, inode: status.st_ino, size: status.st_size, modified: status.st_mtimespec)
     }
 }
 
 extension ExecutableIdentity {
     /// The identity `run` reports of the file at `path` (whose `stat` is `identity`): the same
     /// fields, the cdhash of a signed Mach-O, and whether it is a `#!` script.
+    ///
+    /// Reads the path several times; `ExecutableSnapshot.take` reads it once.
     public static func of(_ path: String, identity: FileIdentity) -> ExecutableIdentity {
+        let descriptor = open(path, O_RDONLY | O_CLOEXEC)
+        guard descriptor >= 0 else { return make(identity, cdhash: nil, isScript: false) }
+        defer { close(descriptor) }
+        return make(identity, cdhash: cdhash(ofDescriptor: descriptor), isScript: startsWithShebang(descriptor))
+    }
+
+    static func make(_ identity: FileIdentity, cdhash: Data?, isScript: Bool) -> ExecutableIdentity {
         ExecutableIdentity(
             device: UInt64(UInt32(bitPattern: identity.device)),
             inode: identity.inode,
             size: identity.size,
             modifiedSeconds: Int64(identity.modified.tv_sec),
             modifiedNanoseconds: Int64(identity.modified.tv_nsec),
-            cdhash: cdhash(ofFileAt: path),
-            isScript: startsWithShebang(path)
+            cdhash: cdhash,
+            isScript: isScript
         )
     }
 
-    static func cdhash(ofFileAt path: String) -> Data? {
+    /// The cdhash of the open file `descriptor`, read through `/dev/fd/N`: the same open file,
+    /// whatever the path now names.
+    static func cdhash(ofDescriptor descriptor: Int32) -> Data? {
         var code: SecStaticCode?
-        guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &code) == errSecSuccess, let code else { return nil }
+        guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: "/dev/fd/\(descriptor)") as CFURL, [], &code) == errSecSuccess, let code else { return nil }
         var information: CFDictionary?
         guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &information) == errSecSuccess,
               let hash = (information as? [String: Any])?[kSecCodeInfoUnique as String] as? Data,
@@ -62,12 +84,51 @@ extension ExecutableIdentity {
         return hash
     }
 
-    static func startsWithShebang(_ path: String) -> Bool {
-        let descriptor = open(path, O_RDONLY | O_CLOEXEC)
-        guard descriptor >= 0 else { return false }
-        defer { close(descriptor) }
+    static func startsWithShebang(_ descriptor: Int32) -> Bool {
         var bytes: [UInt8] = [0, 0]
-        return read(descriptor, &bytes, 2) == 2 && bytes == [0x23, 0x21]
+        return pread(descriptor, &bytes, 2, 0) == 2 && bytes == [0x23, 0x21]
+    }
+}
+
+/// What `run` knows of the program before asking PassStore, read from one open file (N2).
+///
+/// The file is opened once (following symbolic links, like `execve`); its `stat`, its first two
+/// bytes and its cdhash all come from that descriptor. The path is then looked up again, and the
+/// snapshot is refused unless it still names the same file (device, inode, size, modification
+/// time), so the approval cannot describe one file while the path names another.
+///
+/// macOS has no `fexecve`: the path is exec'd, not the descriptor. Between the last check
+/// (`Exec.changed`) and `execve` a writer of the file or of its directory can still swap it;
+/// see the `run` help ("not a vault-grade boundary").
+public struct ExecutableSnapshot: Sendable {
+    public var file: FileIdentity
+    public var identity: ExecutableIdentity
+
+    /// `afterReading` runs after the descriptor was read and before the path is checked again
+    /// (a test seam).
+    public static func take(_ path: String, afterReading: () -> Void = {}) throws(CLIFailure) -> ExecutableSnapshot {
+        let descriptor = open(path, O_RDONLY | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            throw CLIFailure.usage("\(TerminalText.clean(path, limit: 200)): cannot be read.", verb: "run")
+        }
+        defer { close(descriptor) }
+        var status = stat()
+        guard fstat(descriptor, &status) == 0, (status.st_mode & S_IFMT) == S_IFREG else {
+            throw CLIFailure.usage("\(TerminalText.clean(path, limit: 200)): not an executable file.", verb: "run")
+        }
+        let file = FileIdentity(status)
+        let identity = ExecutableIdentity.make(
+            file,
+            cdhash: ExecutableIdentity.cdhash(ofDescriptor: descriptor),
+            isScript: ExecutableIdentity.startsWithShebang(descriptor)
+        )
+        afterReading()
+        // The descriptor's file must still be the one at the path, unchanged since `fstat`.
+        var after = stat()
+        guard fstat(descriptor, &after) == 0, FileIdentity(after) == file, FileIdentity.of(path) == file else {
+            throw CLIFailure(.internalError, "\(TerminalText.clean(path, limit: 200)) changed while it was being read; it was not run.")
+        }
+        return ExecutableSnapshot(file: file, identity: identity)
     }
 }
 
@@ -231,7 +292,8 @@ public enum Exec {
     ///
     /// The file must still be the one resolved before the request (same device, inode, size
     /// and modification time), so the approved path cannot be swapped while the approval
-    /// waits.
+    /// waits. A window remains between that check and `execve`, which takes a path (macOS has
+    /// no `fexecve`): someone who can write the file or its directory can still swap it there.
     public static func replaceProcess(
         with executable: ResolvedExecutable,
         arguments: [String],

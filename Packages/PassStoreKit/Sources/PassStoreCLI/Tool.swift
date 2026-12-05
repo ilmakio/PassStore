@@ -204,10 +204,9 @@ public struct ToolContext {
 
     func run(_ invocation: RunInvocation) throws -> ExitCode {
         let path = try ExecutableResolver.resolve(invocation.command[0], path: environment["PATH"], workingDirectory: workingDirectory)
-        guard let identity = FileIdentity.of(path) else {
-            throw CLIFailure.usage("\(TerminalText.clean(path, limit: 200)): cannot be read.", verb: "run")
-        }
-        let executable = ResolvedExecutable(path: path, identity: identity)
+        // One open file gives the stat, the cdhash and the `#!` check (N2).
+        let snapshot = try ExecutableSnapshot.take(path)
+        let executable = ResolvedExecutable(path: path, identity: snapshot.file)
         let inherited = RunEnvironment.current()
         // What an approval window binds to: the environment the command inherits and the file
         // it is (#33's H2). The file is checked again just before `execve`.
@@ -215,7 +214,7 @@ public struct ToolContext {
             executablePath: path,
             workingDirectory: workingDirectory,
             environmentDigest: EnvironmentDigest.digest(of: inherited),
-            executable: ExecutableIdentity.of(path, identity: identity)
+            executable: snapshot.identity
         )
         let result = try perform([.run(request)])
         guard case let .run(variables) = result else { throw unexpected() }
@@ -240,8 +239,10 @@ public struct ToolContext {
             guard let git = StagedFiles.findGit(path: environment["PATH"], workingDirectory: workingDirectory) else {
                 throw CLIFailure.usage("git was not found.", verb: "scan")
             }
+            // One budget for git and the connection together, not one per step.
+            let deadline = strict ? nil : ContinuousClock.now + .seconds(StagedScanPolicy.patience)
             var staged = StagedFiles(git: git, workingDirectory: workingDirectory, environment: environment)
-            if !strict { staged.timeout = StagedScanPolicy.patience }
+            staged.deadline = deadline
             let top = try staged.topLevel()
             var skips = ScanSkips()
             let inputs = try staged.inputs(for: try staged.entries(in: top), top: top, skips: &skips)
@@ -250,7 +251,7 @@ public struct ToolContext {
                 throw CLIFailure(.internalError, "Not every staged file could be checked (--strict).")
             }
             guard !inputs.isEmpty else { return .success }
-            let plan = StagedScanPolicy.connection(strict: strict, base: settings())
+            let plan = StagedScanPolicy.connection(strict: strict, base: settings(), deadline: deadline)
             return try scan(ScanBegin(mode: .staged, repositoryPath: top), inputs: inputs,
                             settings: plan.settings, launch: plan.launch, waitsForUnlock: strict)
         } catch let failure as CLIFailure where !strict && StagedScanPolicy.failsOpen(failure) {
@@ -305,15 +306,22 @@ public struct ToolContext {
 
 /// D10: how `scan --staged` connects, and which failures let the commit go ahead.
 public enum StagedScanPolicy {
-    /// The longest a non-strict check waits for PassStore, git included.
+    /// The longest a non-strict check takes in all: every git command and the whole
+    /// connection share one deadline this far from the start.
     public static let patience: TimeInterval = 25
 
     /// Non-strict: never open PassStore (the agent is asked with `launch: false`), short waits
-    /// for the agent and the handshake, `patience` for the answer.
+    /// for the agent and the handshake, `patience` for the answer, and nothing past `deadline`
+    /// (the check's overall end, set before git ran).
     /// Strict: like any request.
-    public static func connection(strict: Bool, base: ConnectionSettings) -> (settings: ConnectionSettings, launch: Bool) {
+    public static func connection(
+        strict: Bool,
+        base: ConnectionSettings,
+        deadline: ContinuousClock.Instant? = nil
+    ) -> (settings: ConnectionSettings, launch: Bool) {
         guard !strict else { return (base, true) }
         var settings = base
+        settings.deadline = deadline
         settings.agentTimeout = min(settings.agentTimeout, 5)
         settings.handshakeTimeout = min(settings.handshakeTimeout, 5)
         settings.replyTimeout = min(settings.replyTimeout, patience)

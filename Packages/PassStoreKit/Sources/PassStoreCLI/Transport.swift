@@ -73,6 +73,16 @@ public struct ConnectionSettings: Sendable {
     /// From the request to its result. The app waits up to two minutes for an unlock and two
     /// for an approval, so this is longer than both.
     public var replyTimeout: TimeInterval = 300
+    /// When set, no wait of this connection (agent, handshake, reply) goes past it, whatever the
+    /// timeouts above say: one budget for the whole exchange (`scan --staged`).
+    public var deadline: ContinuousClock.Instant?
+
+    /// `seconds` from now, or `deadline` if that comes first.
+    func deadline(after seconds: TimeInterval) -> ContinuousClock.Instant {
+        let own = ContinuousClock.now + .milliseconds(Int64(seconds * 1000))
+        guard let deadline else { return own }
+        return min(own, deadline)
+    }
 
     public init(agent: XPCMessageClient.Target = .machService(PassStoreAgentNames.toolService), trust: PeerTrust?, identity: BuildIdentity) {
         self.agent = agent
@@ -181,7 +191,7 @@ enum AgentLookup {
         } catch {
             throw CLIFailure(.internalError, "Could not ask PassStore Agent for PassStore (\(error)).")
         }
-        let deadline = ContinuousClock.now + .milliseconds(Int64(settings.agentTimeout * 1000))
+        let deadline = settings.deadline(after: settings.agentTimeout)
         var starting = false
         while true {
             guard let event = events.next(until: deadline) else {
@@ -335,11 +345,11 @@ public final class Session {
         } catch {
             throw CLIFailure(.internalError, "Could not send the version handshake (\(error)).")
         }
-        let deadline = ContinuousClock.now + .milliseconds(Int64(settings.handshakeTimeout * 1000))
+        let deadline = settings.deadline(after: settings.handshakeTimeout)
         guard let event = events.next(until: deadline) else {
             throw CLIFailure(.appUnavailable, "Timed out: PassStore did not answer during the version handshake.", reason: .timeout)
         }
-        switch try message(from: event, during: "the version handshake", lastEvent: nil) {
+        switch try message(from: consume event, during: "the version handshake", lastEvent: nil) {
         case let .hello(serverHello):
             switch Handshake.evaluate(serverHello, for: hello) {
             case let .incompatible(mismatch):
@@ -381,13 +391,13 @@ public final class Session {
             }
         }
         let timeout = sendFailed ? min(settings.handshakeTimeout, 5) : settings.replyTimeout
-        let deadline = ContinuousClock.now + .milliseconds(Int64(timeout * 1000))
+        let deadline = settings.deadline(after: timeout)
         var lastEvent: EventKind?
         while true {
             guard let event = events.next(until: deadline) else {
                 throw Self.timedOut(lastEvent: lastEvent)
             }
-            switch try Self.message(from: event, during: "the request", lastEvent: lastEvent) {
+            switch try Self.message(from: consume event, during: "the request", lastEvent: lastEvent) {
             case let .event(value):
                 lastEvent = value.kind
                 try onEvent(value.kind)
@@ -410,10 +420,22 @@ public final class Session {
     // MARK: Events
 
     /// The message an event carries, or the failure it means.
-    static func message(from event: XPCMessageClient.Event, during phase: String, lastEvent: EventKind?) throws(CLIFailure) -> ServerMessage {
-        switch event {
-        case .message(var payload, _):
-            defer { wipe(&payload) }
+    ///
+    /// The payload's bytes (a decrypted value, for `get`) are zeroed once decoded, in the
+    /// array's own storage: `wipeStorage` writes through the existing buffer instead of
+    /// `withUnsafeMutableBytes`, which would copy a buffer this event shares with its other
+    /// copies (the caller's, the queue's) and zero only the copy. What this cannot reach: the
+    /// XPC message the bytes were copied from (libxpc's buffer, released with the message) and
+    /// the strings the decoded message holds. `afterWipe` sees the zeroed storage (a test seam).
+    static func message(
+        from event: consuming XPCMessageClient.Event,
+        during phase: String,
+        lastEvent: EventKind?,
+        afterWipe: (UnsafeRawBufferPointer) -> Void = { _ in }
+    ) throws(CLIFailure) -> ServerMessage {
+        switch consume event {
+        case let .message(payload, _):
+            defer { wipeStorage(of: payload, afterWipe: afterWipe) }
             do {
                 return try MessageCodec.decodeServerMessage(payload)
             } catch {
@@ -453,6 +475,16 @@ public final class Session {
             CLIFailure(.denied, "Timed out: the request was not approved in PassStore.", reason: .timeout)
         default:
             CLIFailure(.appUnavailable, "Timed out: PassStore did not answer during the request.", reason: .timeout)
+        }
+    }
+
+    /// Zeroes the storage `bytes` already has, shared or not: every copy of the array sees
+    /// zeros afterwards. Only for arrays nothing reads again.
+    static func wipeStorage(of bytes: borrowing [UInt8], afterWipe: (UnsafeRawBufferPointer) -> Void = { _ in }) {
+        bytes.withUnsafeBytes { buffer in
+            guard let base = buffer.baseAddress, buffer.count > 0 else { return }
+            memset_s(UnsafeMutableRawPointer(mutating: base), buffer.count, 0, buffer.count)
+            afterWipe(buffer)
         }
     }
 

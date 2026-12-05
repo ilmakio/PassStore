@@ -2,6 +2,8 @@ import Darwin
 import Foundation
 @testable import PassStoreCLI
 import PassStoreIPC
+import Security
+import Synchronization
 import Testing
 
 @Suite("git for scan --staged", .serialized, .timeLimit(.minutes(1)))
@@ -48,10 +50,12 @@ struct StagedGitTests {
     @Test func aHangingGitIsKilled() throws {
         let root = try TemporaryDirectory()
         defer { root.remove() }
-        let fake = try root.makeFile("git", contents: "#!/bin/sh\necho $$ > '\(root.path)/pid'\nexec /bin/sleep 60\n")
+        let fake = try root.makeFile("git", contents: "#!/bin/sh\nexec /bin/sleep 60\n")
         chmod(fake, 0o755)
         var staged = StagedFiles(git: fake, workingDirectory: root.path, environment: ["PATH": "/usr/bin:/bin"])
         staged.timeout = 2
+        let pids = Mutex<[pid_t]>([])
+        staged.spawned = { pid in pids.withLock { $0.append(pid) } }
         let started = Date()
         do {
             _ = try staged.topLevel()
@@ -61,10 +65,130 @@ struct StagedGitTests {
         }
         // Far below the fake's 60 s, with room for a loaded machine.
         #expect(Date().timeIntervalSince(started) < 30)
-        // On a loaded machine the shell may be killed before it wrote its pid: then it is gone too.
-        guard let text = try? String(contentsOfFile: root.path + "/pid", encoding: .utf8) else { return }
-        let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-        #expect(pid > 0 && kill(pid, 0) == -1 && errno == ESRCH, "git is still running")
+        // The pid comes from the spawn itself, so the check always runs.
+        let pid = try #require(pids.withLock { $0.first })
+        #expect(kill(pid, 0) == -1 && errno == ESRCH, "git is still running")
+    }
+
+    /// F1: one deadline for every git command, not `timeout` each.
+    @Test func gitStopsAtTheCheckDeadline() throws {
+        let root = try TemporaryDirectory()
+        defer { root.remove() }
+        let fake = try root.makeFile("git", contents: "#!/bin/sh\nexec /bin/sleep 60\n")
+        chmod(fake, 0o755)
+        var staged = StagedFiles(git: fake, workingDirectory: root.path, environment: ["PATH": "/usr/bin:/bin"])
+        staged.deadline = ContinuousClock.now + .seconds(2)
+        let started = Date()
+        #expect(throws: CLIFailure.self) { _ = try staged.topLevel() }
+        #expect(Date().timeIntervalSince(started) < 30)
+
+        // Past the deadline, git is not started at all.
+        var spawned = false
+        staged.spawned = { _ in spawned = true }
+        do {
+            _ = try staged.topLevel()
+            Issue.record("git ran past the deadline")
+        } catch {
+            #expect(error.message.contains("time ran out"))
+        }
+        #expect(!spawned)
+    }
+}
+
+@Suite("One budget for scan --staged")
+struct StagedDeadlineTests {
+    @Test func theConnectionSharesTheCheckDeadline() {
+        let base = ConnectionSettings(trust: nil, identity: BuildIdentity(version: "1", build: "1"))
+        let deadline = ContinuousClock.now + .seconds(3)
+        let relaxed = StagedScanPolicy.connection(strict: false, base: base, deadline: deadline)
+        #expect(relaxed.settings.deadline == deadline)
+        // Each wait (agent, handshake, reply) ends at the shared deadline at the latest.
+        #expect(relaxed.settings.deadline(after: relaxed.settings.replyTimeout) == deadline)
+        #expect(relaxed.settings.deadline(after: relaxed.settings.agentTimeout) == deadline)
+        #expect(relaxed.settings.deadline(after: 1) < deadline)
+        let strict = StagedScanPolicy.connection(strict: true, base: base, deadline: deadline)
+        #expect(strict.settings.deadline == nil)
+    }
+}
+
+@Suite("Reply payloads are wiped")
+struct ReplyWipeTests {
+    /// N1: the bytes are zeroed in the storage every copy of the event shares, not in a copy.
+    @Test func theDecodedPayloadIsZeroedInSharedStorage() throws {
+        let payload = try MessageCodec.encode(ServerMessage.value(ValueResult(itemID: UUID(), fieldKey: "password", value: "hunter2-secret")))
+        let shared = payload  // Another holder of the same buffer, like the event queue's copy.
+        let address = shared.withUnsafeBytes { $0.baseAddress }
+        var wipedAddress: UnsafeRawPointer?
+        let event = XPCMessageClient.Event.message(payload, endpoint: nil)
+        let message = try Session.message(from: event, during: "a test", lastEvent: nil, afterWipe: { wipedAddress = $0.baseAddress })
+        guard case let .value(value) = message else {
+            Issue.record("not decoded")
+            return
+        }
+        #expect(value.value == "hunter2-secret")
+        #expect(wipedAddress == address)
+        #expect(shared.allSatisfy { $0 == 0 })
+    }
+}
+
+@Suite("run reads the program once", .serialized)
+struct ExecutableSnapshotTests {
+    @Test func theIdentityComesFromOneOpenFile() throws {
+        let snapshot = try ExecutableSnapshot.take("/bin/ls")
+        #expect(snapshot.file == FileIdentity.of("/bin/ls"))
+        #expect(snapshot.identity.cdhash != nil)
+        #expect(snapshot.identity.cdhash == Self.cdhashByPath("/bin/ls"))
+        #expect(!snapshot.identity.isScript)
+
+        let root = try TemporaryDirectory()
+        defer { root.remove() }
+        let script = try root.makeFile("tool", contents: "#!/bin/sh\nexit 0\n")
+        let scripted = try ExecutableSnapshot.take(script)
+        #expect(scripted.identity.isScript && scripted.identity.cdhash == nil)
+    }
+
+    /// The cdhash Security reports for the path itself.
+    static func cdhashByPath(_ path: String) -> Data? {
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &code) == errSecSuccess, let code else { return nil }
+        var information: CFDictionary?
+        guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &information) == errSecSuccess else { return nil }
+        return (information as? [String: Any])?[kSecCodeInfoUnique as String] as? Data
+    }
+
+    /// N2: a file swapped at the path while it is read is refused.
+    @Test func aFileSwappedWhileReadIsRefused() throws {
+        let root = try TemporaryDirectory()
+        defer { root.remove() }
+        let path = root.path + "/tool"
+        #expect(copyfile("/bin/ls", path, nil, copyfile_flags_t(COPYFILE_DATA)) == 0)
+        chmod(path, 0o755)
+        let other = try root.makeFile("other", contents: "#!/bin/sh\necho swapped\n")
+        chmod(other, 0o755)
+        do {
+            _ = try ExecutableSnapshot.take(path, afterReading: { rename(other, path) })
+            Issue.record("a swapped file was accepted")
+        } catch {
+            #expect(error.message.contains("changed while it was being read"))
+        }
+    }
+
+    /// N2: a file rewritten in place (same inode) while it is read is refused too.
+    @Test func aFileRewrittenWhileReadIsRefused() throws {
+        let root = try TemporaryDirectory()
+        defer { root.remove() }
+        let path = try root.makeFile("tool", contents: "#!/bin/sh\nexit 0\n")
+        do {
+            _ = try ExecutableSnapshot.take(path, afterReading: {
+                let handle = FileHandle(forWritingAtPath: path)
+                handle?.seekToEndOfFile()
+                handle?.write(Data("echo more\n".utf8))
+                try? handle?.close()
+            })
+            Issue.record("a rewritten file was accepted")
+        } catch {
+            #expect(error.message.contains("changed while it was being read"))
+        }
     }
 }
 
