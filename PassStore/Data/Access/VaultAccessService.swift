@@ -162,8 +162,8 @@ final class VaultAccessService: IPCRequestHandling {
         ))
     }
 
-    /// Refused at connect (code requirement, bytes before the challenge, no challenge, a
-    /// silent client, too many connections). Counted against the requester's *session* only
+    /// Refused before its request (a token in `hello` that is not the sender's, a silent
+    /// client, too many connections). Counted against the requester's *session* only
     /// and never while it is already blocked (`PolicyEngine.recordRefusal`), and logged as an
     /// aggregate. `observed` is nil when the server could not afford to describe the peer.
     /// A cap that other sessions filled (`IPCRefusalReason.countsAgainstSession`) is logged and
@@ -208,17 +208,10 @@ final class VaultAccessService: IPCRequestHandling {
 
     /// Immediately before anything is released: the process on the connection must still be the
     /// one inspected and shown.
-    private func peerIsStillTheRequester(_ context: IPCRequestContext, verb: AccessVerb) -> Bool {
-        guard !brokenBindings.contains(context.connection) else { return false }
-        switch context.checkPeerBinding() {
-        case .intact:
-            return true
-        case .peerGone:
-            return false
-        case let .broken(current):
-            peerBindingBroken(context.connection, inspected: context.peer, current: current, verb: verb)
-            return false
-        }
+    private func peerIsStillTheRequester(_ context: IPCRequestContext) -> Bool {
+        guard case .intact = context.checkPeerBinding() else { return false }
+        // Read after the check: the server may have reported another process meanwhile.
+        return !brokenBindings.contains(context.connection)
     }
 
     // MARK: - Handling
@@ -627,7 +620,7 @@ final class VaultAccessService: IPCRequestHandling {
     // MARK: Serving
 
     private func serve(_ resolved: Resolved, context: IPCRequestContext, generation: UInt64) async -> ServerMessage {
-        guard peerIsStillTheRequester(context, verb: resolved.request.verb) else { return Self.cancelledResponse }
+        guard peerIsStillTheRequester(context) else { return Self.cancelledResponse }
         let catalog = VaultAccessCatalog(vault: vault)
         switch resolved {
         case let .list(filter, workspace, environment):
@@ -659,7 +652,7 @@ final class VaultAccessService: IPCRequestHandling {
             case .clipboard:
                 // The clipboard is a release in itself: the requester is checked once more
                 // right before it, with no suspension point in between.
-                guard context.isConnected(), peerIsStillTheRequester(context, verb: .copy) else { return Self.cancelledResponse }
+                guard context.isConnected(), peerIsStillTheRequester(context) else { return Self.cancelledResponse }
                 clipboard.copy(value.string, label: access.fieldLabel)
                 return .copied(CopyResult(itemID: access.target.itemID, fieldKey: fieldKey, clearAfterSeconds: Int(clipboardClearInterval())))
             }
@@ -727,7 +720,7 @@ final class VaultAccessService: IPCRequestHandling {
         runningScans[context.connection] = nil
 
         guard generation == eventGeneration, isStillWanted(context),
-              peerIsStillTheRequester(context, verb: verb)
+              peerIsStillTheRequester(context)
         else { return Self.cancelledResponse }
         switch outcome {
         case .cancelled:

@@ -573,8 +573,6 @@ struct TerminalAccessAgentTests {
                 sessionManager: container.sessionManager,
                 itemRepository: container.itemRepository,
                 clipboard: container.clipboard,
-                // No socket: only the XPC path runs.
-                makeSetup: { .failure(.needsSandboxContainer) },
                 makePresenter: { presenter },
                 makeAuthenticator: { FakeAuthenticator() },
                 describer: describer,
@@ -595,7 +593,6 @@ struct TerminalAccessAgentTests {
         fixture.container.settings.terminalAccessEnabled = true
         fixture.controller.refresh()
 
-        #expect(fixture.controller.server == nil)
         #expect(fixture.controller.xpcServer != nil)
         await fixture.controller.registrationSettled()
         #expect(fixture.manager.calls == ["register"])
@@ -610,7 +607,7 @@ struct TerminalAccessAgentTests {
         let tool = try XPCMessageClient(target: .endpoint(try #require(endpoint)), serverRequirement: XPCTerminalServerTests.ownPin())
         defer { tool.cancel() }
         try tool.send(MessageCodec.encode(.hello(ClientHello(
-            proto: ProtocolVersion.xpcCurrent, cliVersion: "2.0.0", cliBuild: "1", auditToken: try PeerAuditToken.current().data
+            proto: ProtocolVersion.current, cliVersion: "2.0.0", cliBuild: "1", auditToken: try PeerAuditToken.current().data
         ))))
         var answer: ServerMessage?
         for await event in tool.events {
@@ -621,7 +618,7 @@ struct TerminalAccessAgentTests {
             Issue.record("the app did not answer the tool's hello: \(String(describing: answer))")
             return
         }
-        #expect(hello.proto == ProtocolVersion.xpcCurrent)
+        #expect(hello.proto == ProtocolVersion.current)
     }
 
     @Test func turningTheFlagOffUnregistersTheAgent() async throws {
@@ -694,7 +691,7 @@ struct TerminalAccessAgentTests {
         let tool = try XPCMessageClient(target: .endpoint(server.endpoint()), serverRequirement: XPCTerminalServerTests.ownPin())
         defer { tool.cancel() }
         try tool.send(MessageCodec.encode(.hello(ClientHello(
-            proto: ProtocolVersion.xpcCurrent, cliVersion: "2.0.0", cliBuild: "1", auditToken: try PeerAuditToken.current().data
+            proto: ProtocolVersion.current, cliVersion: "2.0.0", cliBuild: "1", auditToken: try PeerAuditToken.current().data
         ))))
         #expect(await eventuallyAcrossThreads({ server.connectionCount == 1 }, timeout: 60))
         fixture.container.sessionManager.lock()
@@ -717,6 +714,35 @@ struct TerminalAccessAgentTests {
         await fixture.controller.registrationSettled()
         #expect(fixture.managersMade == 0)
         #expect(fixture.manager.calls.isEmpty)
+    }
+
+    /// Resetting settings turns terminal access off, and the flag is not part of a backup.
+    @Test func resettingSettingsTurnsTerminalAccessOff() async throws {
+        let fixture = try Fixture()
+        fixture.controller.activate()
+        fixture.container.settings.terminalAccessEnabled = true
+        #expect(await eventually { fixture.controller.xpcServer != nil })
+
+        fixture.container.settings.resetToDefaults()
+        #expect(await eventually { fixture.controller.xpcServer == nil })
+        #expect(fixture.controller.agentStatus == .off)
+        // Not part of a backup: it opens a door on this Mac only.
+        #expect(!String(describing: fixture.container.settings.makeSettingsSnapshot()).contains("terminalAccess"))
+    }
+
+    /// A build without PassStore Agent (the App Store variant) serves nothing.
+    @Test func aBuildWithoutTheAgentServesNothing() {
+        let defaults = UserDefaults(suiteName: "PassStoreTerminalAccessAgentTests-\(UUID().uuidString)")!
+        let container = AppContainer(inMemory: true, defaults: defaults, pasteboard: PrivatePasteboard())
+        container.settings.terminalAccessEnabled = true
+        let controller = container.terminalAccess
+        controller.refresh()
+        guard case .unavailable = controller.agentStatus else {
+            Issue.record("unexpected status \(controller.agentStatus)")
+            return
+        }
+        #expect(controller.xpcServer == nil)
+        #expect(controller.service == nil)
     }
 
     /// With the flag off, launch never asks ServiceManagement anything.

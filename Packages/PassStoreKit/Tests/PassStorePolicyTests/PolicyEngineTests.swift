@@ -448,7 +448,7 @@ struct RateLimitTests {
         #expect(policy.evaluate(Requests.list, from: Peers.terminal(), environment: .unlocked).prompt != nil)
     }
 
-    /// A connection caught with another process talking (`PeerBinding`) counts like a denial
+    /// A connection caught with another process talking (`PeerBindingCheck` in the app) counts like a denial
     /// for the session it came from; a peer with no session counts nowhere.
     @Test func refusalsWithoutAPromptCountTowardTheSession() {
         let clock = ManualClock()

@@ -360,10 +360,10 @@ struct ScanUploadTests {
         #expect(chunks.map(\.path) == ["a", "empty", "big", "big", "big"])
         #expect(chunks.map(\.last) == [true, true, false, false, true])
         #expect(chunks.allSatisfy { $0.data.count <= ScanLimits.maximumChunkLength })
-        // Every chunk fits in a frame, and the app's accumulator accepts the upload as is.
+        // Every chunk fits in a message, and the app's accumulator accepts the upload as is.
         var accumulator = ScanUploadAccumulator()
         for message in messages {
-            #expect(throws: Never.self) { try MessageCodec.frame(message) }
+            #expect(((try? MessageCodec.encode(message))?.count ?? .max) <= FrameLimits.cliMaximumPayloadLength)
             #expect(throws: Never.self) { try MessageValidator.validate(message) }
             if case let .scanChunk(chunk) = message { #expect(throws: Never.self) { try accumulator.add(chunk) } }
         }

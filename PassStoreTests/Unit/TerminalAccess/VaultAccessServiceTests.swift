@@ -823,8 +823,9 @@ struct VaultAccessServiceTests {
 
     // MARK: Peer binding
 
-    /// Approved, then the process on the connection turns out not to be the one inspected (a
-    /// child waiting to read): nothing is read from the vault or released, for every verb.
+    /// Approved, then the server reports another process on the connection than the one
+    /// inspected (a child that sent a message): nothing is read from the vault or released, for
+    /// every verb, and the attempt is logged as an impersonation.
     @Test(arguments: everyVerb.indices)
     func aChangedPeerGetsNothingAfterApproval(_ index: Int) async throws {
         let (name, request) = Self.everyVerb[index]
@@ -832,9 +833,16 @@ struct VaultAccessServiceTests {
         fixture.presenter.autoAnswer = .allowOnce
         let base = fixture.context()
         let impostor = PeerFixture.sameTabOtherProcess()
+        let service = fixture.service
         let context = IPCRequestContext(
             connection: base.connection, peer: base.peer, sendEvent: base.sendEvent,
-            checkPeerBinding: { .broken(current: impostor) }
+            checkPeerBinding: {
+                // The report lands between the approval and the release, as from the server.
+                MainActor.assumeIsolated {
+                    service.peerBindingBroken(base.connection, inspected: base.peer, current: impostor, verb: nil)
+                }
+                return .intact
+            }
         )
 
         let response = await fixture.service.handle(request, context: context)
@@ -931,13 +939,13 @@ struct VaultAccessServiceTests {
         #expect(model.windowOffer == nil)
     }
 
-    /// M1: refusals at connect count against the session only, cannot extend a block, the
+    /// M1: refusals before the request count against the session only, cannot extend a block, the
     /// message names who caused it, and unlocking resets it.
     @Test func lockoutsNameTheirCauseAndResetOnUnlock() async throws {
         let fixture = try Fixture()
         let impostor = PeerFixture.localTerminal()
         for _ in 0..<3 {
-            fixture.service.connectionRefused(IPCConnectionID(rawValue: 900), observed: impostor, reason: "challengeMismatch")
+            fixture.service.connectionRefused(IPCConnectionID(rawValue: 900), observed: impostor, reason: IPCRefusalReason.overSessionCap)
         }
         guard case let .error(blocked) = await fixture.handle(Self.get("Stripe", field: "apiKey")) else {
             Issue.record("not blocked")
@@ -955,7 +963,7 @@ struct VaultAccessServiceTests {
         }
         #expect(other.reason == .user)
         // Aggregated in the log: three refusals, one summary.
-        #expect(fixture.auditLog.refusals.first { $0.latest.reason == "challengeMismatch" }?.count == 3)
+        #expect(fixture.auditLog.refusals.first { $0.latest.reason == IPCRefusalReason.overSessionCap }?.count == 3)
 
         fixture.lock()
         fixture.unlock()

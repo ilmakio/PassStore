@@ -7,105 +7,51 @@ import PassStoreAgentCore
 import PassStoreIPC
 import PassStorePolicy
 
-/// Where the server listens and which peer it accepts, worked out when it starts.
-nonisolated struct TerminalAccessSetup: Sendable {
-    var socketPath: UnixSocketPath
-    var requirement: PeerCodeRequirement
-}
-
 nonisolated enum TerminalAccessUnavailable: Error, Equatable, Sendable, CustomStringConvertible {
-    /// No verified team signature and no development pin (§2.2: "needs a signed build").
+    /// No verified team signature (§2.2: "needs a signed build").
     case needsSignedBuild
-    /// The socket lives in the app's sandbox container; an unsandboxed build has none.
-    case needsSandboxContainer
-    case socketPath(UnixSocketPathError)
-    case server(IPCServerError)
 
     var description: String {
         switch self {
         case .needsSignedBuild: "Terminal access needs a signed build of PassStore."
-        case .needsSandboxContainer: "Terminal access needs the sandboxed app."
-        case let .socketPath(error): error.description
-        case let .server(error): error.description
         }
     }
 }
 
-nonisolated enum TerminalAccessSetupResolver {
-    /// §1.2 and §2.2.
-    ///
-    /// - The socket is `<container>/Data/sock/cli.sock`. Without a sandbox container there is
-    ///   no socket, unless a DEBUG build names a directory for development.
-    /// - The peer must be the `passstore` tool signed by our own team. A build without a
-    ///   verified team accepts only an explicit development pin; with none, the server stays off.
-    static func resolve(
-        ownIdentity: Observed<CodeIdentity>,
-        developmentPin: DevelopmentPin?,
-        sandboxContainerData: String?,
-        developmentSocketDirectory: String?
-    ) -> Result<TerminalAccessSetup, TerminalAccessUnavailable> {
-        let requirement: PeerCodeRequirement
-        switch PeerRequirementPolicy.requirement(
-            forPeer: PassStoreSigningIdentifier.cli,
-            ownIdentity: ownIdentity,
-            developmentPin: developmentPin
-        ) {
-        case let .success(value): requirement = value
-        case .failure: return .failure(.needsSignedBuild)
-        }
-        do {
-            if let sandboxContainerData {
-                return .success(TerminalAccessSetup(
-                    socketPath: try SocketLocation.path(inContainerData: sandboxContainerData, socketName: SocketLocation.cliSocketName),
-                    requirement: requirement
-                ))
-            }
-            if let developmentSocketDirectory {
-                return .success(TerminalAccessSetup(
-                    socketPath: try UnixSocketPath(developmentSocketDirectory + "/" + SocketLocation.cliSocketName),
-                    requirement: requirement
-                ))
-            }
-            return .failure(.needsSandboxContainer)
-        } catch {
-            return .failure(.socketPath(error))
-        }
-    }
+/// The folder the retired socket server (protocols 1 and 2, development builds only) left in
+/// the sandbox container: `Data/sock`, holding `cli.sock` and `ssh.sock`. Removed at launch
+/// when it holds nothing else: a private folder of ours with only those sockets in it.
+nonisolated enum RetiredSocketFolder {
+    static let name = "sock"
+    static let socketNames: Set<String> = ["cli.sock", "ssh.sock"]
 
-    /// This process. The development options exist only in DEBUG builds:
-    /// `--ipc-dev-cdhash` pins the cdhash of `Contents/Helpers/passstore` in this bundle, and
-    /// `--ipc-dev-socket-dir <path>` puts the socket there when the app is not sandboxed.
-    static func live() -> Result<TerminalAccessSetup, TerminalAccessUnavailable> {
-        let isSandboxed = ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil
-        var pin: DevelopmentPin?
-        var socketDirectory: String?
-        #if DEBUG
-        let arguments = ProcessInfo.processInfo.arguments
-        if arguments.contains("--ipc-dev-cdhash") {
-            let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/passstore").path
-            pin = try? DevelopmentPin.ofCode(atPath: helper)
+    /// Removes `<containerData>/sock` if it is a real folder owned by this user that holds only
+    /// sockets named in `socketNames`. Anything else there leaves it all in place.
+    /// Returns whether the folder is gone.
+    @discardableResult
+    static func remove(inContainerData containerData: String, uid: uid_t = getuid()) -> Bool {
+        let folder = (containerData as NSString).appendingPathComponent(name)
+        var status = stat()
+        guard lstat(folder, &status) == 0 else { return errno == ENOENT }
+        guard status.st_mode & S_IFMT == S_IFDIR, status.st_uid == uid,
+              let entries = try? FileManager.default.contentsOfDirectory(atPath: folder)
+        else { return false }
+        var sockets: [String] = []
+        for entry in entries {
+            let path = (folder as NSString).appendingPathComponent(entry)
+            var entryStatus = stat()
+            guard socketNames.contains(entry), lstat(path, &entryStatus) == 0,
+                  entryStatus.st_mode & S_IFMT == S_IFSOCK, entryStatus.st_uid == uid
+            else { return false }
+            sockets.append(path)
         }
-        if let index = arguments.firstIndex(of: "--ipc-dev-socket-dir"), arguments.indices.contains(index + 1) {
-            socketDirectory = arguments[index + 1]
-        }
-        #endif
-        return resolve(
-            ownIdentity: CodeSigning.ownIdentity(),
-            developmentPin: pin,
-            sandboxContainerData: isSandboxed ? NSHomeDirectory() : nil,
-            developmentSocketDirectory: socketDirectory
-        )
+        for path in sockets { unlink(path) }
+        return rmdir(folder) == 0
     }
 }
 
-enum TerminalAccessStatus: Equatable {
-    case off
-    case listening(path: String)
-    case unavailable(String)
-}
-
-/// The requirements of the XPC path (protocol 3): the tool the terminal server accepts, and
-/// the agent the app registers with. Both derive from the app's own signature.
+/// The requirements of terminal access: the tool the terminal server accepts, and the agent the
+/// app registers with. Both derive from the app's own signature.
 nonisolated struct TerminalAgentRequirements: Sendable {
     var tool: XPCPeerCodeRequirement
     var agent: XPCPeerCodeRequirement
@@ -114,16 +60,16 @@ nonisolated struct TerminalAgentRequirements: Sendable {
     /// unsigned or ad-hoc build gets `.needsSignedBuild`: no pin, flag or argument can stand in.
     static func resolve(ownIdentity: Observed<CodeIdentity>) -> Result<TerminalAgentRequirements, TerminalAccessUnavailable> {
         guard case let .success(tool) = PeerRequirementPolicy.requirement(
-            forPeer: PassStoreSigningIdentifier.cli, ownIdentity: ownIdentity, developmentPin: nil
+            forPeer: PassStoreSigningIdentifier.cli, ownIdentity: ownIdentity
         ), case let .success(agent) = PeerRequirementPolicy.requirement(
-            forPeer: PassStoreSigningIdentifier.agent, ownIdentity: ownIdentity, developmentPin: nil
+            forPeer: PassStoreSigningIdentifier.agent, ownIdentity: ownIdentity
         ), let toolRequirement = try? XPCPeerCodeRequirement(tool), let agentRequirement = try? XPCPeerCodeRequirement(agent)
         else { return .failure(.needsSignedBuild) }
         return .success(TerminalAgentRequirements(tool: toolRequirement, agent: agentRequirement))
     }
 }
 
-/// What the XPC path of terminal access needs from outside, so tests never reach launchd.
+/// What terminal access needs from outside, so tests never reach launchd.
 struct TerminalAgentEnvironment {
     var resolveRequirements: () -> Result<TerminalAgentRequirements, TerminalAccessUnavailable>
     /// Called off the main thread, by `AgentRegistration`.
@@ -162,30 +108,25 @@ struct TerminalAgentEnvironment {
     }
 }
 
-/// The XPC path of terminal access: PassStore Agent's registration and the app's link to it.
+/// Terminal access and the SSH agent: PassStore Agent's registration and the app's link to it.
 enum TerminalAgentStatus: Equatable {
     case off
     case unavailable(String)
     case active(registration: AgentRegistration.State, link: AgentLink.Status)
 }
 
-/// Owns terminal access and the SSH agent: starts the `cli.sock` server when
-/// `labs.terminalAccess` is on, stops it (and removes the socket) when it is turned off or the
-/// app quits, and ends every connection, prompt and approval window on lock, sleep, screen lock
-/// and session switch.
-///
-/// With an agent environment (the live app, signed), the flags also start the XPC path (not
-/// used by any shipped tool yet): PassStore Agent's registration with launchd (as the job the
-/// flags ask for, `AgentJob`) and the app's link to the agent; with terminal access, the
-/// terminal server's anonymous listener; with `labs.sshAgent`, the SSH relay
-/// (`SSHAgentRelay`), which answers what the agent reads from `~/.passstore/agent.sock`. Both
-/// share one `VaultAccessService`: one policy, one prompt queue, one log. Turning both flags
-/// off unregisters the agent; quitting the app does not, so the agent can open the app for the
-/// tool and for ssh (X4, X5).
+/// Owns terminal access and the SSH agent. With an agent environment (the live app, signed),
+/// the flags start PassStore Agent's registration with launchd (as the job the flags ask for,
+/// `AgentJob`) and the app's link to the agent; with `labs.terminalAccess`, the terminal
+/// server's anonymous listener (`XPCTerminalServer`), whose endpoint the agent hands the
+/// `passstore` tool; with `labs.sshAgent`, the SSH relay (`SSHAgentRelay`), which answers what
+/// the agent reads from `~/.passstore/agent.sock`. Both share one `VaultAccessService`: one
+/// policy, one prompt queue, one log. Lock, sleep, screen lock and session switch end every
+/// connection, prompt and approval window. Turning both flags off unregisters the agent;
+/// quitting the app does not, so the agent can open the app for the tool and for ssh (X4, X5).
 @MainActor
 @Observable
 final class TerminalAccessController {
-    private(set) var status: TerminalAccessStatus = .off
     private(set) var agentStatus: TerminalAgentStatus = .off {
         // States only (no requester, no reference): what the signed-build checks read with
         // `log show --predicate 'subsystem == "app.makio.PassStore" AND category == "terminal-agent"'`.
@@ -195,7 +136,6 @@ final class TerminalAccessController {
     }
     @ObservationIgnored let auditLog = InMemoryAccessLog()
     @ObservationIgnored private(set) var service: VaultAccessService?
-    @ObservationIgnored private(set) var server: IPCServer?
     @ObservationIgnored private(set) var xpcServer: XPCTerminalServer?
     @ObservationIgnored private(set) var agentLink: AgentLink?
     @ObservationIgnored private(set) var sshRelay: SSHAgentRelay?
@@ -219,7 +159,6 @@ final class TerminalAccessController {
     @ObservationIgnored private let itemRepository: SecretItemRepository
     @ObservationIgnored private let clipboard: ClipboardService
     @ObservationIgnored private let monitor: SystemSessionMonitor
-    @ObservationIgnored private let makeSetup: () -> Result<TerminalAccessSetup, TerminalAccessUnavailable>
     @ObservationIgnored private let makePresenter: () -> any ApprovalPresenting
     @ObservationIgnored private let makeAuthenticator: () -> any ApprovalAuthenticating
     @ObservationIgnored private let describer: any IPCPeerDescribing
@@ -230,7 +169,6 @@ final class TerminalAccessController {
         sessionManager: VaultSessionManager,
         itemRepository: SecretItemRepository,
         clipboard: ClipboardService,
-        makeSetup: @escaping () -> Result<TerminalAccessSetup, TerminalAccessUnavailable> = TerminalAccessSetupResolver.live,
         makePresenter: @escaping @MainActor () -> any ApprovalPresenting = { ApprovalPanelPresenter() },
         makeAuthenticator: @escaping @MainActor () -> any ApprovalAuthenticating = { LocalAuthenticationApprovalAuthenticator() },
         describer: any IPCPeerDescribing = PeerInspector(source: AppProcessInfoSource()),
@@ -253,7 +191,6 @@ final class TerminalAccessController {
         self.sessionManager = sessionManager
         self.itemRepository = itemRepository
         self.clipboard = clipboard
-        self.makeSetup = makeSetup
         self.makePresenter = makePresenter
         self.makeAuthenticator = makeAuthenticator
         self.describer = describer
@@ -263,6 +200,9 @@ final class TerminalAccessController {
     func activate() {
         guard !isActive else { return }
         isActive = true
+        if ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil {
+            RetiredSocketFolder.remove(inContainerData: NSHomeDirectory())
+        }
         observeFlag()
         observeLockState()
         refresh()
@@ -327,7 +267,6 @@ final class TerminalAccessController {
     /// The vault locked (including auto-lock): every connection, prompt and window ends, SSH
     /// clients' too.
     func vaultDidLock() {
-        server?.closeAllConnections()
         xpcServer?.closeAllConnections()
         sshRelay?.closeAll()
         service?.handle(.vaultLocked)
@@ -349,16 +288,17 @@ final class TerminalAccessController {
 
     private func start(terminal: Bool, ssh: Bool) {
         guard service == nil else { return }
-        // The socket server serves terminal access only; the SSH agent exists only through
-        // PassStore Agent.
-        let socketSetup = terminal ? makeSetup() : nil
-        let agentRequirements = agentEnvironment.map { $0.resolveRequirements() }
-        if case let .failure(reason)? = socketSetup { status = .unavailable(reason.description) }
-        if case let .failure(reason)? = agentRequirements { agentStatus = .unavailable(reason.description) }
-        if agentEnvironment == nil, ssh, !terminal { agentStatus = .unavailable("The SSH agent needs PassStore Agent, which this build does not include.") }
-        let socket = try? socketSetup?.get()
-        let requirements = try? agentRequirements?.get()
-        guard socket != nil || requirements != nil else { return }
+        guard let agentEnvironment else {
+            agentStatus = .unavailable("Terminal access and the SSH agent need PassStore Agent, which this build does not include.")
+            return
+        }
+        let requirements: TerminalAgentRequirements
+        switch agentEnvironment.resolveRequirements() {
+        case let .success(value): requirements = value
+        case let .failure(reason):
+            agentStatus = .unavailable(reason.description)
+            return
+        }
 
         let monitor = self.monitor
         let authenticator = makeAuthenticator()
@@ -381,25 +321,8 @@ final class TerminalAccessController {
             authenticator.onDomainStateChange = { [weak self] in self?.handleSystemEvent(.authenticationDomainChanged) }
         }
 
-        if let setup = socket {
-            let server = IPCServer(
-                configuration: IPCServer.Configuration(socketPath: setup.socketPath, app: Self.buildIdentity()),
-                verifier: CodeRequirementPeerVerifier(requirement: setup.requirement),
-                describer: describer,
-                handler: service
-            )
-            do {
-                try server.start()
-                self.server = server
-                status = .listening(path: setup.socketPath.path)
-            } catch {
-                status = .unavailable(TerminalAccessUnavailable.server(error).description)
-            }
-        }
-        if let requirements, let agentEnvironment {
-            startAgentPath(requirements, environment: agentEnvironment, service: service, vault: vault, terminal: terminal, ssh: ssh)
-        }
-        guard server != nil || agentLink != nil else { return }
+        startAgentPath(requirements, environment: agentEnvironment, service: service, vault: vault, terminal: terminal, ssh: ssh)
+        guard agentLink != nil else { return }
 
         self.service = service
         running = (terminal, ssh)
@@ -507,8 +430,6 @@ final class TerminalAccessController {
     private func stop(unregisteringAgent: Bool) {
         monitor.stop()
         monitor.onEvent = nil
-        server?.stop()
-        server = nil
         agentLink?.stop()
         agentLink = nil
         sshRelay?.linkEnded()
@@ -518,7 +439,6 @@ final class TerminalAccessController {
         xpcServer = nil
         service?.approvals.expireAll()
         service = nil
-        status = .off
         agentStatus = .off
         if unregisteringAgent, let agentEnvironment {
             changeRegistration(agentEnvironment, job: nil)
@@ -526,7 +446,6 @@ final class TerminalAccessController {
     }
 
     private func handleSystemEvent(_ event: PolicyEvent) {
-        server?.closeAllConnections()
         xpcServer?.closeAllConnections()
         sshRelay?.closeAll()
         service?.handle(event)

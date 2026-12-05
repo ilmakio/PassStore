@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import PassStoreIPC
+import Security
 import Testing
 
 @Suite("Code-signing checks against real processes", .serialized, .timeLimit(.minutes(1)))
@@ -87,9 +88,9 @@ struct PeerCodeSigningSystemTests {
         #expect(PeerDescriptionFormatter().identityLine(.observed(identity))
             == "Ad-hoc signed (no developer identity); claims to be “dev.example.passstore-probe”.")
 
-        let pin = try DevelopmentPin.ofCode(atPath: copy)
-        #expect(identity.cdhash == pin.cdhash)
-        #expect(CodeSigning.check(token, satisfies: .developmentCDHash(pin.cdhash)) == .satisfied)
+        let cdhash = try cdhashOfCode(atPath: copy)
+        #expect(identity.cdhash == cdhash)
+        #expect(CodeSigning.check(token, satisfies: .developmentCDHash(cdhash)) == .satisfied)
         #expect(CodeSigning.check(token, satisfies: .developmentCDHash(Data(repeating: 0xA5, count: 20))) != .satisfied)
         #expect(CodeSigning.check(token, satisfies: Self.team) != .satisfied)
         let claimed = try PeerCodeRequirement.team("ABCDE12345", signingIdentifier: "dev.example.passstore-probe")
@@ -129,8 +130,7 @@ extension PeerCodeSigningSystemTests {
             let connection = try socket.accept()
             defer { close(connection) }
             let token = try PeerAuditToken.ofPeer(socket: connection)
-            let pin = try DevelopmentPin.ofCode(atPath: copy)
-            let pinned = PeerCodeRequirement.developmentCDHash(pin.cdhash).requirementText
+            let pinned = PeerCodeRequirement.developmentCDHash(try cdhashOfCode(atPath: copy)).requirementText
             let noTaskAllow = pinned + " and !(entitlement[\"com.apple.security.get-task-allow\"] exists)"
 
             #expect(CodeSigning.check(token, satisfiesRequirementText: pinned) == .satisfied)
@@ -139,6 +139,16 @@ extension PeerCodeSigningSystemTests {
             #expect(CodeSigning.check(token, satisfiesRequirementText: pinned + " and " + PeerCodeRequirement.releaseDistributionClause) != .satisfied)
         }
     }
+}
+
+/// The cdhash of the single-architecture code at `path` on disk (`kSecCodeInfoUnique`).
+private func cdhashOfCode(atPath path: String) throws -> Data {
+    var staticCode: SecStaticCode?
+    let status = SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &staticCode)
+    let code = try #require(status == errSecSuccess ? staticCode : nil)
+    var info: CFDictionary?
+    #expect(SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess)
+    return try #require((info as? [String: Any])?[kSecCodeInfoUnique as String] as? Data)
 }
 
 private func run(_ executable: String, _ arguments: [String]) throws -> Int32 {
@@ -174,25 +184,18 @@ struct PeerCodeRequirementTests {
         #expect(throws: PeerRequirementError.invalidSigningIdentifier) { try PeerCodeRequirement.team("ABCDE12345", signingIdentifier: identifier) }
     }
 
-    @Test func pinsMustBeCDHashes() {
-        #expect(throws: PeerRequirementError.invalidCDHash) { try DevelopmentPin(cdhash: Data(count: 32)) }
-    }
-
     static func identity(anchor: CodeAnchor, team: String?, valid: Bool = true) -> Observed<CodeIdentity> {
         .observed(CodeIdentity(signingIdentifier: "app.makio.PassStore", teamIdentifier: team, validityError: valid ? nil : -67050,
                                anchor: anchor, isPlatformBinary: false, isHardenedRuntime: true, cdhash: Data(count: 20)))
     }
 
-    @Test func aSignedBuildRequiresItsOwnTeamEvenWithAPin() throws {
-        let pin = try DevelopmentPin(cdhash: Data(count: 20))
+    @Test func aSignedBuildRequiresItsOwnTeam() throws {
         let own = Self.identity(anchor: .developerTeam, team: "ZYXWV98765")
         let expected = PeerCodeRequirement.teamAndIdentifier(teamIdentifier: "ZYXWV98765", signingIdentifier: PassStoreSigningIdentifier.cli)
-        #expect(PeerRequirementPolicy.requirement(forPeer: PassStoreSigningIdentifier.cli, ownIdentity: own, developmentPin: nil) == .success(expected))
-        #expect(PeerRequirementPolicy.requirement(forPeer: PassStoreSigningIdentifier.cli, ownIdentity: own, developmentPin: pin) == .success(expected))
+        #expect(PeerRequirementPolicy.requirement(forPeer: PassStoreSigningIdentifier.cli, ownIdentity: own) == .success(expected))
     }
 
-    @Test func anUnsignedBuildNeedsAnExplicitPin() throws {
-        let pin = try DevelopmentPin(cdhash: Data(repeating: 7, count: 20))
+    @Test func anUnsignedBuildGetsNoRequirement() throws {
         let unsignedCases: [Observed<CodeIdentity>] = [
             Self.identity(anchor: .adHoc, team: nil),
             // A team that is only claimed, or a broken signature, is not a team.
@@ -201,8 +204,7 @@ struct PeerCodeRequirementTests {
             .notDetermined(.securityError(status: -1)),
         ]
         for own in unsignedCases {
-            #expect(PeerRequirementPolicy.requirement(forPeer: "x.y", ownIdentity: own, developmentPin: nil) == .failure(.needsSignedBuild))
-            #expect(PeerRequirementPolicy.requirement(forPeer: "x.y", ownIdentity: own, developmentPin: pin) == .success(.developmentCDHash(pin.cdhash)))
+            #expect(PeerRequirementPolicy.requirement(forPeer: "x.y", ownIdentity: own) == .failure(.needsSignedBuild))
         }
     }
 }

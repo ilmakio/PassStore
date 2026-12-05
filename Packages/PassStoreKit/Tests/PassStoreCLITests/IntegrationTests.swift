@@ -50,10 +50,9 @@ struct IntegrationTests {
             Issue.record("no hello")
             return
         }
-        // Protocol 3: versions and this process's own audit token, no nonce, no challenge.
+        // Protocol 3: versions and this process's own audit token.
         #expect(hello.proto == 3 && hello.cliVersion == "0.0.0-dev" && hello.cliBuild == "0")
         #expect(hello.auditToken == (try PeerAuditToken.current().data))
-        #expect(hello.nonce == nil)
         #expect(app.messages.dropFirst() == [.status(StatusRequest())])
     }
 

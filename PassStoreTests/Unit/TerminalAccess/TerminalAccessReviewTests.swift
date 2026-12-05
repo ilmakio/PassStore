@@ -135,7 +135,7 @@ struct TerminalAccessReviewTests {
         let approval = AccessLogEntry(time: Date(), verb: .get, outcome: .approvedOnce, targets: .init(), requester: Self.requester("/bin/ok"))
         log.record(approval)
         for index in 0..<10_000 {
-            log.recordRefusal(AccessLogEntry(time: Date(), verb: AccessVerb(rawValue: "handshake"), outcome: .denied, reason: "challengeMismatch",
+            log.recordRefusal(AccessLogEntry(time: Date(), verb: AccessVerb(rawValue: "handshake"), outcome: .denied, reason: IPCRefusalReason.overSessionCap,
                                              targets: .init(), requester: Self.requester("/tmp/flood\(index % 5)")))
         }
         #expect(log.entries == [approval])
@@ -173,21 +173,6 @@ struct TerminalAccessReviewTests {
         #expect(monitor.state.isScreenLocked)
         locked = false
         #expect(!monitor.state.isScreenLocked)
-    }
-
-    // MARK: L5: release builds require distribution signing
-
-    @Test func releaseBuildsRefuseANonDistributionTool() throws {
-        let token = try PeerAuditToken.current()
-        let ownHash = try #require(CodeSigning.ownIdentity().value?.cdhash)
-        // The development pin is unaffected (it exists only in DEBUG builds).
-        let pinned = CodeRequirementPeerVerifier(requirement: .developmentCDHash(ownHash), requiresDistributionSigning: true)
-        #expect(pinned.verify(token) == .satisfied)
-        // A team requirement in a release build also needs Developer ID, no get-task-allow and
-        // the hardened runtime; this unsigned test host has none of them.
-        let team = try PeerCodeRequirement.team("ABCDE12345", signingIdentifier: PassStoreSigningIdentifier.cli)
-        #expect(CodeRequirementPeerVerifier(requirement: team, requiresDistributionSigning: true).verify(token) != .satisfied)
-        #expect(CodeRequirementPeerVerifier.isReleaseBuild == false)
     }
 
     // MARK: N3: the app registry

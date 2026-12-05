@@ -53,7 +53,7 @@ struct PassStoreToolBundleTests {
         let identity = TerminalAccessController.buildIdentity()
         let result = try await run(["--version"])
         #expect(result.status == 0, "\(result.stderr)")
-        #expect(result.stdout == "passstore \(identity.version) (\(identity.build)), protocol \(ProtocolVersion.xpcCurrent)\n")
+        #expect(result.stdout == "passstore \(identity.version) (\(identity.build)), protocol \(ProtocolVersion.current)\n")
     }
 
     @Test func anUnsignedToolConnectsToNothing() async throws {

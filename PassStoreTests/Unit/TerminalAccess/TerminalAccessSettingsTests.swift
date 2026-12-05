@@ -36,7 +36,6 @@ struct TerminalAccessSettingsTests {
                 sessionManager: container.sessionManager,
                 itemRepository: container.itemRepository,
                 clipboard: container.clipboard,
-                makeSetup: { .failure(.needsSandboxContainer) },
                 makePresenter: { RecordingPresenter() },
                 makeAuthenticator: { FakeAuthenticator() },
                 describer: FixedDescriber(),
