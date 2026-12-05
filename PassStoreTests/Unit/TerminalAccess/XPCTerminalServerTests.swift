@@ -595,6 +595,56 @@ struct XPCTerminalServerTests {
         #expect(server.connectionCount == 0)
     }
 
+    /// A later message from another pid (a child that inherited the connection) ends it and is
+    /// reported to the handler as a broken binding, with what was asked, before the connection
+    /// is finished. The request held meanwhile gets no answer.
+    @Test func aMessageFromAnotherProcessDuringTheRequestIsReported() async throws {
+        let handler = ScriptedHandler()
+        handler.holdsRequests = true
+        let impostor = SenderSwitch()
+        let server = try makeServer(handler: handler) { $0.senderRewriteForTesting = impostor.rewrite }
+        defer { server.stop() }
+        let client = try XPCTestClient(server)
+        try client.hello()
+        #expect(await client.waitForMessages(1))
+        try client.send(.status(StatusRequest()))
+        #expect(await eventuallyAcrossThreads { handler.heldCount == 1 })
+        let id = try #require(handler.contexts.first?.connection)
+
+        impostor.isOn = true
+        try client.send(.status(StatusRequest()))
+
+        #expect(await client.waitForClose())
+        #expect(await eventuallyAcrossThreads { handler.finished == [id] })
+        #expect(server.refusals == [.requesterChanged: 1])
+        #expect(handler.brokenBindings.map(\.connection) == [id])
+        #expect(handler.brokenBindings.first?.inspected != nil)
+        #expect(handler.brokenBindings.first?.verb == .status)
+        #expect(handler.cancelled.isEmpty, "the report cancels; no second cancel")
+        #expect(client.messages.last == .event(Event(kind: .awaitingApproval)))
+    }
+
+    /// The same before the request: reported without a verb, then finished.
+    @Test func aMessageFromAnotherProcessBeforeTheRequestIsReported() async throws {
+        let handler = ScriptedHandler()
+        let impostor = SenderSwitch()
+        let server = try makeServer(handler: handler) { $0.senderRewriteForTesting = impostor.rewrite }
+        defer { server.stop() }
+        let client = try XPCTestClient(server)
+        try client.hello()
+        #expect(await client.waitForMessages(1))
+
+        impostor.isOn = true
+        try client.send(.status(StatusRequest()))
+
+        #expect(await client.waitForClose())
+        #expect(await eventuallyAcrossThreads { handler.finished.count == 1 })
+        #expect(server.refusals == [.requesterChanged: 1])
+        #expect(handler.brokenBindings.map(\.connection) == handler.finished)
+        #expect(handler.brokenBindings.first?.verb == nil)
+        #expect(handler.requests.isEmpty)
+    }
+
     @Test func connectionIDsNeverMeetTheSSHRelaysTickets() async throws {
         let handler = ScriptedHandler()
         let server = try makeServer(handler: handler)
@@ -630,6 +680,21 @@ extension XPCTerminalServerTests {
             usleep(1000)
         }
         return condition()
+    }
+}
+
+/// Once on, makes every message look as if another process of the same user had sent it.
+nonisolated final class SenderSwitch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var on = false
+
+    var isOn: Bool {
+        get { lock.withLock { on } }
+        set { lock.withLock { on = newValue } }
+    }
+
+    var rewrite: @Sendable (MessageSender) -> MessageSender {
+        { [self] sender in isOn ? MessageSender(pid: sender.pid &+ 1, euid: sender.euid) : sender }
     }
 }
 
@@ -758,12 +823,13 @@ struct XPCTerminalAccessIntegrationTests {
         let service: VaultAccessServiceTests.Fixture
         let server: XPCTerminalServer
 
-        init() throws {
+        init(configure: (inout XPCTerminalServer.Configuration) -> Void = { _ in }) throws {
             service = try VaultAccessServiceTests.Fixture()
             var configuration = XPCTerminalServer.Configuration(
                 app: BuildIdentity(version: "2.0.0", build: "1"), peerRequirement: try XPCTerminalServerTests.ownPin()
             )
             configuration.tolerateStalledTestRunner()
+            configure(&configuration)
             server = XPCTerminalServer(configuration: configuration, describer: FixedDescriber(), handler: service.service)
             server.start()
         }
@@ -807,6 +873,30 @@ struct XPCTerminalAccessIntegrationTests {
         #expect(await eventuallyAcrossThreads { fixture.service.auditLog.timeline.last?.outcome == .cancelled })
         #expect(!fixture.service.auditLog.timeline.contains { $0.reason == VaultAccessService.peerChangedReason })
         #expect(fixture.service.service.approvals.pendingApprovalCount == 0)
+        #expect(await eventuallyAcrossThreads { fixture.server.connectionCount == 0 })
+    }
+
+    /// Another process speaks on the connection while the prompt is up: the prompt goes away,
+    /// nothing is served, and the attempt is logged as an impersonation and counted.
+    @Test func aMessageFromAnotherProcessIsLoggedAsAnImpersonation() async throws {
+        let impostor = SenderSwitch()
+        let fixture = try Fixture { $0.senderRewriteForTesting = impostor.rewrite }
+        let client = try await fixture.client()
+        try client.send(Self.get)
+        #expect(await client.waitForMessages(2))
+        #expect(fixture.service.presenter.currentApproval != nil)
+
+        impostor.isOn = true
+        try client.send(.status(StatusRequest()))
+
+        #expect(await client.waitForClose())
+        #expect(await eventuallyAcrossThreads { fixture.service.presenter.current == nil })
+        #expect(await eventuallyAcrossThreads {
+            fixture.service.auditLog.timeline.contains { $0.reason == VaultAccessService.peerChangedReason && $0.verb == .get }
+        })
+        #expect(!client.messages.contains { if case .value = $0 { true } else { false } })
+        #expect(fixture.service.service.approvals.pendingApprovalCount == 0)
+        #expect(fixture.server.refusals == [.requesterChanged: 1])
         #expect(await eventuallyAcrossThreads { fixture.server.connectionCount == 0 })
     }
 

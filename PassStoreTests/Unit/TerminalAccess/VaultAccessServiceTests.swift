@@ -823,8 +823,9 @@ struct VaultAccessServiceTests {
 
     // MARK: Peer binding
 
-    /// Approved, then the process on the connection turns out not to be the one inspected (a
-    /// child waiting to read): nothing is read from the vault or released, for every verb.
+    /// Approved, then the server reports another process on the connection than the one
+    /// inspected (a child that sent a message): nothing is read from the vault or released, for
+    /// every verb, and the attempt is logged as an impersonation.
     @Test(arguments: everyVerb.indices)
     func aChangedPeerGetsNothingAfterApproval(_ index: Int) async throws {
         let (name, request) = Self.everyVerb[index]
@@ -832,9 +833,16 @@ struct VaultAccessServiceTests {
         fixture.presenter.autoAnswer = .allowOnce
         let base = fixture.context()
         let impostor = PeerFixture.sameTabOtherProcess()
+        let service = fixture.service
         let context = IPCRequestContext(
             connection: base.connection, peer: base.peer, sendEvent: base.sendEvent,
-            checkPeerBinding: { .broken(current: impostor) }
+            checkPeerBinding: {
+                // The report lands between the approval and the release, as from the server.
+                MainActor.assumeIsolated {
+                    service.peerBindingBroken(base.connection, inspected: base.peer, current: impostor, verb: nil)
+                }
+                return .intact
+            }
         )
 
         let response = await fixture.service.handle(request, context: context)

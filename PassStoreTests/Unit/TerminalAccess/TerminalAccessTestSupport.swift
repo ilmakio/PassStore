@@ -80,6 +80,8 @@ final class ScriptedHandler: IPCRequestHandling {
 
     func peerBindingBroken(_ connection: IPCConnectionID, inspected: PeerDescription?, current: PeerDescription?, verb: AccessVerb?) {
         brokenBindings.append((connection, inspected, current, verb))
+        // Like `VaultAccessService`: whatever the connection asked is cancelled.
+        held.removeValue(forKey: connection)?.resume()
     }
 
     func releaseAll() {

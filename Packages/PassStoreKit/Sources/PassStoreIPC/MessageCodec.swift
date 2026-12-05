@@ -140,11 +140,26 @@ public enum MessageCodec {
         return encoder
     }
 
+    /// The encoder's output can hold a secret: it is zeroed once copied into the returned
+    /// bytes, which the caller wipes in turn. Best effort: `JSONEncoder`'s internal buffers are
+    /// not reachable.
     private static func encode(_ payload: some Encodable, type: String) throws(MessageError) -> [UInt8] {
+        var data: Data
         do {
-            return Array(try encoder().encode(Tagged(type: type, payload: payload)))
+            data = try encoder().encode(Tagged(type: type, payload: payload))
         } catch {
             throw .invalidField("")
+        }
+        defer { wipe(&data) }
+        return Array(data)
+    }
+
+    /// Zeroes `data` in place. A fresh encoder result is uniquely referenced, so this writes
+    /// to its own storage rather than to a copy.
+    static func wipe(_ data: inout Data) {
+        data.withUnsafeMutableBytes { buffer in
+            guard let base = buffer.baseAddress, buffer.count > 0 else { return }
+            memset_s(base, buffer.count, 0, buffer.count)
         }
     }
 

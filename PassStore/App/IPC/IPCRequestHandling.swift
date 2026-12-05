@@ -40,11 +40,11 @@ nonisolated struct IPCRequestContext: Sendable {
 /// The outcome of re-verifying a connection's peer.
 nonisolated enum PeerBindingCheck: Sendable {
     case intact
-    /// The connection or the inspected process is gone, and nobody else has used the socket:
-    /// an ordinary hang-up or exit. Nothing is answered, but it is no impersonation.
+    /// The connection is closed or the inspected process no longer runs that image: an
+    /// ordinary hang-up, exit or `exec`. Nothing is answered. A message from another process
+    /// is not reported here: the server catches it as it arrives and reports it through
+    /// `IPCRequestHandling.peerBindingBroken`.
     case peerGone
-    /// Another process is using the connection. `current` describes it when it could be read.
-    case broken(current: PeerDescription?)
 }
 
 /// The `reason`s `IPCRequestHandling.connectionRefused` is given when a connection is over a cap.
@@ -84,8 +84,9 @@ protocol IPCRequestHandling: AnyObject {
     /// `observed` is the peer as described then.
     func connectionRefused(_ connection: IPCConnectionID, observed: PeerDescription?, reason: String)
     /// The process using the connection is no longer the one described at `hello` (another pid
-    /// or user sent a later message). The connection is being closed without an answer; record
-    /// it and count it as a denial.
+    /// or user sent a later message: `XPCTerminalRefusal.requesterChanged`). The connection is
+    /// being closed without an answer; cancel what it asked, record it and count it as a denial.
+    /// Comes before `connectionFinished` for that connection.
     /// `inspected` is the requester as shown (nil before it was described), `verb` what it had
     /// asked for (nil before the request).
     func peerBindingBroken(_ connection: IPCConnectionID, inspected: PeerDescription?, current: PeerDescription?, verb: AccessVerb?)

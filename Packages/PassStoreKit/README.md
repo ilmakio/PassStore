@@ -27,8 +27,9 @@ No signing and no host app are needed.
 ## Wire protocol (version 3)
 
 - **Transport.** XPC (see below): each message is an `XPCEnvelope` whose payload is 1 byte to
-  1 MiB. Versions 1 and 2 ran over a UNIX socket in the app's container; they are retired, and
-  a tool that speaks one is answered with the app's `hello` and `incompatibleVersion`.
+  1 MiB. Versions 1 and 2 (a UNIX socket in the app's container) never shipped in a release
+  and are retired: a protocol 1 or 2 `hello` over XPC is answered with the app's `hello` and
+  `incompatibleVersion`.
 - **Payload.** One UTF-8 JSON object with a string `type`. Encoding is deterministic (sorted
   keys, no whitespace, unescaped `/`, uppercase UUIDs, Base64 data, absent optionals omitted);
   `Tests/PassStoreIPCTests/Golden/` holds the exact bytes of every message.

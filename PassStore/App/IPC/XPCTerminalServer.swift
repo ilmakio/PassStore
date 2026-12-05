@@ -12,7 +12,9 @@ nonisolated enum XPCTerminalRefusal: Hashable, Sendable {
     /// The `hello` carried no audit token, or one that does not name the sender XPC reported
     /// for that message, or a process that no longer runs that image.
     case tokenNotAccepted
-    /// A later message came from another pid or user than the token accepted at `hello`.
+    /// A later message came from another pid or user than the token accepted at `hello`. Once
+    /// the requester was described, this is also reported to the handler
+    /// (`IPCRequestHandling.peerBindingBroken`), which logs it and counts it as a denial.
     case requesterChanged
 }
 
@@ -67,6 +69,9 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
         /// Scan upload bytes (as `ScanLimits` accounts them) held at once, all connections
         /// together.
         var maximumScanBytesInFlight = 64 * 1024 * 1024
+        /// Rewrites the sender XPC reported for each message. Tests only: one test process
+        /// cannot send from another pid over the same connection.
+        var senderRewriteForTesting: (@Sendable (MessageSender) -> MessageSender)?
     }
 
     let configuration: Configuration
@@ -186,7 +191,8 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
 
     private func receive(_ event: XPCMessageListener.Event) {
         switch event {
-        case let .message(peer, payload, sender, _):
+        case let .message(peer, payload, reportedSender, _):
+            let sender = configuration.senderRewriteForTesting?(reportedSender) ?? reportedSender
             let key = ObjectIdentifier(peer)
             if let connection = connections[key] {
                 receive(payload, from: sender, on: connection)
@@ -289,6 +295,8 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
         guard connection.phase != .closed else { return }
         if let token = connection.token, !SelfReportedToken.isSameRequester(sender, as: token, expectedUID: configuration.expectedUID) {
             count(.requesterChanged)
+            // Reported with the connection's end: before `connectionFinished`, in the same task.
+            if connection.peer != nil { connection.bindingBroken = true }
             return end(connection)
         }
         switch connection.phase {
@@ -326,6 +334,7 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
         case let .scanBegin(begin):
             guard let handler, let context = makeContext(for: connection) else { return end(connection) }
             connection.phase = .preflighting
+            connection.verb = Self.verb(for: .scan(begin, []))
             connection.isHandlerBusy = true
             connection.upload = Upload(begin: begin)
             Task { @MainActor [weak self, weak handler] in
@@ -400,6 +409,7 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
         guard let handler, let context = makeContext(for: connection) else { return end(connection) }
         connection.timerGeneration &+= 1
         connection.phase = .handling
+        connection.verb = Self.verb(for: request)
         connection.isHandlerBusy = true
         Task { @MainActor [weak self, handler] in
             let response = await handler.handle(request, context: context)
@@ -432,7 +442,7 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
             isConnected: { [connection] in connection.isOpen },
             // XPC delivers an answer only to the process holding the connection; this also
             // catches a requester that exited or `exec`'d before XPC reported the hang-up.
-            // Never `.broken`: there is no impostor to count here.
+            // A message from another process is caught as it arrives (`requesterChanged`).
             checkPeerBinding: { [connection] in
                 guard connection.isOpen, isLive(token) else { return .peerGone }
                 return .intact
@@ -460,7 +470,8 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
 
     // MARK: Ending
 
-    /// The encoded payload can hold a value: it is zeroed once XPC has copied it.
+    /// The encoded payload can hold a value: it is zeroed once XPC has copied it. Best effort:
+    /// the copy inside the XPC message is freed by XPC, not zeroed.
     @discardableResult
     private func send(_ message: ServerMessage, on connection: Connection) -> Bool {
         guard connection.phase != .closed, var bytes = try? MessageCodec.encode(message) else { return false }
@@ -513,7 +524,12 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
         if connection.isHandlerBusy {
             guard wasHandling, connection.handlerKnows else { return }
             let id = connection.id
-            Task { @MainActor [weak handler] in handler?.cancel(id) }
+            if let report = takeBindingReport(connection) {
+                // `peerBindingBroken` cancels the pending request itself.
+                Task { @MainActor [weak handler] in report(handler) }
+            } else {
+                Task { @MainActor [weak handler] in handler?.cancel(id) }
+            }
         } else {
             notifyFinished(connection)
         }
@@ -521,9 +537,34 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
 
     private func notifyFinished(_ connection: Connection) {
         guard connection.handlerKnows else { return }
+        let report = takeBindingReport(connection)
         connection.handlerKnows = false
         let id = connection.id
-        Task { @MainActor [weak handler] in handler?.connectionFinished(id) }
+        Task { @MainActor [weak handler] in
+            report?(handler)
+            handler?.connectionFinished(id)
+        }
+    }
+
+    /// The `peerBindingBroken` call for a connection ended by `requesterChanged`, once.
+    /// The process now on the connection is known by pid only, so it is not described.
+    private func takeBindingReport(_ connection: Connection) -> (@MainActor ((any IPCRequestHandling)?) -> Void)? {
+        guard connection.bindingBroken, connection.handlerKnows else { return nil }
+        connection.bindingBroken = false
+        let id = connection.id, inspected = connection.peer, verb = connection.verb
+        return { handler in handler?.peerBindingBroken(id, inspected: inspected, current: nil, verb: verb) }
+    }
+
+    /// What a request asks, as the access log names it.
+    private static func verb(for request: IPCRequest) -> AccessVerb {
+        switch request {
+        case .status: .status
+        case .list: .list
+        case .get: .get
+        case .copy: .copy
+        case .run: .run
+        case let .scan(begin, _): begin.mode == .staged ? .scanStaged : .scanPaths
+        }
     }
 
     private func count(_ refusal: XPCTerminalRefusal) {
@@ -601,6 +642,10 @@ extension XPCTerminalServer {
         var isHandlerBusy = false
         /// The handler was given a context for this connection and expects `connectionFinished`.
         var handlerKnows = false
+        /// What the request asks, once it has arrived.
+        var verb: AccessVerb?
+        /// Ended by `requesterChanged` after the requester was described; not yet reported.
+        var bindingBroken = false
         private let open = Mutex(true)
 
         init(peer: XPCPeer, number: UInt64) {

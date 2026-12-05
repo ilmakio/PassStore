@@ -18,6 +18,38 @@ nonisolated enum TerminalAccessUnavailable: Error, Equatable, Sendable, CustomSt
     }
 }
 
+/// The folder the retired socket server (protocols 1 and 2, development builds only) left in
+/// the sandbox container: `Data/sock`, holding `cli.sock` and `ssh.sock`. Removed at launch
+/// when it holds nothing else: a private folder of ours with only those sockets in it.
+nonisolated enum RetiredSocketFolder {
+    static let name = "sock"
+    static let socketNames: Set<String> = ["cli.sock", "ssh.sock"]
+
+    /// Removes `<containerData>/sock` if it is a real folder owned by this user that holds only
+    /// sockets named in `socketNames`. Anything else there leaves it all in place.
+    /// Returns whether the folder is gone.
+    @discardableResult
+    static func remove(inContainerData containerData: String, uid: uid_t = getuid()) -> Bool {
+        let folder = (containerData as NSString).appendingPathComponent(name)
+        var status = stat()
+        guard lstat(folder, &status) == 0 else { return errno == ENOENT }
+        guard status.st_mode & S_IFMT == S_IFDIR, status.st_uid == uid,
+              let entries = try? FileManager.default.contentsOfDirectory(atPath: folder)
+        else { return false }
+        var sockets: [String] = []
+        for entry in entries {
+            let path = (folder as NSString).appendingPathComponent(entry)
+            var entryStatus = stat()
+            guard socketNames.contains(entry), lstat(path, &entryStatus) == 0,
+                  entryStatus.st_mode & S_IFMT == S_IFSOCK, entryStatus.st_uid == uid
+            else { return false }
+            sockets.append(path)
+        }
+        for path in sockets { unlink(path) }
+        return rmdir(folder) == 0
+    }
+}
+
 /// The requirements of terminal access: the tool the terminal server accepts, and the agent the
 /// app registers with. Both derive from the app's own signature.
 nonisolated struct TerminalAgentRequirements: Sendable {
@@ -156,6 +188,9 @@ final class TerminalAccessController {
     func activate() {
         guard !isActive else { return }
         isActive = true
+        if ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil {
+            RetiredSocketFolder.remove(inContainerData: NSHomeDirectory())
+        }
         observeFlag()
         observeLockState()
         refresh()
