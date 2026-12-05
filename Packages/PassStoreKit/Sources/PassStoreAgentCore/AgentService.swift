@@ -172,6 +172,8 @@ public final class AgentService: @unchecked Sendable {
     private var appListener: XPCMessageListener?
     private var toolListener: XPCMessageListener?
     private var sshServer: SSHSocketServer?
+    /// The socket path stopped naming the agent's socket (`SSHSocketServer.Event.socketReplaced`).
+    private var sshSocketReplaced = false
     private var rendezvous: AgentRendezvous<XPCListenerEndpoint?, UInt64>
     private var link: Link?
     /// Tool connections that asked, by tool key (the peer id on the tool listener).
@@ -296,6 +298,8 @@ public final class AgentService: @unchecked Sendable {
     /// Whether the SSH socket is being served.
     public var isServingSSH: Bool { queue.sync { sshServer?.isListening ?? false } }
     public var sshConnectionCount: Int { queue.sync { sshServer?.connectionCount ?? 0 } }
+    /// Whether the SSH socket path was found unlinked or replaced by another program.
+    public var isSSHSocketReplaced: Bool { queue.sync { sshSocketReplaced } }
 
     // MARK: Registration (on `queue`)
 
@@ -433,6 +437,7 @@ public final class AgentService: @unchecked Sendable {
         case let .accepted(actions):
             link.phase = .attached
             try? link.peer?.send(AgentLinkCodec.encode(AgentLinkAgentMessage.attached))
+            if sshSocketReplaced { sendToLink(.sshSocketReplaced) }
             perform(actions)
             // Clients that connected but have not written yet are the app's from now on too.
             for connection in sshClients.keys.sorted() where sshClients[connection]?.relayed == false {
@@ -538,6 +543,10 @@ public final class AgentService: @unchecked Sendable {
             guard let client = sshClients.removeValue(forKey: connection) else { return }
             if client.relayed { sendToLink(.sshClosed(connection: connection)) }
             if client.isWaiterRegistered { rendezvous.toolGone(Self.sshWaiterBit | connection) }
+        case .socketReplaced:
+            // The app shows it in Settings; a later link hears it on attach.
+            sshSocketReplaced = true
+            sendToLink(.sshSocketReplaced)
         }
     }
 

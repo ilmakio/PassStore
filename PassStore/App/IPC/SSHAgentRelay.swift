@@ -84,7 +84,7 @@ final class SSHAgentRelay {
     /// A message the agent sent on the link.
     func receive(_ message: AgentLinkAgentMessage) {
         switch message {
-        case .ready, .attached:
+        case .ready, .attached, .sshSocketReplaced:
             break
         case let .sshOpened(id, tokenBytes):
             guard connections[id] == nil else { return }
@@ -191,6 +191,18 @@ final class SSHAgentRelay {
         return keyring.offeredKeys().map { AgentIdentity(publicKey: $0.publicKey, comment: $0.title) }
     }
 
+    /// The keys a sign request may name: read straight from the keyring once the origin and
+    /// lock checks pass. Not a listing, so it uses none of the listing cap; the signature is
+    /// decided in full by `decide` (security review of #62, M1).
+    fileprivate func signingIdentities(for id: AgentConnectionID) async -> [AgentIdentity] {
+        guard let connection = connections[id.rawValue], !connection.isClosed else { return [] }
+        let allowed = await access.authorizeSSHKeyLookup(peer: connection.peer, ticket: connection.ticket) { [weak connection] in
+            connection.map { !$0.isClosed } ?? false
+        }
+        guard allowed, !connection.isClosed else { return [] }
+        return keyring.offeredKeys().map { AgentIdentity(publicKey: $0.publicKey, comment: $0.title) }
+    }
+
     fileprivate func privateKey(for identity: AgentIdentity, connection id: AgentConnectionID) throws -> SSHPrivateKey {
         guard let connection = connections[id.rawValue], !connection.isClosed,
               let key = keyring.privateKey(for: identity.publicKey)
@@ -279,6 +291,11 @@ private nonisolated final class DispatcherBridge: AgentKeySource, AgentSignAppro
     func identities(for connection: AgentConnectionID) async -> [AgentIdentity] {
         guard let relay else { return [] }
         return await relay.identities(for: connection)
+    }
+
+    func signingIdentities(for connection: AgentConnectionID) async -> [AgentIdentity] {
+        guard let relay else { return [] }
+        return await relay.signingIdentities(for: connection)
     }
 
     func privateKey(for identity: AgentIdentity, connection: AgentConnectionID) async throws -> SSHPrivateKey {

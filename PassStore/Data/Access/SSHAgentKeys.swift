@@ -23,6 +23,11 @@ nonisolated enum SSHKeyApproval: String, Codable, Sendable, CaseIterable {
 @MainActor
 final class SSHAgentKeySettings {
     private let store: any TerminalAccessConsentStoring
+    /// Called with a key's fingerprint whenever its setting is written, whatever the change:
+    /// the owner of the policy ends that key's windows, so narrowing a key from the 10-minute
+    /// window to "every signature" (or no longer offering it) closes what it had opened
+    /// (security review of #62, M2).
+    var onApprovalChange: (@MainActor (String) -> Void)?
 
     init(store: any TerminalAccessConsentStoring) {
         self.store = store
@@ -39,6 +44,8 @@ final class SSHAgentKeySettings {
     }
 
     func setApproval(_ approval: SSHKeyApproval?, forFingerprint fingerprint: String) throws {
+        // Even when the write fails: ending windows is always safe.
+        defer { onApprovalChange?(fingerprint) }
         try store.update { $0.sshKeys[fingerprint] = approval }
     }
 }

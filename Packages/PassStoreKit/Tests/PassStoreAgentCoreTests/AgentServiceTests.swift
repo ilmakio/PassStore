@@ -495,7 +495,8 @@ final class Agent: Sendable {
         idleExitAfter: TimeInterval? = nil,
         installedBuild: String?? = .none,
         attachTimeout: TimeInterval = 120,
-        sshDirectory: String? = nil
+        sshDirectory: String? = nil,
+        socketCheckInterval: TimeInterval = 30
     ) throws {
         let installed: String? = installedBuild ?? build
         let launcher = RecordingLauncher(succeeds: launchSucceeds)
@@ -513,7 +514,7 @@ final class Agent: Sendable {
                 rendezvous: .init(launchTimeout: launchTimeout),
                 idleExitAfter: idleExitAfter,
                 attachTimeout: attachTimeout,
-                sshSocket: sshDirectory.map { SSHSocketServer.Configuration(directory: $0) }
+                sshSocket: sshDirectory.map { SSHSocketServer.Configuration(directory: $0, socketCheckInterval: socketCheckInterval) }
             ),
             launcher: launcher,
             installedBuild: { installed },

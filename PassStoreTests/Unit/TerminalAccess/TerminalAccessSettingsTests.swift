@@ -343,8 +343,20 @@ struct TerminalAccessSettingsTests {
         #expect(fixture.consent.stored == kept)
         #expect(!fixture.container.settings.sshAgentEnabled)
         #expect(fixture.model.message != nil)
-        // Decisions fail closed meanwhile.
-        #expect(fixture.consent.load() == TerminalAccessConsent())
+        // Decisions fail closed meanwhile, the password fallback included (security review
+        // of #62, Low 1).
+        #expect(fixture.consent.load() == TerminalAccessConsent.unreadable)
+        #expect(!fixture.consent.load().allowsPasswordFallback)
+        #expect(fixture.consent.load().confirmedFeatures.isEmpty && fixture.consent.load().sshKeys.isEmpty)
+    }
+
+    /// Low 1: no record yet is the documented first-run default (the fallback on); only a
+    /// record that cannot be read fails closed.
+    @Test func noRecordYetKeepsTheFirstRunDefault() {
+        let store = InMemoryTerminalAccessConsentStore()
+        #expect(store.load().allowsPasswordFallback)
+        store.failsToRead = true
+        #expect(!store.load().allowsPasswordFallback)
     }
 
     /// Settings no longer keeps the old defaults keys: they are removed on first load.

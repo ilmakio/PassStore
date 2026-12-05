@@ -126,6 +126,11 @@ private struct SSHAgentFeatureSection: View {
 
             VaultNote(text: "ssh, git and ssh-keygen sign with keys kept in your vault. The private key never leaves PassStore.")
 
+            if let warning = model.sshSocketWarning {
+                VaultNote(text: warning, tone: .warning)
+                    .accessibilityIdentifier("settings-ssh-socket-replaced")
+            }
+
             Divider()
 
             SSHKeyList(model: model)

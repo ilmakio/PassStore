@@ -124,7 +124,7 @@ struct AgentProtocolTests {
         }
         let fromAgent: [AgentLinkAgentMessage] = [
             .ready, .attached, .sshOpened(connection: 1, auditToken: Array(repeating: 9, count: 32)),
-            .sshData(connection: 2, frame: frame), .sshClosed(connection: 3),
+            .sshData(connection: 2, frame: frame), .sshClosed(connection: 3), .sshSocketReplaced,
         ]
         for message in fromAgent {
             #expect(try AgentLinkCodec.decodeAgentMessage(AgentLinkCodec.encode(message)) == message)

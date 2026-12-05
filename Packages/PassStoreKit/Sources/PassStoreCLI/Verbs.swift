@@ -1,3 +1,5 @@
+import PassStoreIPC
+
 /// One verb: what it accepts and how it is documented. The parser, `passstore help` and the
 /// shell completions all read this table, so they cannot disagree.
 public struct VerbSpec: Hashable, Sendable {
@@ -108,8 +110,8 @@ public enum Verbs {
             "The .env items of the selected workspace and environment (or only those named with --item) become variables, one per key. Items of any other kind are used only through --var NAME=REF, so names never collide silently. A name two .env items define is an error (exit 4).",
             "COMMAND is looked up in your PATH before PassStore is asked, and the approval shows that exact path. passstore then replaces itself with the command: same process, same terminal, and the command's exit status or signal is passstore's.",
             "Every --var NAME must come back from PassStore, or nothing runs. Without .env items selected, PassStore may send only the --var names.",
-            "Reserved names are never set from a .env item. You can set one yourself with --var NAME=REF --allow-reserved. They are PATH, IFS, SHELL, HOME, TMPDIR, ZDOTDIR, BASH_ENV, ENV, PS4, SHELLOPTS, BASHOPTS, PROMPT_COMMAND, NODE_OPTIONS, NODE_PATH, PYTHONPATH, PYTHONSTARTUP, PYTHONHOME, PERL5OPT, PERL5LIB, PERLLIB, RUBYOPT, RUBYLIB, JAVA_TOOL_OPTIONS, _JAVA_OPTIONS, JDK_JAVA_OPTIONS, GIT_SSH, GIT_SSH_COMMAND, GIT_EXEC_PATH, GIT_ASKPASS, SSH_ASKPASS, GIT_EDITOR, GIT_PAGER, GIT_EXTERNAL_DIFF, GIT_PROXY_COMMAND, GIT_CONFIG, and every name starting with DYLD_, LD_, GIT_CONFIG_ or PASSSTORE_: each can make a program run code it names.",
-            "Values are passed in the environment only: never in arguments, never on disk. Other processes running as you can read a process's environment, so run is not a vault-grade boundary. The same goes for the file: passstore reads its identity once, shows it in the approval, and checks the path again just before it runs it, but macOS can only run a file by path, so whoever can write the file or its directory can still swap it in the moment between that check and the start.",
+            "Reserved names are never set from a .env item. You can set one yourself with --var NAME=REF --allow-reserved. They are \(ReservedVariableNames.helpText): each can make a program run code it names, or send its traffic or trust somewhere else.",
+            "Values are passed in the environment only: never in arguments, never on disk. Other processes running as you can read a process's environment, so run is not a vault-grade boundary. The same goes for the file: passstore reads its identity once, shows it in the approval, and checks the path again just before it runs it, but macOS can only run a file by path, so whoever can write the file or a folder on its path can still swap it in the moment between that check and the start, and can stretch that moment by stopping passstore there. PassStore therefore offers a 10-minute window only for a program that is validly signed or that you cannot change, and never for tools that run code from the working folder, such as git, npm or make.",
             "DYLD_* variables set in your shell do not reach COMMAND: macOS removes them before passstore starts, because passstore runs with the hardened runtime.",
             "Exit codes 1–10 come from passstore only if the command never started.",
         ],

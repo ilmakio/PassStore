@@ -323,9 +323,13 @@ public struct RunRequest: Codable, Hashable, Sendable {
 }
 
 /// The identity of the program file `run` will exec: which file (device, inode), and which
-/// contents as far as the file system and the code signature can tell (size, modification
-/// time, cdhash). An approval window binds to it, so a program edited or replaced on disk is
-/// asked about again.
+/// contents as far as the file system and the code signature can tell (size, modification and
+/// change times, mode, owner, flags, cdhash). An approval window binds to it, so a program
+/// edited or replaced on disk is asked about again.
+///
+/// The fields added by the security review of #62 (M3) are optional so that a request from an
+/// older tool still decodes; such a request is never covered by a window
+/// (`canBeCoveredByWindow`).
 public struct ExecutableIdentity: Codable, Hashable, Sendable {
     /// `st_dev`.
     public var device: UInt64
@@ -336,20 +340,64 @@ public struct ExecutableIdentity: Codable, Hashable, Sendable {
     /// `st_mtimespec`.
     public var modifiedSeconds: Int64
     public var modifiedNanoseconds: Int64
-    /// The code directory hash of a signed Mach-O (`kSecCodeInfoUnique`); absent otherwise.
+    /// `st_ctimespec`: unlike the modification time, user space cannot set it back.
+    public var changedSeconds: Int64?
+    public var changedNanoseconds: Int64?
+    /// `st_mode`, `st_uid`, `st_flags`.
+    public var mode: UInt32?
+    public var owner: UInt32?
+    public var flags: UInt32?
+    /// The code directory hash of a Mach-O whose signature validates (`kSecCodeInfoUnique`
+    /// after `SecStaticCodeCheckValidity`); absent for an unsigned or invalid file.
     public var cdhash: Data?
     /// The file starts with `#!`: it is a script, run by an interpreter whose code (and the
     /// code it loads) the identity above does not cover.
     public var isScript: Bool
+    /// The person running the tool can write the file or a folder on its path, so could change
+    /// it between the tool's last check and `execve`. `nil`: not reported (an older tool).
+    public var writableByUser: Bool?
 
-    public init(device: UInt64, inode: UInt64, size: Int64, modifiedSeconds: Int64, modifiedNanoseconds: Int64, cdhash: Data? = nil, isScript: Bool) {
+    public init(
+        device: UInt64,
+        inode: UInt64,
+        size: Int64,
+        modifiedSeconds: Int64,
+        modifiedNanoseconds: Int64,
+        changedSeconds: Int64? = nil,
+        changedNanoseconds: Int64? = nil,
+        mode: UInt32? = nil,
+        owner: UInt32? = nil,
+        flags: UInt32? = nil,
+        cdhash: Data? = nil,
+        isScript: Bool,
+        writableByUser: Bool? = nil
+    ) {
         self.device = device
         self.inode = inode
         self.size = size
         self.modifiedSeconds = modifiedSeconds
         self.modifiedNanoseconds = modifiedNanoseconds
+        self.changedSeconds = changedSeconds
+        self.changedNanoseconds = changedNanoseconds
+        self.mode = mode
+        self.owner = owner
+        self.flags = flags
         self.cdhash = cdhash
         self.isScript = isScript
+        self.writableByUser = writableByUser
+    }
+
+    /// Whether an approval window may bind to this file (security review of #62, M3). The tool
+    /// checks the file just before `execve`, but someone who can write the file or a folder on
+    /// its path can still swap it after that check (and can stop the tool there for as long as
+    /// they like). So a window needs either a validly signed Mach-O, whose cdhash then has to
+    /// match on every request, or a file this user cannot change at all, such as a system
+    /// tool. Scripts never qualify. Homebrew's own binaries are signed (at least ad hoc, which
+    /// Apple silicon requires), so they keep their windows although their folders are
+    /// writable.
+    public var canBeCoveredByWindow: Bool {
+        guard !isScript, changedSeconds != nil else { return false }
+        return cdhash != nil || writableByUser == false
     }
 }
 

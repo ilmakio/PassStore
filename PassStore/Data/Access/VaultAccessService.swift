@@ -122,6 +122,11 @@ final class VaultAccessService: IPCRequestHandling {
     /// Live windows, for Settings.
     func activeWindows() -> [ApprovalWindow] { policy.activeWindows() }
 
+    /// Ends the windows of one SSH key: its setting changed (security review of #62, M2).
+    func revokeSSHWindows(keyFingerprint: String) {
+        policy.revokeSSHWindows(keyFingerprint: keyFingerprint)
+    }
+
     /// Scans running off the main actor.
     var runningScanCount: Int { runningScans.count }
 
@@ -803,6 +808,25 @@ final class VaultAccessService: IPCRequestHandling {
         return false
     }
 
+    /// Whether a sign request on SSH connection `ticket` may look up the key it names: the
+    /// refusals that need no evaluation (another user, remote or headless origin, a locked
+    /// screen, a blocked session) and, while the vault is locked, the unlock flow. Unlike
+    /// `authorizeSSHIdentities` it is not a listing and uses no rate-limit budget, so a client
+    /// listing in a loop cannot make signatures fail (security review of #62, M1); the
+    /// signature itself is then decided in full by `authorizeSSHSignature`.
+    func authorizeSSHKeyLookup(peer: PeerDescription, ticket: IPCConnectionID, isWanted: @escaping () -> Bool) async -> Bool {
+        if let denial = policy.sshKeyLookupDenial(from: peer, environment: environment()) {
+            log(AccessLogEntry(time: clock.now(), request: .sshIdentities, peer: peer, decision: .deny(denial)))
+            return false
+        }
+        if !vault.isUnlocked {
+            guard await waitForSSHUnlock(.sshIdentities, summary: "sign with an SSH key PassStore offers", peer: peer, ticket: ticket,
+                                         evaluatesPolicy: false, isWanted: isWanted)
+            else { return false }
+        }
+        return vault.isUnlocked && isWanted()
+    }
+
     /// Whether SSH connection `ticket` may have this signature: the policy (forwarded agents,
     /// origins, windows), then the prompt with user presence. `allowsWindow` is the key's own
     /// setting (X6): without it, the prompt never offers a window. Nothing is signed unless this
@@ -821,7 +845,9 @@ final class VaultAccessService: IPCRequestHandling {
             let summary = Self.cappedText("sign with the SSH key \(ApprovalText.visible(access.keyName))", limit: Self.maximumSummaryLength)
             guard await waitForSSHUnlock(request, summary: summary, peer: peer, ticket: ticket, isWanted: isWanted) else { return false }
         }
-        let decision = policy.evaluate(request, from: peer, environment: environment())
+        // A key that asks for every signature is never covered by a window, even one opened
+        // while its setting allowed windows (security review of #62, M2).
+        let decision = policy.evaluate(request, from: peer, environment: environment(), allowsWindow: allowsWindow)
         switch decision {
         case .allow:
             auditLog.record(AccessLogEntry(time: clock.now(), request: request, peer: peer, decision: decision))
@@ -860,24 +886,28 @@ final class VaultAccessService: IPCRequestHandling {
     }
 
     /// The unlock flow for an SSH request made while the vault is locked. False if the policy
-    /// refuses the request outright, or the vault stays locked.
+    /// refuses the request outright, or the vault stays locked. `evaluatesPolicy: false` is
+    /// for a caller that already ran the checks it needs (`authorizeSSHKeyLookup`).
     private func waitForSSHUnlock(
         _ request: AccessRequest,
         summary: String,
         peer: PeerDescription,
         ticket: IPCConnectionID,
+        evaluatesPolicy: Bool = true,
         isWanted: @escaping () -> Bool
     ) async -> Bool {
-        let decision = policy.evaluate(request, from: peer, environment: environment())
-        switch decision {
-        case .deny, .failOpen:
-            log(AccessLogEntry(time: clock.now(), request: request, peer: peer, decision: decision))
-            return false
-        case let .needsApproval(prompt):
-            // The prompt is built again once the vault is open.
-            _ = policy.resolve(prompt, outcome: .cancelled)
-        case .needsUnlock, .allow:
-            break
+        if evaluatesPolicy {
+            let decision = policy.evaluate(request, from: peer, environment: environment())
+            switch decision {
+            case .deny, .failOpen:
+                log(AccessLogEntry(time: clock.now(), request: request, peer: peer, decision: decision))
+                return false
+            case let .needsApproval(prompt):
+                // The prompt is built again once the vault is open.
+                _ = policy.resolve(prompt, outcome: .cancelled)
+            case .needsUnlock, .allow:
+                break
+            }
         }
         guard isWanted() else { return false }
         let generation = eventGeneration

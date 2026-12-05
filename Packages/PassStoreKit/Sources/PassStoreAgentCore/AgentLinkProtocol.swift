@@ -24,7 +24,9 @@ import Foundation
 /// (`sshClose`). `sshOpened` comes before a connection's first `sshData` and carries the audit
 /// token the agent read from the socket at accept (`LOCAL_PEERTOKEN`); the app describes the
 /// requester from it. `sshClosed` tells the app the client hung up. Connection ids are the
-/// agent's, unique for the agent's lifetime, in `1...maximumConnectionID`.
+/// agent's, unique for the agent's lifetime, in `1...maximumConnectionID`. `sshSocketReplaced`
+/// tells the app that the socket path no longer names the agent's socket (sent once when it is
+/// noticed, and again after `attached` on every later link): Settings warns about it.
 ///
 /// What crosses the agent is public: key blobs, the data to sign, signatures. Private keys,
 /// the vault and the decision stay in the app.
@@ -67,6 +69,9 @@ public enum AgentLinkAgentMessage: Hashable, Sendable {
     case sshData(connection: UInt64, frame: [UInt8])
     /// The client hung up, or the agent closed the connection.
     case sshClosed(connection: UInt64)
+    /// Another program unlinked or replaced `~/.passstore/agent.sock` (security review of
+    /// #62, M4).
+    case sshSocketReplaced
 }
 
 public enum AgentLinkCodec {
@@ -88,6 +93,7 @@ public enum AgentLinkCodec {
         case let .sshData(connection, frame):
             object(["type": "sshData", "connection": connection, "frame": Data(frame).base64EncodedString()])
         case let .sshClosed(connection): object(["type": "sshClosed", "connection": connection])
+        case .sshSocketReplaced: object(["type": "sshSocketReplaced"])
         }
     }
 
@@ -136,6 +142,9 @@ public enum AgentLinkCodec {
         case "sshClosed":
             try requireKeys(fields, ["type", "connection"])
             return .sshClosed(connection: try connection(fields))
+        case "sshSocketReplaced":
+            try requireKeys(fields, ["type"])
+            return .sshSocketReplaced
         default:
             throw .unknownType
         }

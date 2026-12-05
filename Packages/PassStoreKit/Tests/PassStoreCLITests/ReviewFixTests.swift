@@ -147,6 +147,87 @@ struct ExecutableSnapshotTests {
         #expect(scripted.identity.isScript && scripted.identity.cdhash == nil)
     }
 
+    /// Security review of #62, M3: a file rewritten in place with its modification time set
+    /// back (`futimes`) still has a new identity: the change time cannot be set back.
+    @Test func aRewriteWithTheModificationTimeSetBackIsNoticed() throws {
+        let root = try TemporaryDirectory()
+        defer { root.remove() }
+        let path = try root.makeFile("tool", contents: "#!/bin/sh\nexit 0\n")
+        var before = stat()
+        #expect(stat(path, &before) == 0)
+        let original = try #require(FileIdentity.of(path))
+        usleep(20_000)
+        let descriptor = open(path, O_WRONLY)
+        #expect(descriptor >= 0)
+        let replacement = Array("#!/bin/sh\nexit 1\n".utf8)
+        #expect(pwrite(descriptor, replacement, replacement.count, 0) == replacement.count)
+        var times = [before.st_atimespec, before.st_mtimespec]
+        #expect(futimens(descriptor, &times) == 0)
+        close(descriptor)
+        let after = try #require(FileIdentity.of(path))
+        #expect(after.size == original.size && after.inode == original.inode)
+        #expect(after.modified.tv_sec == original.modified.tv_sec && after.modified.tv_nsec == original.modified.tv_nsec)
+        #expect(after != original)
+        #expect(Exec.changed(ResolvedExecutable(path: path, identity: original)) != nil)
+    }
+
+    /// Security review of #62, M3: the cdhash is reported only for a signature that validates.
+    /// A signed program with one byte changed in each architecture keeps its code directory
+    /// (and the hash it claims) but is no longer valid: no cdhash.
+    @Test func aTamperedSignedFileHasNoCdhash() throws {
+        let root = try TemporaryDirectory()
+        defer { root.remove() }
+        let path = root.path + "/tool"
+        #expect(copyfile("/bin/ls", path, nil, copyfile_flags_t(COPYFILE_DATA)) == 0)
+        chmod(path, 0o755)
+        #expect(try ExecutableSnapshot.take(path).identity.cdhash != nil)
+        #expect(Self.cdhashByPath(path) != nil)
+
+        var bytes = try [UInt8](Data(contentsOf: URL(fileURLWithPath: path)))
+        for (offset, size) in Self.slices(bytes) { bytes[offset + size / 2] ^= 0xFF }
+        try Data(bytes).write(to: URL(fileURLWithPath: path))
+        // Security still reads the hash the file claims...
+        #expect(Self.cdhashByPath(path) != nil)
+        // ...but `run` does not trust it.
+        let tampered = try ExecutableSnapshot.take(path)
+        #expect(tampered.identity.cdhash == nil)
+        // The temporary folder is this user's: no window for that file.
+        #expect(tampered.identity.writableByUser == true)
+        #expect(!tampered.identity.canBeCoveredByWindow)
+    }
+
+    /// A system tool is out of this user's reach; a file in a temporary folder is not.
+    @Test func writabilityCoversTheFileAndEveryFolderOnItsPath() throws {
+        #expect(!ExecutableIdentity.isWritableByUser("/bin/ls"))
+        #expect(!ExecutableIdentity.isWritableByUser("/usr/bin/true"))
+        let snapshot = try ExecutableSnapshot.take("/bin/ls")
+        #expect(snapshot.identity.writableByUser == false)
+        #expect(snapshot.identity.canBeCoveredByWindow)
+
+        let root = try TemporaryDirectory()
+        defer { root.remove() }
+        let nested = root.path + "/a/b"
+        try FileManager.default.createDirectory(atPath: nested, withIntermediateDirectories: true)
+        let path = try root.makeFile("a/b/tool", contents: "x")
+        // Even with the file and its own folder read-only, a writable folder above it counts.
+        chmod(path, 0o555)
+        chmod(nested, 0o555)
+        defer { chmod(nested, 0o755) }
+        #expect(ExecutableIdentity.isWritableByUser(path))
+        #expect(ExecutableIdentity.isWritableByUser(root.path + "/missing"))
+    }
+
+    /// The architectures of a Mach-O file: (offset, size) of each slice of a universal file,
+    /// or the whole file.
+    static func slices(_ bytes: [UInt8]) -> [(Int, Int)] {
+        func big32(_ at: Int) -> Int { Int(bytes[at]) << 24 | Int(bytes[at + 1]) << 16 | Int(bytes[at + 2]) << 8 | Int(bytes[at + 3]) }
+        guard bytes.count > 8, big32(0) == 0xCAFE_BABE else { return [(0, bytes.count)] }
+        return (0..<big32(4)).map { index in
+            let entry = 8 + index * 20
+            return (big32(entry + 8), big32(entry + 12))
+        }
+    }
+
     /// The cdhash Security reports for the path itself.
     static func cdhashByPath(_ path: String) -> Data? {
         var code: SecStaticCode?

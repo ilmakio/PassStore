@@ -11,16 +11,27 @@ public struct ResolvedExecutable: Hashable, Sendable {
     public var identity: FileIdentity
 }
 
-/// Enough of `stat` to notice that a file was replaced or rewritten.
+/// Enough of `stat` to notice that a file was replaced or rewritten: which file (device,
+/// inode), its size, its modification and status-change times, its mode, owner and flags.
+///
+/// The status-change time (`st_ctimespec`) is what makes an in-place rewrite visible: the
+/// writer can set the modification time back (`futimes`), but nothing in user space can set
+/// the change time (security review of #62, M3).
 public struct FileIdentity: Hashable, Sendable {
     public var device: Int32
     public var inode: UInt64
     public var size: Int64
     public var modified: timespec
+    public var changed: timespec
+    public var mode: UInt16
+    public var owner: uid_t
+    public var flags: UInt32
 
     public static func == (lhs: FileIdentity, rhs: FileIdentity) -> Bool {
         lhs.device == rhs.device && lhs.inode == rhs.inode && lhs.size == rhs.size
             && lhs.modified.tv_sec == rhs.modified.tv_sec && lhs.modified.tv_nsec == rhs.modified.tv_nsec
+            && lhs.changed.tv_sec == rhs.changed.tv_sec && lhs.changed.tv_nsec == rhs.changed.tv_nsec
+            && lhs.mode == rhs.mode && lhs.owner == rhs.owner && lhs.flags == rhs.flags
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -35,53 +46,92 @@ public struct FileIdentity: Hashable, Sendable {
         return FileIdentity(status)
     }
 
-    init(device: Int32, inode: UInt64, size: Int64, modified: timespec) {
+    init(device: Int32, inode: UInt64, size: Int64, modified: timespec, changed: timespec, mode: UInt16, owner: uid_t, flags: UInt32) {
         self.device = device
         self.inode = inode
         self.size = size
         self.modified = modified
+        self.changed = changed
+        self.mode = mode
+        self.owner = owner
+        self.flags = flags
     }
 
     init(_ status: stat) {
-        self.init(device: status.st_dev, inode: status.st_ino, size: status.st_size, modified: status.st_mtimespec)
+        self.init(
+            device: status.st_dev, inode: status.st_ino, size: status.st_size,
+            modified: status.st_mtimespec, changed: status.st_ctimespec,
+            mode: status.st_mode, owner: status.st_uid, flags: status.st_flags
+        )
     }
 }
 
 extension ExecutableIdentity {
     /// The identity `run` reports of the file at `path` (whose `stat` is `identity`): the same
-    /// fields, the cdhash of a signed Mach-O, and whether it is a `#!` script.
+    /// fields, the cdhash of a validly signed Mach-O, whether it is a `#!` script, and whether
+    /// the person running the tool could write it or a folder on its path.
     ///
     /// Reads the path several times; `ExecutableSnapshot.take` reads it once.
     public static func of(_ path: String, identity: FileIdentity) -> ExecutableIdentity {
         let descriptor = open(path, O_RDONLY | O_CLOEXEC)
-        guard descriptor >= 0 else { return make(identity, cdhash: nil, isScript: false) }
+        let writable = isWritableByUser(path)
+        guard descriptor >= 0 else { return make(identity, cdhash: nil, isScript: false, writableByUser: writable) }
         defer { close(descriptor) }
-        return make(identity, cdhash: cdhash(ofDescriptor: descriptor), isScript: startsWithShebang(descriptor))
+        return make(identity, cdhash: cdhash(ofDescriptor: descriptor), isScript: startsWithShebang(descriptor), writableByUser: writable)
     }
 
-    static func make(_ identity: FileIdentity, cdhash: Data?, isScript: Bool) -> ExecutableIdentity {
+    static func make(_ identity: FileIdentity, cdhash: Data?, isScript: Bool, writableByUser: Bool) -> ExecutableIdentity {
         ExecutableIdentity(
             device: UInt64(UInt32(bitPattern: identity.device)),
             inode: identity.inode,
             size: identity.size,
             modifiedSeconds: Int64(identity.modified.tv_sec),
             modifiedNanoseconds: Int64(identity.modified.tv_nsec),
+            changedSeconds: Int64(identity.changed.tv_sec),
+            changedNanoseconds: Int64(identity.changed.tv_nsec),
+            mode: UInt32(identity.mode),
+            owner: UInt32(identity.owner),
+            flags: identity.flags,
             cdhash: cdhash,
-            isScript: isScript
+            isScript: isScript,
+            writableByUser: writableByUser
         )
     }
 
     /// The cdhash of the open file `descriptor`, read through `/dev/fd/N`: the same open file,
-    /// whatever the path now names.
+    /// whatever the path now names. Only for a file whose signature validates
+    /// (`SecStaticCodeCheckValidity`: the code directory and every page hash match the file):
+    /// the hash an unsigned or tampered file claims means nothing, so it gets none (security
+    /// review of #62, M3).
     static func cdhash(ofDescriptor descriptor: Int32) -> Data? {
         var code: SecStaticCode?
         guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: "/dev/fd/\(descriptor)") as CFURL, [], &code) == errSecSuccess, let code else { return nil }
+        guard SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSDoNotValidateResources), nil) == errSecSuccess else { return nil }
         var information: CFDictionary?
         guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &information) == errSecSuccess,
               let hash = (information as? [String: Any])?[kSecCodeInfoUnique as String] as? Data,
               hash.count == 20 || hash.count == 32
         else { return nil }
         return hash
+    }
+
+    /// Whether this user could change what `path` runs: write the file itself, or any folder
+    /// on the way to it (as given, and after symbolic links), where the file or a folder could
+    /// be renamed and replaced. Unknown (a path that does not resolve) counts as writable.
+    public static func isWritableByUser(_ path: String) -> Bool {
+        guard let resolved = realpath(path, nil) else { return true }
+        let real = String(cString: resolved)
+        free(resolved)
+        for candidate in Set([path, real]) {
+            if access(candidate, W_OK) == 0 { return true }
+            var folder = candidate
+            while folder != "/" {
+                folder = (folder as NSString).deletingLastPathComponent
+                if folder.isEmpty { folder = "/" }
+                if access(folder, W_OK) == 0 { return true }
+            }
+        }
+        return false
     }
 
     static func startsWithShebang(_ descriptor: Int32) -> Bool {
@@ -94,8 +144,9 @@ extension ExecutableIdentity {
 ///
 /// The file is opened once (following symbolic links, like `execve`); its `stat`, its first two
 /// bytes and its cdhash all come from that descriptor. The path is then looked up again, and the
-/// snapshot is refused unless it still names the same file (device, inode, size, modification
-/// time), so the approval cannot describe one file while the path names another.
+/// snapshot is refused unless it still names the same file (`FileIdentity`: device, inode, size,
+/// modification and change times, mode, owner, flags), so the approval cannot describe one file
+/// while the path names another.
 ///
 /// macOS has no `fexecve`: the path is exec'd, not the descriptor. Between the last check
 /// (`Exec.changed`) and `execve` a writer of the file or of its directory can still swap it;
@@ -120,7 +171,8 @@ public struct ExecutableSnapshot: Sendable {
         let identity = ExecutableIdentity.make(
             file,
             cdhash: ExecutableIdentity.cdhash(ofDescriptor: descriptor),
-            isScript: ExecutableIdentity.startsWithShebang(descriptor)
+            isScript: ExecutableIdentity.startsWithShebang(descriptor),
+            writableByUser: ExecutableIdentity.isWritableByUser(path)
         )
         afterReading()
         // The descriptor's file must still be the one at the path, unchanged since `fstat`.
@@ -282,7 +334,7 @@ public enum RunVariablePolicy {
 
 public enum Exec {
     /// A failure if the file at `executable.path` is no longer the one resolved before the
-    /// request (device, inode, size, modification time).
+    /// request (`FileIdentity`, which includes the change time a rewrite cannot set back).
     public static func changed(_ executable: ResolvedExecutable) -> CLIFailure? {
         guard FileIdentity.of(executable.path) != executable.identity else { return nil }
         return CLIFailure(.internalError, "\(TerminalText.clean(executable.path, limit: 200)) changed while waiting for the approval; it was not run.")
@@ -290,10 +342,13 @@ public enum Exec {
 
     /// Replaces this process with `executable`. Returns only on failure.
     ///
-    /// The file must still be the one resolved before the request (same device, inode, size
-    /// and modification time), so the approved path cannot be swapped while the approval
-    /// waits. A window remains between that check and `execve`, which takes a path (macOS has
-    /// no `fexecve`): someone who can write the file or its directory can still swap it there.
+    /// The file must still be the one resolved before the request (same `FileIdentity`), so
+    /// the approved path cannot be swapped while the approval waits. A window remains between
+    /// that check and `execve`, which takes a path (macOS has no `fexecve`): someone who can
+    /// write the file or its directory can still swap it there, and can widen that gap at will
+    /// by stopping the tool (`SIGSTOP`) right after the check. Approval windows are therefore
+    /// offered only for files this user cannot change, or that are validly signed
+    /// (`ExecutableIdentity.canBeCoveredByWindow`).
     public static func replaceProcess(
         with executable: ResolvedExecutable,
         arguments: [String],

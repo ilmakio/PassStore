@@ -148,6 +148,14 @@ struct RunEnvironmentTests {
                      "ZDOTDIR", "BASH_ENV", "ENV", "PROMPT_COMMAND", "LD_PRELOAD", "DYLD_LIBRARY_PATH", "PATH", "IFS", "SHELL", "HOME", "TMPDIR"] {
             #expect(VariableName.isReserved(name), "\(name)")
         }
+        // Security review of #62, Low 5.
+        for name in ["PYTHONBREAKPOINT", "PYTHONINSPECT", "PYTHONWARNINGS", "BROWSER", "PERL5DB", "LUA_INIT", "DOTNET_STARTUP_HOOKS",
+                     "CLASSPATH", "EDITOR", "VISUAL", "PAGER", "LESSOPEN", "GIT_DIR", "GIT_TEMPLATE_DIR", "GIT_CONFIG_GLOBAL",
+                     "GIT_CONFIG_SYSTEM", "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY",
+                     "no_proxy", "NO_PROXY", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR",
+                     "NODE_EXTRA_CA_CERTS", "SSH_AUTH_SOCK"] {
+            #expect(VariableName.isReserved(name), "\(name)")
+        }
         for name in ["API_KEY", "NODE_ENV", "DATABASE_URL", "GITHUB_TOKEN"] { #expect(!VariableName.isReserved(name), "\(name)") }
         // help run lists them.
         let help = HelpText.text(for: "run") ?? ""

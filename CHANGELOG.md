@@ -68,6 +68,11 @@ All notable changes to PassStore are documented here.
     the ten-minute window or allowing the login password instead of Touch ID asks for Touch ID or
     the password first. These choices are kept in the keychain, so a feature turned on with
     `defaults write` stays off until it is confirmed in Settings.
+  - **What a ten-minute window covers.** `run` offers one only for a program that is validly
+    signed or that you cannot change, and never for tools that run code from the working folder
+    or its configuration (git, npm, cargo, make, xcodebuild and the like). Setting an SSH key back
+    to ask for every signature ends the windows it had open. Settings warns when another program
+    has replaced the SSH agent socket.
 
 ### Changed
 

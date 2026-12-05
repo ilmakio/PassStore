@@ -196,9 +196,9 @@ struct ApprovalWindowTests {
         #expect(policy.evaluate(Requests.run(), from: Peers.terminal(path: "/usr/local/bin/passstore"), environment: .unlocked) == .allow(.window(id)))
 
         let different: [(String, AccessRequest, PeerDescription)] = [
-            ("argv", Requests.run(arguments: ["npm", "run", "deploy"]), peer),
-            ("argv split differently", Requests.run(arguments: ["npm start"]), peer),
-            ("executable", Requests.run(executable: "/Users/example/.evil/npm"), peer),
+            ("argv", Requests.run(arguments: ["api-server", "run", "deploy"]), peer),
+            ("argv split differently", Requests.run(arguments: ["api-server start"]), peer),
+            ("executable", Requests.run(executable: "/Users/example/.evil/api-server"), peer),
             ("cwd", Requests.run(cwd: "/Users/example/code/other"), peer),
             ("items", Requests.run(variables: [RunVariable(name: "STRIPE_KEY", source: ItemFieldReference(itemID: itemB), origin: .envItem)]), peer),
             ("variable names", Requests.run(variables: [
@@ -226,6 +226,25 @@ struct ApprovalWindowTests {
         #expect(policy.evaluate(Requests.sshAuth(hostKey: nil), from: Peers.ssh, environment: .unlocked).prompt != nil)
         #expect(policy.evaluate(Requests.sshAuth(), from: Peers.terminal(device: 0x1000004, path: "/usr/bin/ssh"), environment: .unlocked).prompt != nil)
         #expect(policy.evaluate(Requests.sshSignature(), from: Peers.ssh, environment: .unlocked).prompt != nil)
+    }
+
+    /// Security review of #62, M2: a key narrowed back to "every signature" is never covered
+    /// by a window it opened before, and revoking its windows ends only that key's.
+    @Test func aKeyThatAsksEveryTimeIgnoresItsOldWindows() throws {
+        var policy = engine()
+        let auth = try openWindow(&policy, Requests.sshAuth(), from: Peers.ssh)
+        let signature = try openWindow(&policy, Requests.sshSignature(), from: Peers.sshKeygen)
+        let other = try openWindow(&policy, Requests.sshAuth(key: "SHA256:key2"), from: Peers.ssh)
+        // The key's setting no longer allows windows: no lookup, and no window offered.
+        let asked = try #require(policy.evaluate(Requests.sshAuth(), from: Peers.ssh, environment: .unlocked, allowsWindow: false).prompt)
+        #expect(asked.windowOffer == nil)
+        #expect(policy.evaluate(Requests.sshSignature(), from: Peers.sshKeygen, environment: .unlocked, allowsWindow: false).prompt != nil)
+        // Revoking the key ends its two windows and leaves the other key's.
+        #expect(policy.revokeSSHWindows(keyFingerprint: "SHA256:key1") == 2)
+        #expect(!policy.activeWindows().map(\.id).contains(auth))
+        #expect(!policy.activeWindows().map(\.id).contains(signature))
+        #expect(policy.evaluate(Requests.sshAuth(), from: Peers.ssh, environment: .unlocked).prompt != nil)
+        #expect(policy.evaluate(Requests.sshAuth(key: "SHA256:key2"), from: Peers.ssh, environment: .unlocked) == .allow(.window(other)))
     }
 
     @Test func sshSignatureWindowIsBoundToTheNamespace() throws {
@@ -539,6 +558,35 @@ struct RateLimitTests {
         #expect(policy.evaluate(.sshIdentities, from: Peers.ssh, environment: .unlocked) == .allow(.noApprovalNeeded))
     }
 
+    /// Security review of #62, M1: a client listing in a loop uses up only its own session's
+    /// listings. Another session still lists, and the key lookup in front of a signature
+    /// consumes nothing and is still admitted, so the signature reaches its prompt.
+    @Test func aListingLoopStarvesNeitherOtherSessionsNorSignatures() {
+        let clock = ManualClock()
+        var policy = engine(clock)
+        for _ in 0..<500 { _ = policy.evaluate(.sshIdentities, from: Peers.ssh, environment: .unlocked) }
+        #expect(policy.evaluate(.sshIdentities, from: Peers.ssh, environment: .unlocked) == .deny(.globalRateLimited))
+        let otherSession = Peers.terminal(device: 0x1000999)
+        #expect(policy.evaluate(.sshIdentities, from: otherSession, environment: .unlocked) == .allow(.noApprovalNeeded))
+        #expect(policy.sshKeyLookupDenial(from: Peers.ssh, environment: .unlocked) == nil)
+        #expect(policy.sshKeyLookupDenial(from: Peers.sshKeygen, environment: .unlocked) == nil)
+        #expect(policy.evaluate(Requests.sshSignature(), from: Peers.sshKeygen, environment: .unlocked).prompt != nil)
+        // The lookup consumes nothing: thousands of them leave the shared cap whole.
+        for _ in 0..<1000 { #expect(policy.sshKeyLookupDenial(from: Peers.sshKeygen, environment: .unlocked) == nil) }
+        for index in 0..<29 {
+            #expect(policy.evaluate(Requests.list, from: Peers.terminal(device: UInt32(0x1000300 + index)), environment: .unlocked).prompt != nil)
+        }
+    }
+
+    /// The lookup still refuses what needs no evaluation.
+    @Test func theSignKeyLookupRefusesRemoteOriginsAndALockedScreen() {
+        let policy = engine()
+        #expect(policy.sshKeyLookupDenial(from: Peers.remote, environment: .unlocked) != nil)
+        var locked = PolicyEnvironment.unlocked
+        locked.isScreenLocked = true
+        #expect(policy.sshKeyLookupDenial(from: Peers.ssh, environment: locked) == .screenLocked)
+    }
+
     /// The design caps requests, not prompts: requests a window covers count too.
     @Test func windowCoveredRequestsCountTowardTheCap() throws {
         var policy = engine()
@@ -698,12 +746,48 @@ struct RunWindowAndLockoutTests {
         ("an interpreter", Requests.runAccess(arguments: ["python3", "manage.py"], executable: "/usr/bin/python3")),
         ("a launcher", Requests.runAccess(arguments: ["env", "npm", "start"], executable: "/usr/bin/env")),
         ("make", Requests.runAccess(arguments: ["make", "deploy"], executable: "/usr/bin/make")),
+        // Security review of #62, Low 6: tools that run code from the working folder.
+        ("npm", Requests.runAccess(arguments: ["npm", "start"], executable: "/opt/homebrew/bin/npm")),
+        ("git", Requests.runAccess(arguments: ["git", "commit"], executable: "/usr/bin/git")),
+        ("cargo", Requests.runAccess(arguments: ["cargo", "run"], executable: "/Users/example/.cargo/bin/cargo")),
+        ("xcodebuild", Requests.runAccess(arguments: ["xcodebuild", "test"], executable: "/usr/bin/xcodebuild")),
+        // Security review of #62, M3: a file this user can change needs a valid signature,
+        // and a file identity without the change time (an older tool) binds nothing.
+        ("an unsigned file the user can write", {
+            var file = Requests.programFile; file.cdhash = nil; file.writableByUser = true; return Requests.runAccess(file: file)
+        }()),
+        ("an unsigned file, writability unknown", {
+            var file = Requests.programFile; file.cdhash = nil; file.writableByUser = nil; return Requests.runAccess(file: file)
+        }()),
+        ("no change time", { var file = Requests.programFile; file.changedSeconds = nil; return Requests.runAccess(file: file) }()),
     ] as [(String, RunAccess)])
     func noWindowIsOfferedWithoutSomethingToBindTo(_ name: String, _ run: RunAccess) throws {
         var policy = PolicyEngine(clock: ManualClock())
         let prompt = try #require(policy.evaluate(.run(run), from: Peers.terminal(), environment: .unlocked).prompt)
         #expect(prompt.windowOffer == nil, "\(name)")
         #expect(policy.resolve(prompt, outcome: .approvedForWindow) == .granted(window: nil), "\(name)")
+    }
+
+    /// Security review of #62, M3: a window binds to an unsigned file only when this user
+    /// cannot change it (a system tool), and to a signed one wherever it is (Homebrew).
+    @Test func aWindowBindsToSignedFilesAndFilesOutOfReach() throws {
+        var unsignedSystem = Requests.programFile
+        unsignedSystem.cdhash = nil
+        unsignedSystem.writableByUser = false
+        var signedWritable = Requests.programFile
+        signedWritable.writableByUser = true
+        for file in [unsignedSystem, signedWritable] {
+            var policy = PolicyEngine(clock: ManualClock())
+            let prompt = try #require(policy.evaluate(.run(Requests.runAccess(file: file)), from: Peers.terminal(), environment: .unlocked).prompt)
+            #expect(prompt.windowOffer != nil)
+        }
+        // The change time is part of the binding: a rewrite with the modification time set
+        // back is asked about again.
+        var policy = PolicyEngine(clock: ManualClock())
+        _ = try openWindow(&policy, .run(Requests.runAccess()))
+        var rewritten = Requests.programFile
+        rewritten.changedNanoseconds = 1
+        #expect(policy.evaluate(.run(Requests.runAccess(file: rewritten)), from: Peers.terminal(), environment: .unlocked).prompt != nil)
     }
 
     /// Refusals at connect count against the session only: six of them, from one process

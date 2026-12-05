@@ -6,6 +6,8 @@ public enum AgentCloseReason: Error, Hashable, Sendable {
     case frame(FrameError)
     /// A message whose contents do not match its type.
     case malformed(AgentProtocolError)
+    /// More than `AgentLimits.maximumRefusedBindings` refused `session-bind` requests.
+    case tooManyRefusedBindings
 }
 
 /// What to do after feeding bytes to a connection.
@@ -61,6 +63,12 @@ public struct AgentConnection: Sendable {
                 let handled = try await dispatcher.handle(request, connection: id, bindings: &bindings)
                 result.replies += handled.response.framed
                 result.events.append(handled.event)
+                // The refusal is answered, then the connection ends (security review of #62, Low 2).
+                if bindings.refusedBindings > AgentLimits.maximumRefusedBindings {
+                    closeReason = .tooManyRefusedBindings
+                    result.close = closeReason
+                    return result
+                }
             } catch {
                 closeReason = .malformed(error)
                 result.close = closeReason

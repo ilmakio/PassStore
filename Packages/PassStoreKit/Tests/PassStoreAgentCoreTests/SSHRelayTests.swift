@@ -368,6 +368,77 @@ struct SSHRelayTests {
         folder.stop(started)
     }
 
+    // MARK: Squatting (security review of #62, M4)
+
+    /// Another program of the user unlinks the socket and puts its own in its place: the
+    /// server notices on its next check, reports it once, and leaves that file alone on stop.
+    @Test func aReplacedSocketIsReportedOnce() async throws {
+        let folder = try TemporaryFolder()
+        let reports = Recorder<Int>()
+        let server = SSHSocketServer(configuration: .init(directory: folder.socketDirectory, socketCheckInterval: 0.05), queue: folder.queue) { event in
+            if case .socketReplaced = event { reports.append(1) }
+        }
+        var failure: SSHSocketServer.StartError?
+        folder.queue.sync {
+            do throws(SSHSocketServer.StartError) { try server.start() } catch { failure = error }
+        }
+        #expect(failure == nil)
+        #expect(folder.queue.sync { server.isSocketPathIntact })
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(reports.withLock(\.count) == 0)
+
+        #expect(unlink(folder.socketPath) == 0)
+        let squatter = try Self.listeningSocket(at: folder.socketPath)
+        defer { Darwin.close(squatter) }
+        #expect(await eventually { reports.withLock(\.count) == 1 })
+        #expect(!folder.queue.sync { server.isSocketPathIntact })
+        folder.queue.sync { server.checkSocketPath() }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(reports.withLock(\.count) == 1)
+
+        folder.stop(server)
+        var info = stat()
+        #expect(lstat(folder.socketPath, &info) == 0 && info.st_mode & S_IFMT == S_IFSOCK)
+    }
+
+    /// The app hears of it on the link, and a later link hears it again on attach.
+    @Test func theAppHearsThatTheSocketWasReplaced() async throws {
+        let folder = try TemporaryFolder()
+        let agent = try Agent(sshDirectory: folder.socketDirectory, socketCheckInterval: 0.05)
+        let app = try FakeApp()
+        let link = try #require(try await app.register(with: agent, terminal: false).link)
+        #expect(await link.waitForMessages(2))
+        #expect(!agent.service.isSSHSocketReplaced)
+
+        #expect(unlink(folder.socketPath) == 0)
+        let squatter = try Self.listeningSocket(at: folder.socketPath)
+        defer { Darwin.close(squatter) }
+        #expect(await link.waitForMessages(3))
+        #expect(link.messages.last == .sshSocketReplaced)
+        #expect(agent.service.isSSHSocketReplaced)
+
+        link.client.cancel()
+        #expect(await eventually { !agent.service.isAppRegistered })
+        let again = try #require(try await FakeApp().register(with: agent, terminal: false).link)
+        #expect(await again.waitForMessages(3))
+        #expect(again.messages.last == .sshSocketReplaced)
+    }
+
+    /// A socket bound and listening at `path`, as another program would leave it.
+    static func listeningSocket(at path: String) throws -> Int32 {
+        let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { throw POSIXError(.EIO) }
+        var (address, length) = try UnixSocketPath(path).sockaddr()
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(descriptor, $0, length) }
+        }
+        guard bound == 0, listen(descriptor, 1) == 0 else {
+            Darwin.close(descriptor)
+            throw POSIXError(.EADDRINUSE)
+        }
+        return descriptor
+    }
+
     // MARK: Support
 
     /// Entries of `path`'s extended ACL (0 without one).

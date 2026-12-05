@@ -62,8 +62,10 @@ public struct RateLimits: Hashable, Sendable {
     /// `globalInterval`; the rest are denied.
     public var globalRequestCap: Int = 30
     public var globalInterval: TimeInterval = 60
-    /// SSH identity listings per `globalInterval`, counted apart from `globalRequestCap`: a
-    /// listing reveals only public keys, and ssh lists before every connection.
+    /// SSH identity listings per `globalInterval` and per terminal session, counted apart
+    /// from `globalRequestCap`: a listing reveals only public keys, and ssh lists before every
+    /// connection. Per session, so a client listing in a loop cannot starve another
+    /// session's ssh.
     public var identityListingCap: Int = 120
 
     public init() {}
@@ -147,6 +149,14 @@ public enum WindowScope: Hashable, Sendable {
         case .metadata: .metadata
         case .stagedScan: .stagedScan
         case .sshAuthentication, .sshSignature: .sshSign
+        }
+    }
+
+    /// The SSH key a window covers; `nil` for the other kinds.
+    public var sshKeyFingerprint: String? {
+        switch self {
+        case let .sshAuthentication(_, fingerprint, _), let .sshSignature(_, fingerprint, _, _): fingerprint
+        case .run, .metadata, .stagedScan: nil
         }
     }
 

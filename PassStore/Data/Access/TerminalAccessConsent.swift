@@ -31,6 +31,12 @@ nonisolated struct TerminalAccessConsent: Codable, Equatable, Sendable {
         self.allowsPasswordFallback = allowsPasswordFallback
     }
 
+    /// What decisions use when the record exists but cannot be read: nothing confirmed, no
+    /// key offered, and no password fallback. A missing record is the documented first-run
+    /// default instead (`TerminalAccessConsent()`, fallback on); only a read error fails closed
+    /// here (security review of #62, Low 1).
+    static let unreadable = TerminalAccessConsent(allowsPasswordFallback: false)
+
     func isConfirmed(_ feature: TerminalAccessFeature) -> Bool {
         confirmedFeatures.contains(feature)
     }
@@ -54,8 +60,8 @@ nonisolated struct TerminalAccessConsent: Codable, Equatable, Sendable {
 /// Where `TerminalAccessConsent` is kept.
 ///
 /// `read` tells a missing record (an empty consent) from one that cannot be read; `load` fails
-/// closed (anything unreadable is an empty consent: nothing confirmed, no key offered) and is
-/// what decisions use. Changes go through `update`, which never overwrites a record it could
+/// closed (anything unreadable is `TerminalAccessConsent.unreadable`: nothing confirmed, no key
+/// offered, no password fallback) and is what decisions use. Changes go through `update`, which never overwrites a record it could
 /// not read.
 @MainActor
 protocol TerminalAccessConsentStoring: AnyObject {
@@ -67,7 +73,7 @@ protocol TerminalAccessConsentStoring: AnyObject {
 
 extension TerminalAccessConsentStoring {
     func load() -> TerminalAccessConsent {
-        (try? read()) ?? TerminalAccessConsent()
+        (try? read()) ?? .unreadable
     }
 
     func update(_ change: (inout TerminalAccessConsent) -> Void) throws {

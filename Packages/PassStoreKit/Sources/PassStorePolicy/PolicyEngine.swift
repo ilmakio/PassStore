@@ -14,8 +14,10 @@ import PassStoreIPC
 /// 3. Origin (D11): remote, headless or undetermined lineage is denied without a prompt.
 /// 4. Session state: inactive console or locked screen is denied without a prompt.
 /// 5. Rate limits (§3.6): a blocked session, then the global cap. SSH identity listing has its
-///    own cap (`RateLimits.identityListingCap`): a client listing in a loop never starves
-///    signatures and tool requests, and they never starve it.
+///    own cap instead (`RateLimits.identityListingCap`), counted per terminal session: a client
+///    listing in a loop uses up only its own session's listings, never another session's, and
+///    never the cap that signatures and tool requests share. The key lookup in front of a
+///    signature is not a listing and consumes nothing (`sshKeyLookupDenial`).
 /// 6. Request rules: forwarded agent (§5.5), D12 implicit variables, reserved names (§4.3).
 /// 7. Locked vault: `scan --staged` fails open (D10) or, with `--strict`, closed; SSH identity
 ///    listing needs an unlock only; everything else is a prompt that unlocks and approves.
@@ -34,8 +36,8 @@ public struct PolicyEngine: Sendable {
     private var epoch: UInt64 = 0
     /// Times of requests admitted past the global cap.
     private var admitted: [Date] = []
-    /// Times of SSH identity listings admitted past their own cap.
-    private var admittedListings: [Date] = []
+    /// Times of SSH identity listings admitted past their own cap, per session.
+    private var admittedListings: [SessionAnchor: [Date]] = [:]
     private var recentDenials: [RateLimitKey: [Date]] = [:]
     private var blocked: [RateLimitKey: Date] = [:]
     private var blockCauses: [RateLimitKey: String] = [:]
@@ -59,7 +61,16 @@ public struct PolicyEngine: Sendable {
 
     // MARK: - Evaluation
 
-    public mutating func evaluate(_ request: AccessRequest, from peer: PeerDescription, environment: PolicyEnvironment) -> PolicyDecision {
+    /// - Parameter allowsWindow: `false` when the request's own setting rules windows out (an
+    ///   SSH key set to ask for every signature, X6): no live window is looked up and the
+    ///   prompt offers none. A window opened while the setting allowed it can then never cover
+    ///   the request (security review of #62, M2).
+    public mutating func evaluate(
+        _ request: AccessRequest,
+        from peer: PeerDescription,
+        environment: PolicyEnvironment,
+        allowsWindow: Bool = true
+    ) -> PolicyDecision {
         let now = clock.now()
         guard peer.euid == environment.userID else { return .deny(.otherUser(peer.euid)) }
         if case .status = request { return .allow(.noApprovalNeeded) }
@@ -82,9 +93,13 @@ public struct PolicyEngine: Sendable {
             return .deny(.sessionRateLimited(until: until))
         }
         if case .sshIdentities = request {
-            admittedListings.removeAll { $0 <= now - limits.globalInterval || $0 > now }
-            guard admittedListings.count < limits.identityListingCap else { return .deny(.globalRateLimited) }
-            admittedListings.append(now)
+            admittedListings = admittedListings.compactMapValues { times in
+                let recent = times.filter { $0 > now - limits.globalInterval && $0 <= now }
+                return recent.isEmpty ? nil : recent
+            }
+            let listings = admittedListings[session] ?? []
+            guard listings.count < limits.identityListingCap else { return .deny(.globalRateLimited) }
+            admittedListings[session] = listings + [now]
         } else {
             admitted.removeAll { $0 <= now - limits.globalInterval || $0 > now }
             guard admitted.count < limits.globalRequestCap else { return .deny(.globalRateLimited) }
@@ -102,13 +117,13 @@ public struct PolicyEngine: Sendable {
             case .sshIdentities:
                 return .needsUnlock
             default:
-                return .needsApproval(makePrompt(request, peer: peer, origin: origin, session: session, requiresUnlock: true))
+                return .needsApproval(makePrompt(request, peer: peer, origin: origin, session: session, requiresUnlock: true, allowsWindow: allowsWindow))
             }
         }
 
         if case .sshIdentities = request { return .allow(.noApprovalNeeded) }
 
-        if let scope = Self.windowScope(for: request, session: session, peer: peer) {
+        if allowsWindow, let scope = Self.windowScope(for: request, session: session, peer: peer) {
             pruneWindows(at: now)
             if let id = windows.values.filter({ $0.scope == scope && $0.isLive(at: now) }).map(\.id).min() {
                 windows[id]!.uses += 1
@@ -116,7 +131,30 @@ public struct PolicyEngine: Sendable {
                 return .allow(.window(id))
             }
         }
-        return .needsApproval(makePrompt(request, peer: peer, origin: origin, session: session, requiresUnlock: false))
+        return .needsApproval(makePrompt(request, peer: peer, origin: origin, session: session, requiresUnlock: false, allowsWindow: allowsWindow))
+    }
+
+    /// Whether the key lookup in front of an SSH signature is refused outright: checks 1, 3, 4
+    /// and a blocked session or app of `evaluate`, and nothing else. It consumes no rate-limit
+    /// budget and changes no state: the signature that follows is evaluated in full
+    /// (`evaluate(.sshSign…)`), and counts once there. A client listing keys in a loop can
+    /// therefore never make a real signature fail (security review of #62, M1).
+    public func sshKeyLookupDenial(from peer: PeerDescription, environment: PolicyEnvironment) -> PolicyDenial? {
+        let now = clock.now()
+        guard peer.euid == environment.userID else { return .otherUser(peer.euid) }
+        let session: SessionAnchor
+        switch OriginClassifier.classify(peer) {
+        case let .terminal(anchor), let .application(anchor): session = anchor
+        case let .remote(indicator): return .remoteOrigin(indicator)
+        case let .headless(indicator): return .headlessOrigin(indicator)
+        case .undetermined: return .originUndetermined
+        }
+        guard environment.isConsoleSessionActive else { return .consoleSessionInactive }
+        guard !environment.isScreenLocked else { return .screenLocked }
+        if let until = RateLimitKey.keys(for: session).compactMap({ blocked[$0] }).filter({ $0 > now }).max() {
+            return .sessionRateLimited(until: until)
+        }
+        return nil
     }
 
     /// Records the user's answer to a prompt this engine issued.
@@ -198,6 +236,15 @@ public struct PolicyEngine: Sendable {
         windows.removeAll()
     }
 
+    /// Ends every SSH window of the key with this fingerprint (its setting changed, or it is
+    /// no longer offered). Returns how many ended (security review of #62, M2).
+    @discardableResult
+    public mutating func revokeSSHWindows(keyFingerprint: String) -> Int {
+        let ending = windows.filter { $0.value.scope.sshKeyFingerprint == keyFingerprint }.keys
+        for id in ending { windows[id] = nil }
+        return ending.count
+    }
+
     /// New settings apply to new windows; existing windows end, so a shortened or disabled
     /// window cannot outlive the change.
     public mutating func updateSettings(_ newSettings: PolicySettings) {
@@ -226,8 +273,10 @@ public struct PolicyEngine: Sendable {
             // the environment digest or the file's identity there is nothing to bind, and a
             // program that runs other code (a script, an interpreter, a launcher such as `env`)
             // is not covered by its own file's identity: per request only.
+            // The file must also be one a window can safely bind to: validly signed, or out of
+            // this user's reach (`ExecutableIdentity.canBeCoveredByWindow`).
             guard let environmentDigest = run.environmentDigest, let executable = run.executable,
-                  !executable.isScript, !runsOtherCode(run.executablePath)
+                  executable.canBeCoveredByWindow, !runsOtherCode(run.executablePath)
             else { return nil }
             return .run(
                 session: session,
@@ -292,11 +341,15 @@ public struct PolicyEngine: Sendable {
         return .reservedVariableName(variable.name)
     }
 
-    /// Programs whose own file says nothing about the code they run: interpreters, and
-    /// launchers that run a program named in their arguments.
+    /// Programs whose own file says nothing about the code they run: interpreters, launchers
+    /// that run a program named in their arguments, and tools that run code from the working
+    /// folder or its configuration (build scripts, package scripts, hooks, plug-ins: security
+    /// review of #62, Low 6). None of them gets a `run` window.
     public static let launcherNames: Set<String> = [
         "env", "xargs", "nohup", "nice", "time", "timeout", "caffeinate", "sudo", "doas", "open", "script", "arch",
         "exec", "command", "npx", "bunx", "pnpx", "uvx", "pipx", "make", "gmake", "just", "task",
+        "git", "cargo", "go", "docker", "terraform", "npm", "pnpm", "yarn", "bun", "deno", "gradle", "mvn", "rake",
+        "bundle", "pip", "pip3", "uv", "poetry", "swift", "xcodebuild",
     ]
 
     /// An interpreter (`OriginClassifier.isInterpreter`) or a launcher (`launcherNames`).
@@ -307,12 +360,14 @@ public struct PolicyEngine: Sendable {
 
     // MARK: - Helpers
 
-    private mutating func makePrompt(_ request: AccessRequest, peer: PeerDescription, origin: PeerOrigin, session: SessionAnchor, requiresUnlock: Bool) -> ApprovalPrompt {
+    private mutating func makePrompt(
+        _ request: AccessRequest, peer: PeerDescription, origin: PeerOrigin, session: SessionAnchor, requiresUnlock: Bool, allowsWindow: Bool
+    ) -> ApprovalPrompt {
         let id = PromptID(rawValue: nextPromptID)
         nextPromptID += 1
 
         var offer: WindowOffer?
-        if let scope = Self.windowScope(for: request, session: session, peer: peer), let limits = settings.effectiveLimits(for: scope.kind) {
+        if allowsWindow, let scope = Self.windowScope(for: request, session: session, peer: peer), let limits = settings.effectiveLimits(for: scope.kind) {
             offer = WindowOffer(scope: scope, duration: limits.duration, maximumUses: limits.maximumUses)
         }
 

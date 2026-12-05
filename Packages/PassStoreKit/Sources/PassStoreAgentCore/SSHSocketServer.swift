@@ -26,6 +26,11 @@ import PassStoreIPC
 ///   reading the socket until the answer comes, so the client's own writes block.
 /// - **Writes** never block: what the socket does not take at once waits, at most
 ///   `maximumPendingWriteBytes` per connection, or the connection is closed.
+/// - **Squatting.** Any process of this user can unlink or replace the socket path, and `ssh`
+///   cannot tell who answers it. The server checks every `socketCheckInterval`, and on each
+///   accept, that the path still names the socket it bound, and reports `socketReplaced` once
+///   when it no longer does. It does not bind again on its own: the program now at the path
+///   would only replace it again, and a person should know (security review of #62, M4).
 ///
 /// Everything runs on the queue given at creation; `handler` is called on it, and every method
 /// must be called on it.
@@ -40,6 +45,8 @@ public final class SSHSocketServer: @unchecked Sendable {
         /// Bytes of complete frames kept for one connection while its last frame waits for an
         /// answer. Past it, reading stops.
         public var maximumBufferedBytes: Int
+        /// How often the socket path is checked against the socket this server bound.
+        public var socketCheckInterval: TimeInterval
 
         public init(
             directory: String,
@@ -47,9 +54,12 @@ public final class SSHSocketServer: @unchecked Sendable {
             expectedUID: uid_t = getuid(),
             maximumConnections: Int = 32,
             maximumPendingWriteBytes: Int = 1 << 20,
-            maximumBufferedBytes: Int = AgentLinkProtocol.maximumFrameBytes
+            maximumBufferedBytes: Int = AgentLinkProtocol.maximumFrameBytes,
+            socketCheckInterval: TimeInterval = 30
         ) {
             precondition(maximumConnections > 0 && maximumPendingWriteBytes > 0 && maximumBufferedBytes > 0)
+            precondition(socketCheckInterval > 0)
+            self.socketCheckInterval = socketCheckInterval
             self.directory = directory
             self.socketName = socketName
             self.expectedUID = expectedUID
@@ -72,6 +82,9 @@ public final class SSHSocketServer: @unchecked Sendable {
         case frame(UInt64, [UInt8])
         /// The client hung up, broke the framing, or `close` was called. Not reported by `stop`.
         case closed(UInt64)
+        /// The socket path no longer names the socket this server bound: another program
+        /// unlinked or replaced it, and new clients reach that program instead. Reported once.
+        case socketReplaced
     }
 
     public enum StartError: Error, Hashable, Sendable, CustomStringConvertible {
@@ -129,6 +142,8 @@ public final class SSHSocketServer: @unchecked Sendable {
     private var listenSource: DispatchSourceRead?
     /// The socket file this server bound, to remove only that one.
     private var boundFile: (device: dev_t, inode: ino_t)?
+    private var checkTimer: DispatchSourceTimer?
+    private var reportedReplaced = false
     private var connections: [UInt64: Connection] = [:]
     private var nextID: UInt64 = 1
     private var refusalCounts: [Refusal: Int] = [:]
@@ -143,11 +158,30 @@ public final class SSHSocketServer: @unchecked Sendable {
     deinit {
         // `stop` is the way out; this only makes sure nothing is left listening.
         listenSource?.cancel()
+        checkTimer?.cancel()
     }
 
     public var connectionCount: Int { connections.count }
     public var refusals: [Refusal: Int] { refusalCounts }
     public var isListening: Bool { listenSource != nil }
+
+    /// Whether the socket path still names the socket this server bound (false when not
+    /// listening).
+    public var isSocketPathIntact: Bool {
+        guard let boundFile else { return false }
+        var info = stat()
+        return lstat(socketPath, &info) == 0 && info.st_dev == boundFile.device && info.st_ino == boundFile.inode
+            && (info.st_mode & S_IFMT) == S_IFSOCK
+    }
+
+    /// Checks the socket path now; reports `socketReplaced` the first time it no longer names
+    /// the socket this server bound. Runs on its own every `socketCheckInterval`.
+    public func checkSocketPath() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard boundFile != nil, !reportedReplaced, !isSocketPathIntact else { return }
+        reportedReplaced = true
+        handler(.socketReplaced)
+    }
 
     // MARK: Start and stop
 
@@ -190,6 +224,13 @@ public final class SSHSocketServer: @unchecked Sendable {
         source.setCancelHandler { Darwin.close(descriptor) }
         listenSource = source
         source.resume()
+
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let interval = configuration.socketCheckInterval
+        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(Int(interval * 100)))
+        timer.setEventHandler { [weak self] in self?.checkSocketPath() }
+        checkTimer = timer
+        timer.resume()
     }
 
     /// Stops listening, closes every connection (without reporting them), and removes the
@@ -198,6 +239,8 @@ public final class SSHSocketServer: @unchecked Sendable {
         dispatchPrecondition(condition: .onQueue(queue))
         listenSource?.cancel()
         listenSource = nil
+        checkTimer?.cancel()
+        checkTimer = nil
         for connection in connections.values { tearDown(connection) }
         connections.removeAll()
         if let boundFile {
@@ -207,6 +250,7 @@ public final class SSHSocketServer: @unchecked Sendable {
             }
         }
         boundFile = nil
+        reportedReplaced = false
     }
 
     // MARK: Writing and closing
@@ -243,6 +287,8 @@ public final class SSHSocketServer: @unchecked Sendable {
     // MARK: Accepting
 
     private func acceptAll(_ listener: Int32) {
+        // One `lstat` per wake-up: cheap, and a client arriving is a good moment to look.
+        checkSocketPath()
         while true {
             let descriptor = Darwin.accept(listener, nil, nil)
             if descriptor < 0 {

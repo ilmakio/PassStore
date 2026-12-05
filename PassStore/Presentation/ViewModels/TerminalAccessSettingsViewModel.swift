@@ -341,6 +341,13 @@ final class TerminalAccessSettingsViewModel {
         .make(controller.agentStatus)
     }
 
+    /// The warning Settings shows when PassStore Agent found its SSH socket replaced.
+    static let socketReplacedWarning = "The SSH agent socket was replaced by another program. ssh may be talking to that program instead of PassStore: don't approve SSH requests you did not expect. To take it back, find out what replaced it, delete ~/.passstore/agent.sock, then turn the SSH agent off and on again."
+
+    var sshSocketWarning: String? {
+        controller.isSSHSocketReplaced && isOn(.sshAgent) ? Self.socketReplacedWarning : nil
+    }
+
     var isAgentWanted: Bool {
         isOn(.terminalAccess) || isOn(.sshAgent)
     }

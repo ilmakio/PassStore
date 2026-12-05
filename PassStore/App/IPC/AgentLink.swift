@@ -64,6 +64,8 @@ final class AgentLink {
     var onRelayMessage: ((AgentLinkAgentMessage) -> Void)?
     /// A registered link ended: every relayed SSH connection ended with it.
     var onLinkEnded: (() -> Void)?
+    /// The agent found `~/.passstore/agent.sock` unlinked or replaced by another program.
+    var onSSHSocketReplaced: (() -> Void)?
 
     private let build: String
     private let agentRequirement: XPCPeerCodeRequirement
@@ -244,6 +246,8 @@ final class AgentLink {
                         status = .registered
                     case .sshOpened, .sshData, .sshClosed:
                         if attached { onRelayMessage?(message) }
+                    case .sshSocketReplaced:
+                        if attached { onSSHSocketReplaced?() }
                     case .ready, .attached:
                         link.cancel()
                     }

@@ -134,6 +134,11 @@ final class TerminalAccessController {
             if agentStatus != oldValue { Self.agentLog.notice("agent: \(String(describing: self.agentStatus), privacy: .public)") }
         }
     }
+    /// PassStore Agent reported that `~/.passstore/agent.sock` no longer names its socket:
+    /// another program of this user unlinked or replaced it, and ssh may now be talking to
+    /// that program (security review of #62, M4). Cleared when the agent registers again; an
+    /// agent that still finds it replaced reports it again.
+    private(set) var isSSHSocketReplaced = false
     @ObservationIgnored let auditLog = InMemoryAccessLog()
     @ObservationIgnored private(set) var service: VaultAccessService?
     @ObservationIgnored private(set) var xpcServer: XPCTerminalServer?
@@ -194,6 +199,9 @@ final class TerminalAccessController {
         self.makePresenter = makePresenter
         self.makeAuthenticator = makeAuthenticator
         self.describer = describer
+        self.sshKeySettings.onApprovalChange = { [weak self] fingerprint in
+            self?.service?.revokeSSHWindows(keyFingerprint: fingerprint)
+        }
     }
 
     /// Follows the flag from now on. Called once, for the live app only.
@@ -364,7 +372,15 @@ final class TerminalAccessController {
         let link = AgentLink(build: build.build, agentRequirement: requirements.agent, retry: environment.retry) {
             try environment.makeClient(requirements.agent)
         }
-        link.onStatusChange = { [weak self] _ in self?.updateAgentStatus() }
+        link.onStatusChange = { [weak self] status in
+            // A new registration: the agent says again if the socket is still not its own.
+            if status == .registered { self?.isSSHSocketReplaced = false }
+            self?.updateAgentStatus()
+        }
+        link.onSSHSocketReplaced = { [weak self] in
+            Self.agentLog.error("agent: the SSH agent socket was replaced by another program")
+            self?.isSSHSocketReplaced = true
+        }
         if ssh {
             let relay = SSHAgentRelay(
                 access: service,
@@ -439,6 +455,7 @@ final class TerminalAccessController {
         xpcServer = nil
         service?.approvals.expireAll()
         service = nil
+        isSSHSocketReplaced = false
         agentStatus = .off
         if unregisteringAgent, let agentEnvironment {
             changeRegistration(agentEnvironment, job: nil)
