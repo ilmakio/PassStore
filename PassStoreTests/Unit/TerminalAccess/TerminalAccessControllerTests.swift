@@ -33,7 +33,8 @@ struct TerminalAccessControllerTests {
                 makePresenter: { presenter },
                 makeAuthenticator: { FakeAuthenticator() },
                 describer: FixedDescriber(),
-                readSessionState: { SystemSessionState() }
+                readSessionState: { SystemSessionState() },
+                consent: InMemoryTerminalAccessConsentStore(TerminalAccessConsent(confirmedFeatures: [.terminalAccess]))
             )
             // The container's own lock hook drives the container's controller; this one is
             // driven by the same hook the app installs.

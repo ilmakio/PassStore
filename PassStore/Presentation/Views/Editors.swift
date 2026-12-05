@@ -2180,6 +2180,10 @@ struct AppSettingsView: View {
             DataSettingsPane(settings: settings, viewModel: viewModel)
         case .templates:
             TemplateSettingsPane(viewModel: viewModel)
+        #if !PASSSTORE_APP_STORE
+        case .terminal:
+            TerminalAccessSettingsPane(container: viewModel.container)
+        #endif
         }
     }
 }

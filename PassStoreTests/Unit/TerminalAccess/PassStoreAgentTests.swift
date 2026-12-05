@@ -534,11 +534,19 @@ struct TerminalAccessAgentTests {
         /// The SSH job's registration (`AgentJob.sshAgent`).
         let sshManager = FakeAgentServiceManager()
         let defaults: UserDefaults
+        /// What the owner confirmed in Settings; a flag counts only with it (F7).
+        let consent: InMemoryTerminalAccessConsentStore
         var managersMade: Int { manager.managersMade }
 
         let presenter = RecordingPresenter()
 
-        init(ownIdentity: Observed<CodeIdentity>? = nil, sshDirectory: String? = nil, describer: any IPCPeerDescribing = FixedDescriber()) throws {
+        init(
+            ownIdentity: Observed<CodeIdentity>? = nil,
+            sshDirectory: String? = nil,
+            describer: any IPCPeerDescribing = FixedDescriber(),
+            confirmed: Set<TerminalAccessFeature> = [.terminalAccess, .sshAgent]
+        ) throws {
+            consent = InMemoryTerminalAccessConsentStore(TerminalAccessConsent(confirmedFeatures: confirmed))
             defaults = UserDefaults(suiteName: "PassStoreTerminalAccessAgentTests-\(UUID().uuidString)")!
             container = AppContainer(inMemory: true, defaults: defaults, pasteboard: PrivatePasteboard())
             container.sessionManager.createVaultSynchronously(password: "test-password-1")
@@ -572,7 +580,7 @@ struct TerminalAccessAgentTests {
                 describer: describer,
                 readSessionState: { SystemSessionState() },
                 agentEnvironment: environment,
-                sshKeySettings: SSHAgentKeySettings(defaults: defaults)
+                consent: consent
             )
         }
 

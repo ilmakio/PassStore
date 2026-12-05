@@ -201,7 +201,11 @@ final class TerminalAccessController {
     @ObservationIgnored private(set) var sshRelay: SSHAgentRelay?
     /// What is running: the flags `start` was called with, `nil` when stopped.
     @ObservationIgnored private var running: (terminal: Bool, ssh: Bool)?
-    @ObservationIgnored private let sshKeySettings: SSHAgentKeySettings
+    /// The SSH keys the agent offers; Settings changes them.
+    @ObservationIgnored let sshKeySettings: SSHAgentKeySettings
+    /// What the owner confirmed in Settings. A flag without its confirmation counts as off
+    /// (F7): `defaults write` alone never registers PassStore Agent.
+    @ObservationIgnored let consent: any TerminalAccessConsentStoring
     @ObservationIgnored private let agentEnvironment: TerminalAgentEnvironment?
     @ObservationIgnored private var registrationStore: AgentRegistration?
     /// The registration's last answer, mirrored on the main actor.
@@ -232,10 +236,13 @@ final class TerminalAccessController {
         describer: any IPCPeerDescribing = PeerInspector(source: AppProcessInfoSource()),
         readSessionState: @escaping () -> SystemSessionState = SystemSessionMonitor.currentSessionState,
         agentEnvironment: TerminalAgentEnvironment? = nil,
+        consent: (any TerminalAccessConsentStoring)? = nil,
         sshKeySettings: SSHAgentKeySettings? = nil
     ) {
+        let consent = consent ?? InMemoryTerminalAccessConsentStore()
         self.agentEnvironment = agentEnvironment
-        self.sshKeySettings = sshKeySettings ?? SSHAgentKeySettings(defaults: agentEnvironment?.defaults ?? .standard)
+        self.consent = consent
+        self.sshKeySettings = sshKeySettings ?? SSHAgentKeySettings(store: consent)
         self.monitor = SystemSessionMonitor(readState: readSessionState)
         self.settings = settings
         self.sessionManager = sessionManager
@@ -259,9 +266,12 @@ final class TerminalAccessController {
     /// Starts or stops what the flags ask for. With both off, PassStore Agent is unregistered
     /// too (if this app registered it). A change of either flag while running restarts the
     /// whole path with the new set, and moves the agent to the job it now needs.
+    ///
+    /// A flag counts only with the owner's confirmation from Settings (`consent`, F7). The
+    /// confirmation is read only when a flag is on, so with both off nothing is asked of the
+    /// keychain either.
     func refresh() {
-        let terminal = settings.terminalAccessEnabled
-        let ssh = settings.sshAgentEnabled
+        let (terminal, ssh) = effectiveFlags()
         guard terminal || ssh else {
             stop(unregisteringAgent: true)
             return
@@ -271,6 +281,25 @@ final class TerminalAccessController {
             stop(unregisteringAgent: false)
         }
         start(terminal: terminal, ssh: ssh)
+    }
+
+    /// The flags as they count: each one on and confirmed in Settings.
+    func effectiveFlags() -> (terminal: Bool, ssh: Bool) {
+        let terminal = settings.terminalAccessEnabled
+        let ssh = settings.sshAgentEnabled
+        guard terminal || ssh else { return (false, false) }
+        let consent = consent.load()
+        return (terminal && consent.isConfirmed(.terminalAccess), ssh && consent.isConfirmed(.sshAgent))
+    }
+
+    /// Asks launchd again about PassStore Agent (the owner may have allowed it in System
+    /// Settings since), while terminal access or the SSH agent runs. Registers only what is
+    /// already on: the same call as turning it on, which keeps a registration that is fine.
+    func recheckRegistration() {
+        guard let running, let agentEnvironment, agentLink != nil else { return }
+        registrationState = .checking
+        updateAgentStatus()
+        changeRegistration(agentEnvironment, job: AgentJob.wanted(terminalAccess: running.terminal, sshAgent: running.ssh))
     }
 
     /// The vault locked (including auto-lock): every connection, prompt and window ends, SSH

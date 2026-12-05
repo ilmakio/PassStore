@@ -2,7 +2,7 @@ import Foundation
 import SSHAgentCore
 
 /// How a key the SSH agent offers is approved (X6).
-nonisolated enum SSHKeyApproval: String, Sendable, CaseIterable {
+nonisolated enum SSHKeyApproval: String, Codable, Sendable, CaseIterable {
     /// Every signature asks: Touch ID or Apple Watch (the password where the fallback is on).
     case everySignature
     /// The prompt may also offer "Allow for 10 minutes in this terminal": at most 50 uses,
@@ -12,32 +12,34 @@ nonisolated enum SSHKeyApproval: String, Sendable, CaseIterable {
 }
 
 /// Which keys the SSH agent offers, and how each one is approved: nothing until the owner opts a
-/// key in (X6). Keyed by the key's `SHA256:` fingerprint, so replacing the key in an item
-/// withdraws it, and the choice stays on this Mac (a vault synced to another Mac offers nothing
-/// there until opted in there).
+/// key in (X6), in Settings. Keyed by the key's `SHA256:` fingerprint, so replacing the key in
+/// an item withdraws it, and the choice stays on this Mac (a vault synced to another Mac offers
+/// nothing there until opted in there).
 ///
-/// Labs: Settings gets its switches in a later change; until then the owner sets them with
-/// `defaults write app.makio.PassStore sshAgent.keys -dict-add 'SHA256:…' everySignature`
-/// (in the sandbox container's preferences).
+/// Kept in `TerminalAccessConsent` (the keychain), not in defaults: another program of the same
+/// user could otherwise opt a key in with `defaults write` (#51 review, follow-up 5). Settings
+/// also asks for Touch ID or the login password before a key is offered or gets the 10-minute
+/// window.
 @MainActor
 final class SSHAgentKeySettings {
-    static let defaultsKey = "sshAgent.keys"
+    private let store: any TerminalAccessConsentStoring
 
-    private let defaults: UserDefaults
-
-    init(defaults: UserDefaults) {
-        self.defaults = defaults
+    init(store: any TerminalAccessConsentStoring) {
+        self.store = store
     }
 
     /// `nil`: the key is not offered.
     func approval(forFingerprint fingerprint: String) -> SSHKeyApproval? {
-        (defaults.dictionary(forKey: Self.defaultsKey)?[fingerprint] as? String).flatMap(SSHKeyApproval.init(rawValue:))
+        approvals()[fingerprint]
     }
 
-    func setApproval(_ approval: SSHKeyApproval?, forFingerprint fingerprint: String) {
-        var keys = defaults.dictionary(forKey: Self.defaultsKey) ?? [:]
-        keys[fingerprint] = approval?.rawValue
-        defaults.set(keys, forKey: Self.defaultsKey)
+    /// Every opted-in key's choice, by fingerprint, read once.
+    func approvals() -> [String: SSHKeyApproval] {
+        store.load().sshKeys
+    }
+
+    func setApproval(_ approval: SSHKeyApproval?, forFingerprint fingerprint: String) throws {
+        try store.update { $0.sshKeys[fingerprint] = approval }
     }
 }
 
@@ -59,15 +61,34 @@ struct SSHAgentKeyring {
     let vault: any VaultAccessReading
     let settings: SSHAgentKeySettings
 
-    /// The offered keys, in title order, each public key once.
-    func offeredKeys() -> [Key] {
+    /// A key the agent could offer, and whether it does (`approval == nil`: not offered).
+    nonisolated struct AvailableKey: Sendable, Equatable {
+        let itemID: UUID
+        let title: String
+        let publicKey: SSHPublicKey
+        let approval: SSHKeyApproval?
+    }
+
+    /// Every key the agent could offer, opted in or not, in title order, each public key once.
+    /// For Settings.
+    func availableKeys() -> [AvailableKey] {
         var seen = Set<[UInt8]>()
-        return candidates().compactMap { item, text -> Key? in
-            guard let publicKey = Self.publicKey(text),
-                  publicKey.isSupportedForSigning, let approval = settings.approval(forFingerprint: publicKey.fingerprint),
+        let approvals = settings.approvals()
+        return candidates().compactMap { item, text -> AvailableKey? in
+            guard let publicKey = Self.publicKey(text), publicKey.isSupportedForSigning,
                   seen.insert(publicKey.blob).inserted
             else { return nil }
-            return Key(itemID: item.id, title: item.title, publicKey: publicKey, approval: approval)
+            return AvailableKey(
+                itemID: item.id, title: item.title, publicKey: publicKey,
+                approval: approvals[publicKey.fingerprint]
+            )
+        }
+    }
+
+    /// The offered keys, in title order, each public key once.
+    func offeredKeys() -> [Key] {
+        availableKeys().compactMap { key in
+            key.approval.map { Key(itemID: key.itemID, title: key.title, publicKey: key.publicKey, approval: $0) }
         }
     }
 
