@@ -931,13 +931,13 @@ struct VaultAccessServiceTests {
         #expect(model.windowOffer == nil)
     }
 
-    /// M1: refusals at connect count against the session only, cannot extend a block, the
+    /// M1: refusals before the request count against the session only, cannot extend a block, the
     /// message names who caused it, and unlocking resets it.
     @Test func lockoutsNameTheirCauseAndResetOnUnlock() async throws {
         let fixture = try Fixture()
         let impostor = PeerFixture.localTerminal()
         for _ in 0..<3 {
-            fixture.service.connectionRefused(IPCConnectionID(rawValue: 900), observed: impostor, reason: "challengeMismatch")
+            fixture.service.connectionRefused(IPCConnectionID(rawValue: 900), observed: impostor, reason: IPCRefusalReason.overSessionCap)
         }
         guard case let .error(blocked) = await fixture.handle(Self.get("Stripe", field: "apiKey")) else {
             Issue.record("not blocked")
@@ -955,7 +955,7 @@ struct VaultAccessServiceTests {
         }
         #expect(other.reason == .user)
         // Aggregated in the log: three refusals, one summary.
-        #expect(fixture.auditLog.refusals.first { $0.latest.reason == "challengeMismatch" }?.count == 3)
+        #expect(fixture.auditLog.refusals.first { $0.latest.reason == IPCRefusalReason.overSessionCap }?.count == 3)
 
         fixture.lock()
         fixture.unlock()

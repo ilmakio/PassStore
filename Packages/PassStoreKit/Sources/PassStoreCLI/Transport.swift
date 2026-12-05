@@ -24,9 +24,9 @@ public struct PeerTrust: Hashable, Sendable {
     /// developer team.
     public static func resolve(ownIdentity: Observed<CodeIdentity>) -> PeerTrust? {
         guard case let .success(agent) = PeerRequirementPolicy.requirement(
-            forPeer: PassStoreSigningIdentifier.agent, ownIdentity: ownIdentity, developmentPin: nil
+            forPeer: PassStoreSigningIdentifier.agent, ownIdentity: ownIdentity
         ), case let .success(app) = PeerRequirementPolicy.requirement(
-            forPeer: PassStoreSigningIdentifier.app, ownIdentity: ownIdentity, developmentPin: nil
+            forPeer: PassStoreSigningIdentifier.app, ownIdentity: ownIdentity
         ), let agentRequirement = try? XPCPeerCodeRequirement(agent), let appRequirement = try? XPCPeerCodeRequirement(app)
         else { return nil }
         return PeerTrust(agent: agentRequirement, app: appRequirement)
@@ -413,7 +413,7 @@ public final class Session {
                 throw CLIFailure.from(response)
             case .unknown:
                 throw CLIFailure(.appUnavailable, "PassStore answered with a message this passstore does not know. Use the passstore inside the running PassStore.app.")
-            case .hello, .challenge:
+            case .hello:
                 throw CLIFailure(.internalError, "PassStore sent a second handshake.")
             case let result:
                 return result

@@ -73,7 +73,7 @@ struct VaultAccessCatalog {
 /// A value on its way out of the vault: UTF-8 bytes that are zeroed when the buffer goes away.
 ///
 /// Swift strings cannot be wiped, so the value is turned into one only at the last moment, to
-/// build the response; the encoded frame is zeroed once it has been written (`IPCConnection`).
+/// build the response; the encoded payload is zeroed once it has been sent (`XPCTerminalServer`).
 /// What a `String` copies along the way is best effort, as everywhere else in the app.
 nonisolated final class SecretBuffer {
     private var bytes: [UInt8]

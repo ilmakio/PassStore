@@ -16,8 +16,8 @@ nonisolated enum XPCTerminalRefusal: Hashable, Sendable {
     case requesterChanged
 }
 
-/// Serves the `passstore` tool over XPC (protocol 3) to the same `IPCRequestHandling` as the
-/// socket server, minus its challenge and peer binding, which XPC makes unnecessary.
+/// Serves the `passstore` tool over XPC (protocol 3) to an `IPCRequestHandling`
+/// (`VaultAccessService`).
 ///
 /// - **Who may connect.** An anonymous `XPCMessageListener` holds every peer to
 ///   `Configuration.peerRequirement` on every message and to the app's user. Connections it
@@ -221,7 +221,7 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
             return fail(connection, ErrorResponse(code: .malformedRequest, message: "Expected a hello message."))
         }
         let reply: ServerHello
-        switch Handshake.respond(to: hello, app: configuration.app, supported: ProtocolVersion.xpcSupported) {
+        switch Handshake.respond(to: hello, app: configuration.app) {
         case let .reject(rejection, error):
             send(.hello(rejection), on: connection)
             return fail(connection, error)
@@ -253,7 +253,7 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
         guard connection.phase == .describing else { return }
         // Hold the requester to its session's and its app's share of the connections (a new
         // pty is a new session, not a new app) before it is answered. The requester is
-        // authenticated here, so this refusal is reported like the socket server's.
+        // authenticated here, so this refusal is reported to the handler.
         // Only a full session of its own counts against the requester: the app's share can be
         // taken by other sessions (finding S2).
         let session = OriginClassifier.classify(peer).sessionAnchor
@@ -460,9 +460,16 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
 
     // MARK: Ending
 
+    /// The encoded payload can hold a value: it is zeroed once XPC has copied it.
     @discardableResult
     private func send(_ message: ServerMessage, on connection: Connection) -> Bool {
-        guard connection.phase != .closed, let bytes = try? MessageCodec.encode(message) else { return false }
+        guard connection.phase != .closed, var bytes = try? MessageCodec.encode(message) else { return false }
+        defer {
+            bytes.withUnsafeMutableBytes { buffer in
+                guard let base = buffer.baseAddress else { return }
+                memset_s(base, buffer.count, 0, buffer.count)
+            }
+        }
         do {
             try connection.xpcPeer.send(bytes)
             return true
@@ -577,7 +584,8 @@ extension XPCTerminalServer {
     /// One admitted connection. Touched only on the server's queue, except `isOpen`.
     nonisolated final class Connection: @unchecked Sendable {
         let xpcPeer: XPCPeer
-        /// Apart from the socket server's ids, so the two can never name the same connection.
+        /// Bit 63 set, apart from the SSH relay's tickets (bit 62), so the two can never name the
+        /// same connection.
         let id: IPCConnectionID
         var phase: Phase = .awaitingHello {
             didSet { if phase == .closed { open.withLock { $0 = false } } }

@@ -310,7 +310,7 @@ struct XPCTerminalServerTests {
 
     // MARK: Protocol
 
-    @Test func aSocketProtocolToolIsToldItIsOutOfDate() async throws {
+    @Test func aToolOfTheRetiredSocketProtocolIsToldItIsOutOfDate() async throws {
         let server = try makeServer(handler: ScriptedHandler())
         defer { server.stop() }
         let client = try XPCTestClient(server)
@@ -595,7 +595,7 @@ struct XPCTerminalServerTests {
         #expect(server.connectionCount == 0)
     }
 
-    @Test func connectionIDsNeverMeetTheSocketServers() async throws {
+    @Test func connectionIDsNeverMeetTheSSHRelaysTickets() async throws {
         let handler = ScriptedHandler()
         let server = try makeServer(handler: handler)
         defer { server.stop() }
@@ -723,7 +723,7 @@ nonisolated final class XPCTestClient: @unchecked Sendable {
     }
 
     /// A `hello` with this process's own token unless another is given.
-    func hello(proto: Int = ProtocolVersion.xpcCurrent, token: Data? = nil) throws {
+    func hello(proto: Int = ProtocolVersion.current, token: Data? = nil) throws {
         let token = try token ?? PeerAuditToken.current().data
         try send(.hello(ClientHello(proto: proto, cliVersion: "2.0.0", cliBuild: "1", auditToken: token)))
     }
@@ -780,11 +780,13 @@ struct XPCTerminalAccessIntegrationTests {
         }
     }
 
+    static let get = ClientMessage.get(ValueRequest(reference: WireReference(workspace: "api", environment: "Prod", item: "Stripe", field: "apiKey")))
+
     @Test func aValueIsServedAfterApproval() async throws {
         let fixture = try Fixture()
         fixture.service.presenter.autoAnswer = .allowOnce
         let client = try await fixture.client()
-        try client.send(TerminalAccessIntegrationTests.get)
+        try client.send(Self.get)
         #expect(await client.waitForClose())
         #expect(client.messages.dropFirst().first == .event(Event(kind: .awaitingApproval)))
         #expect(client.messages.last == .value(ValueResult(itemID: fixture.service.stripeID, fieldKey: "apiKey", value: VaultAccessServiceTests.apiKey)))
@@ -795,7 +797,7 @@ struct XPCTerminalAccessIntegrationTests {
     @Test func aToolThatHangsUpWithdrawsItsPrompt() async throws {
         let fixture = try Fixture()
         let client = try await fixture.client()
-        try client.send(TerminalAccessIntegrationTests.get)
+        try client.send(Self.get)
         #expect(await client.waitForMessages(2))
         #expect(fixture.service.presenter.currentApproval != nil)
 
@@ -820,6 +822,39 @@ struct XPCTerminalAccessIntegrationTests {
             return
         }
         #expect(error.code == .lockedTimeout)
+        #expect(await eventuallyAcrossThreads { fixture.server.scanBytesHeld == 0 })
+    }
+
+    /// Approved, then the screen locks before the value goes out: the tool gets no value.
+    @Test func anEventAfterApprovalCancelsTheRequest() async throws {
+        let fixture = try Fixture()
+        let service = fixture.service
+        service.presenter.autoAnswer = .allowOnce
+        var fired = false
+        service.presenter.onPresent = { [weak service] content in
+            guard content == nil, !fired, let service, service.authenticator.calls.count == 1 else { return }
+            fired = true
+            fixture.server.closeAllConnections()
+            service.service.handle(.screenLocked)
+        }
+        let client = try await fixture.client()
+        try client.send(Self.get)
+        #expect(await client.waitForClose())
+        #expect(fired)
+        #expect(!client.messages.contains { if case .value = $0 { true } else { false } })
+    }
+
+    @Test func aScanReportsLinesWithoutNamingTheSecret() async throws {
+        let fixture = try Fixture()
+        fixture.service.presenter.autoAnswer = .allowOnce
+        let client = try await fixture.client()
+        try client.send(.scanBegin(ScanBegin(mode: .staged, repositoryPath: "/Users/example/code/api")))
+        try client.send(.scanChunk(ScanChunk(path: "a.env", data: Data("A=1\nKEY=\(VaultAccessServiceTests.apiKey)\n".utf8), last: true)))
+        try client.send(.scanEnd(ScanEnd()))
+        #expect(await client.waitForClose())
+        #expect(client.messages.last == .scan(ScanResult(findings: [
+            ScanFinding(path: "a.env", line: 2, itemID: VaultAccessService.unknownItem, itemTitle: "a secret stored in PassStore", fieldKey: "", fieldLabel: "")
+        ])))
         #expect(await eventuallyAcrossThreads { fixture.server.scanBytesHeld == 0 })
     }
 }

@@ -264,7 +264,7 @@ final class FakeConnection: @unchecked Sendable {
     /// Reads the tool's `hello` and accepts it as the real server does (protocol 3).
     func handshake(app identity: BuildIdentity = BuildIdentity(version: "0.0.0-dev", build: "0")) throws {
         guard case let .hello(hello) = try read() else { throw Closed() }
-        guard case let .accept(reply) = Handshake.respond(to: hello, app: identity, supported: ProtocolVersion.xpcSupported) else {
+        guard case let .accept(reply) = Handshake.respond(to: hello, app: identity) else {
             throw Closed()
         }
         try send(.hello(reply))

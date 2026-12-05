@@ -113,8 +113,8 @@ final class AppSettingsStore {
         }
     }
 
-    /// Labs: serve the `passstore` command-line tool on `cli.sock`. Off by default; with it off
-    /// the socket does not exist. Not part of a backup: it opens a door on this Mac only.
+    /// Labs: serve the `passstore` command-line tool (through PassStore Agent). Off by default;
+    /// with it off nothing listens. Not part of a backup: it opens a door on this Mac only.
     var terminalAccessEnabled: Bool {
         didSet { defaults.set(terminalAccessEnabled, forKey: Keys.terminalAccessEnabled) }
     }

@@ -65,9 +65,9 @@ public struct AgentPeerRequirements: Hashable, Sendable {
 
     public static func resolve(ownIdentity: Observed<CodeIdentity>) -> Result<AgentPeerRequirements, Unavailable> {
         guard case let .success(app) = PeerRequirementPolicy.requirement(
-            forPeer: PassStoreSigningIdentifier.app, ownIdentity: ownIdentity, developmentPin: nil
+            forPeer: PassStoreSigningIdentifier.app, ownIdentity: ownIdentity
         ), case let .success(tool) = PeerRequirementPolicy.requirement(
-            forPeer: PassStoreSigningIdentifier.cli, ownIdentity: ownIdentity, developmentPin: nil
+            forPeer: PassStoreSigningIdentifier.cli, ownIdentity: ownIdentity
         ), let appRequirement = try? XPCPeerCodeRequirement(app), let toolRequirement = try? XPCPeerCodeRequirement(tool)
         else { return .failure(.needsSignedBuild) }
         return .success(AgentPeerRequirements(app: appRequirement, tool: toolRequirement))

@@ -64,18 +64,3 @@ extension UnixSocketPathError: CustomStringConvertible {
         }
     }
 }
-
-/// Where the app's sockets live, relative to its sandbox container's `Data` directory.
-public enum SocketLocation {
-    /// `Data/sock`, created 0700.
-    public static let directoryName = "sock"
-    public static let cliSocketName = "cli.sock"
-    public static let sshSocketName = "ssh.sock"
-
-    /// `<containerData>/sock/<name>`, validated.
-    public static func path(inContainerData containerData: String, socketName: String) throws(UnixSocketPathError) -> UnixSocketPath {
-        var base = containerData
-        while base.count > 1, base.hasSuffix("/") { base.removeLast() }
-        return try UnixSocketPath(base + "/" + directoryName + "/" + socketName)
-    }
-}

@@ -58,15 +58,12 @@ public enum MessageValidator {
     public static let maximumStringByteCount = 4096
     /// Bound for version and build strings.
     public static let maximumVersionByteCount = 64
-    /// Bound for `ClientHello.nonce` (decoded bytes); at least 16 are required.
-    public static let maximumNonceByteCount = 64
 
     public static func validate(_ message: ClientMessage) throws(MessageError) {
         switch message {
         case let .hello(hello):
             try checkLabel(hello.cliVersion, path: "cliVersion", limit: maximumVersionByteCount)
             try checkLabel(hello.cliBuild, path: "cliBuild", limit: maximumVersionByteCount)
-            if let nonce = hello.nonce, !(16...maximumNonceByteCount).contains(nonce.count) { throw .invalidField("nonce") }
             if let token = hello.auditToken, token.count != PeerAuditToken.byteCount { throw .invalidField("auditToken") }
         case .status, .scanEnd, .unknown:
             break

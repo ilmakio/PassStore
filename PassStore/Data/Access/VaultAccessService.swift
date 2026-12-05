@@ -162,8 +162,8 @@ final class VaultAccessService: IPCRequestHandling {
         ))
     }
 
-    /// Refused at connect (code requirement, bytes before the challenge, no challenge, a
-    /// silent client, too many connections). Counted against the requester's *session* only
+    /// Refused before its request (a token in `hello` that is not the sender's, a silent
+    /// client, too many connections). Counted against the requester's *session* only
     /// and never while it is already blocked (`PolicyEngine.recordRefusal`), and logged as an
     /// aggregate. `observed` is nil when the server could not afford to describe the peer.
     /// A cap that other sessions filled (`IPCRefusalReason.countsAgainstSession`) is logged and

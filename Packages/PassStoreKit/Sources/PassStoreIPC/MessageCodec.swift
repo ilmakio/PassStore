@@ -1,7 +1,7 @@
 import Foundation
 import PassStoreRefs
 
-/// Why a frame's payload is not a usable message.
+/// Why a payload is not a usable message.
 ///
 /// Cases carry key paths and rule names only, never payload content: a payload can hold a
 /// secret, and these errors can end up in logs.
@@ -18,11 +18,9 @@ public enum MessageError: Error, Hashable, Sendable {
     case invalidReference(ReferenceSyntaxError)
     /// `.unknown` messages are received, never sent.
     case cannotEncodeUnknownType
-    /// The encoded message does not fit in a frame.
-    case frame(FrameError)
 }
 
-/// Encodes and decodes messages as frame payloads.
+/// Encodes and decodes the payloads of terminal-access messages.
 ///
 /// ## Wire format
 ///
@@ -30,10 +28,7 @@ public enum MessageError: Error, Hashable, Sendable {
 /// it. Encoding is deterministic: keys sorted, no insignificant whitespace, `/` unescaped,
 /// UUIDs uppercase, `Data` as standard Base64, absent optionals omitted.
 ///
-/// On `cli.sock` (protocols 1–2) each payload is a length-prefixed frame (`frame(_:)`), and in
-/// protocol 2 every message from the tool carries the connection's challenge
-/// (`encode(_:challenge:)`). Over XPC (protocol 3) the same payload, without a challenge
-/// (`encode(_:)`), is the one data field of an `XPCEnvelope`; there is no `challenge` message.
+/// Each payload is the one data field of an `XPCEnvelope` (protocol 3), which bounds its size.
 ///
 /// ## Versioning rules
 ///
@@ -64,30 +59,8 @@ public enum MessageCodec {
         }
     }
 
-    /// Protocol 2: the message with the connection's challenge echoed in a top-level
-    /// `challenge` field (Base64), as every message from the tool must carry it.
-    public static func encode(_ message: ClientMessage, challenge: Data) throws(MessageError) -> [UInt8] {
-        switch message {
-        case let .hello(payload): try encode(payload, type: "hello", challenge: challenge)
-        case let .status(payload): try encode(payload, type: "status", challenge: challenge)
-        case let .list(payload): try encode(payload, type: "list", challenge: challenge)
-        case let .get(payload): try encode(payload, type: "get", challenge: challenge)
-        case let .copy(payload): try encode(payload, type: "copy", challenge: challenge)
-        case let .run(payload): try encode(payload, type: "run", challenge: challenge)
-        case let .scanBegin(payload): try encode(payload, type: "scanBegin", challenge: challenge)
-        case let .scanChunk(payload): try encode(payload, type: "scanChunk", challenge: challenge)
-        case let .scanEnd(payload): try encode(payload, type: "scanEnd", challenge: challenge)
-        case .unknown: throw .cannotEncodeUnknownType
-        }
-    }
-
-    public static func frame(_ message: ClientMessage, challenge: Data) throws(MessageError) -> [UInt8] {
-        try framed(encode(message, challenge: challenge))
-    }
-
     public static func encode(_ message: ServerMessage) throws(MessageError) -> [UInt8] {
         switch message {
-        case let .challenge(payload): try encode(payload, type: "challenge")
         case let .hello(payload): try encode(payload, type: "hello")
         case let .event(payload): try encode(payload, type: "event")
         case let .status(payload): try encode(payload, type: "status")
@@ -99,15 +72,6 @@ public enum MessageCodec {
         case let .error(payload): try encode(payload, type: "error")
         case .unknown: throw .cannotEncodeUnknownType
         }
-    }
-
-    /// The message as a complete `cli.sock` frame.
-    public static func frame(_ message: ClientMessage) throws(MessageError) -> [UInt8] {
-        try framed(encode(message))
-    }
-
-    public static func frame(_ message: ServerMessage) throws(MessageError) -> [UInt8] {
-        try framed(encode(message))
     }
 
     // MARK: Decoding
@@ -131,21 +95,10 @@ public enum MessageCodec {
         }
     }
 
-    /// A message from the tool and the challenge it echoed (nil when absent or not Base64).
-    public static func decodeClientMessageWithChallenge(_ payload: some Collection<UInt8>) throws(MessageError) -> (message: ClientMessage, challenge: Data?) {
-        let data = Data(payload)
-        let message = try decodeClientMessage(data)
-        let decoder = JSONDecoder()
-        decoder.dataDecodingStrategy = .base64
-        let challenge = (try? decoder.decode(ChallengeProbe.self, from: data))?.challenge
-        return (message, challenge)
-    }
-
     public static func decodeServerMessage(_ payload: some Collection<UInt8>) throws(MessageError) -> ServerMessage {
         let data = Data(payload)
         let type = try messageType(in: data)
         switch type {
-        case "challenge": return .challenge(try decode(ServerChallenge.self, from: data))
         case "hello": return .hello(try decode(ServerHello.self, from: data))
         case "event": return .event(try decode(Event.self, from: data))
         case "status": return .status(try decode(StatusResult.self, from: data))
@@ -164,23 +117,16 @@ public enum MessageCodec {
     private struct Tagged<Payload: Encodable>: Encodable {
         let type: String
         let payload: Payload
-        var challenge: Data?
 
         func encode(to encoder: Encoder) throws {
             try payload.encode(to: encoder)
             var container = encoder.container(keyedBy: TypeKey.self)
             try container.encode(type, forKey: .type)
-            try container.encodeIfPresent(challenge, forKey: .challenge)
         }
     }
 
     private enum TypeKey: String, CodingKey {
         case type
-        case challenge
-    }
-
-    private struct ChallengeProbe: Decodable {
-        let challenge: Data?
     }
 
     private struct TypeProbe: Decodable {
@@ -194,19 +140,11 @@ public enum MessageCodec {
         return encoder
     }
 
-    private static func encode(_ payload: some Encodable, type: String, challenge: Data? = nil) throws(MessageError) -> [UInt8] {
+    private static func encode(_ payload: some Encodable, type: String) throws(MessageError) -> [UInt8] {
         do {
-            return Array(try encoder().encode(Tagged(type: type, payload: payload, challenge: challenge)))
+            return Array(try encoder().encode(Tagged(type: type, payload: payload)))
         } catch {
             throw .invalidField("")
-        }
-    }
-
-    private static func framed(_ payload: [UInt8]) throws(MessageError) -> [UInt8] {
-        do {
-            return try FrameEncoder.frame(payload)
-        } catch {
-            throw .frame(error)
         }
     }
 

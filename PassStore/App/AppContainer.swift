@@ -86,7 +86,7 @@ final class AppContainer {
             clipboard.resetSessionState()
             terminalAccess?.vaultDidLock()
         }
-        // Previews and tests never open a socket.
+        // Previews and tests never register PassStore Agent.
         if !inMemory {
             terminalAccess.activate()
         }

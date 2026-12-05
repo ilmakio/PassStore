@@ -17,31 +17,26 @@ No signing and no host app are needed.
 | Target | Contents |
 |---|---|
 | `PassStoreRefs` | `ps://` reference grammar: parser, printer, flag form, and the resolution rules over a metadata catalog (`ReferenceResolving`, `CatalogResolver`). |
-| `PassStoreIPC` | `cli.sock` wire protocol: framing, messages, version handshake, request validation, scan upload limits, exit codes, UNIX socket path checks. Peer inspection (`Peer*.swift`): audit token, `PeerInspector`, code-signing checks over audit tokens, origin classification, requester formatting. |
+| `PassStoreIPC` | Terminal-access protocol: messages, version handshake, request validation, scan upload limits, exit codes. The XPC transport (`XPC/`). Length-prefixed framing and UNIX socket path checks (used by the SSH agent socket). Peer inspection (`Peer*.swift`): audit token, `PeerInspector`, code-signing checks over audit tokens, origin classification, requester formatting. |
 | `PassStorePolicy` | `PolicyEngine` (deny / ask / covered by a window), approval prompt model, approval queue, `AccessLogEntry` model. Pure and clock-injected; it never touches a vault and shows no UI. |
 | `SSHAgentCore` | SSH agent protocol core: wire codec, message framing, dispatcher, session binding and forwarding refusal, classification of signed data, Ed25519/ECDSA/RSA keys and signatures, `openssh-key-v1` import. No socket server and no vault access. |
 | `PassStoreAgentCore` | PassStore Agent (the LaunchAgent at `Contents/Helpers/PassStoreAgent`): its two Mach services, the rendezvous that hands the tool the app's endpoint, the app's link, the SSH socket and its relay to the app, the agent protocol, and where the agent finds its app. Holds no secret and links no vault code; the app links it for the protocol and its tests. |
 | `PassStoreCLI` | The `passstore` tool: argument parsing, help and completions (one verb table), the XPC client (`Transport.swift`: the app's endpoint from PassStore Agent, then protocol 3 directly with the app, both held to this tool's team), `get` output rules, `run` (PATH resolution, `RunVariablePolicy`, environment merge, the environment digest and file identity an approval window binds to, `execve`), `scan` uploads (git index or files), `install`/`uninstall`. Every child it starts goes through `ChildProcess` (`posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT`). |
 | `passstore` | The executable: `main.swift` calls `PassStoreTool.main()`. The Xcode target `PassStoreTool` builds the same thing into `PassStore.app/Contents/Helpers/passstore`. |
 
-## Wire protocol (version 2)
+## Wire protocol (version 3)
 
-- **Framing.** `UInt32` big-endian payload length, then the payload. A payload is 1 byte to
-  1 MiB. A zero or oversized length is rejected as soon as the header arrives; the connection is
-  then closed. Nothing is truncated.
+- **Transport.** XPC (see below): each message is an `XPCEnvelope` whose payload is 1 byte to
+  1 MiB. Versions 1 and 2 ran over a UNIX socket in the app's container; they are retired, and
+  a tool that speaks one is answered with the app's `hello` and `incompatibleVersion`.
 - **Payload.** One UTF-8 JSON object with a string `type`. Encoding is deterministic (sorted
   keys, no whitespace, unescaped `/`, uppercase UUIDs, Base64 data, absent optionals omitted);
   `Tests/PassStoreIPCTests/Golden/` holds the exact bytes of every message.
-- **Sequence.** One connection per invocation. The app speaks first: `challenge` (32 random
-  bytes) → the tool's `hello` → `hello` → request → `event`s → result or `error`, then the app
-  shuts the connection down. The tool must not write before it has read the challenge (bytes
-  already waiting are refused), and its `hello` and every message after carry the nonce in a
-  top-level `challenge` field (`MessageCodec.encode(_:challenge:)`). See `ServerChallenge` for
-  why: bytes written before an `exec` are credited to the new image, so a protocol in which the
-  tool speaks first can be passed by writing, then `exec`ing a signed program.
+- **Sequence.** One connection per invocation: the tool's `hello` → the app's `hello` →
+  request → `event`s → result or `error`, then the app closes the connection.
 - **Messages.**
   - tool → app: `hello`, `status`, `list`, `get`, `copy`, `run`, `scanBegin`, `scanChunk`, `scanEnd`
-  - app → tool: `challenge`, `hello`, `event`, `status`, `list`, `value`, `copied`, `run`, `scan`, `error`
+  - app → tool: `hello`, `event`, `status`, `list`, `value`, `copied`, `run`, `scan`, `error`
 - **Versioning.** The tool speaks one version; the app serves a range and replies with its
   `hello` either way. Out of range is exit 7. Different builds inside the range are only a
   warning. Unknown fields are ignored; new fields are optional and default to the old
@@ -50,21 +45,14 @@ No signing and no host app are needed.
 
 ## Peer inspection
 
-- **Facts from the audit token** (`LOCAL_PEERTOKEN`): pid, pid version, euid. The pid version
+- **Facts from the audit token** (self-reported in the tool's `hello` and checked against the
+  sender XPC reports; `LOCAL_PEERTOKEN` for SSH clients): pid, pid version, euid. The pid version
   changes on pid reuse *and* on `exec`, so token-keyed calls (`proc_pidpath_audittoken`,
   `SecCodeCopyGuestWithAttributes` with `kSecGuestAttributeAudit`) fail rather than describe
   another program.
 - **Read by pid, bracketed by token checks**: start time, controlling terminal, working
   directory. Ancestors carry no token; each is accepted only if it started no later than its
   child and did not change between two reads, otherwise the chain ends as "(parent exited)".
-- **Bound to the connection** (`PeerBinding`): `LOCAL_PEERTOKEN` names whichever process used
-  the socket last (sent, or entered a receive), in the image it runs now, so a check at connect
-  alone can be passed by a parent that `exec`s a signed program while a forked child talks.
-  Both sides keep the token captured at connect and `reverify` it (byte-identical token, then
-  the code requirement again) after each message they act on and before answering.
-  `LOCAL_PEERPID`/`LOCAL_PEEREPID` follow the writer too but carry no pid version, so the token
-  is the authoritative one. Not detectable: a process that only waits (`poll`, `select`) on a
-  shared descriptor; only the tool's descriptor hygiene keeps answers from it.
 - **Never guessed**: every probe is `Observed<T>` (`.observed` or `.notDetermined(reason)`), and
   the formatter says "claims to be" for an identifier no certificate vouches for.
 - **Origin** (`OriginClassifier`): an SSH server in the lineage is remote; cron/at is
@@ -78,11 +66,11 @@ No signing and no host app are needed.
   session-restoration server counts as headless too. Remote, headless and undetermined are
   denied without a prompt.
 
-## XPC transport (`PassStoreIPC/XPC`, not used yet)
+## XPC transport (`PassStoreIPC/XPC`)
 
-The planned replacement for `cli.sock`. With `labs.terminalAccess` on (off by default) and a
-team-signed build, the app also starts its server for it (`XPCTerminalServer`, protocol 3) and
-registers with PassStore Agent; no shipped tool speaks protocol 3 yet.
+With `labs.terminalAccess` on (off by default) and a team-signed build, the app starts its
+terminal server (`XPCTerminalServer`, protocol 3) on an anonymous listener and registers with
+PassStore Agent, which hands the tool its endpoint.
 
 - **Peer checks by XPC, on every message.** `XPCMessageListener` sets the peer's code
   requirement (`XPCPeerCodeRequirement`, our requirement-language text: team + identifier)
@@ -99,8 +87,7 @@ registers with PassStore Agent; no shipped tool speaks protocol 3 yet.
 - **Per message** the sender must run as our user, and the listener hands the handler the
   pid and euid XPC reported for that very message (`MessageSender`). `XPCPeer.pid`/`euid` are
   read at the first message only.
-- **Protocol 3.** The payloads are protocol 2's JSON without the challenge, and there is no
-  `challenge` message or hello nonce. The tool's `hello` carries its own audit token
+- **Protocol 3.** The tool's `hello` carries its own audit token
   (`ClientHello.auditToken`, from `task_info`), since the public API gives the app only the
   sender's pid and euid; the app accepts it only if its pid is the one XPC reports for that
   message and both run as our user (`SelfReportedToken`), then describes the requester from

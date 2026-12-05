@@ -79,7 +79,7 @@ public struct ToolContext {
             return .success
         case .version:
             let identity = BuildInfo.identity(for: location)
-            console.print("passstore \(identity.version) (\(identity.build)), protocol \(ProtocolVersion.xpcCurrent)")
+            console.print("passstore \(identity.version) (\(identity.build)), protocol \(ProtocolVersion.current)")
             return .success
         case .completions(let shell):
             console.out.write(Array(Completions.script(for: shell).utf8))
@@ -178,7 +178,7 @@ public struct ToolContext {
     func status() throws -> ExitCode {
         let settings = settings()
         let identity = settings.identity
-        console.print("passstore \(identity.version) (\(identity.build)), protocol \(ProtocolVersion.xpcCurrent)")
+        console.print("passstore \(identity.version) (\(identity.build)), protocol \(ProtocolVersion.current)")
         console.print("Signatures: \(PeerTrust.summary(settings.trust))")
         if settings.trust != nil {
             console.print("  XPC checks the signature of every message PassStore Agent and PassStore send")

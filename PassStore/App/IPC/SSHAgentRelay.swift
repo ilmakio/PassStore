@@ -30,8 +30,8 @@ import SSHAgentCore
 /// Lock, sleep, screen lock and session switch end every connection (`closeAll`).
 @MainActor
 final class SSHAgentRelay {
-    /// Approval tickets of SSH connections: bit 62 set, so they never meet the socket server's
-    /// (small numbers) or the XPC server's (bit 63).
+    /// Approval tickets of SSH connections: bit 62 set, so they never meet the terminal
+    /// server's connections (bit 63).
     nonisolated static let ticketBit: UInt64 = 1 << 62
     /// Clients served at once (`AgentLimits.maximumConnections`).
     static let maximumConnections = AgentLimits.maximumConnections
