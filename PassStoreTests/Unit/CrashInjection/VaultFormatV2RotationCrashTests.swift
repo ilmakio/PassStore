@@ -279,9 +279,6 @@ struct VaultFormatV2RotationCrashTests {
         policy: V2.KDFPolicy = V2Fixtures.policy,
         keys: FlakyFormatV2KeyStore? = nil
     ) async -> (app: App, password: String)? {
-        // Each check reopens the folder several times, synchronously: let other main-actor tests
-        // have a turn in between (see `CrashMatrix`).
-        await Task.yield()
         let app = makeApp(fileSystem, defaults: defaults, policy: policy, keys: keys)
         var password = password
         if !app.manager.unlockWithPasswordSynchronously(password) {
@@ -464,7 +461,6 @@ struct VaultFormatV2RotationCrashTests {
             #expect(Self.preamble("vault.v2.rollback", in: reopenedSystem)?.keyID == vaultKeyID, "\(label): the undo copy is gone or stale")
             #expect(Self.file("vault.v2.rollback.pending", in: reopenedSystem) == nil, "\(label)")
             app.manager.lock()
-            await Task.yield()
             // File dates only matter to temporary files, and to a staged copy without a vault
             // file. Without either, the folder behaves the same once old, and the next unlock
             // below stands for the later one.
@@ -474,7 +470,6 @@ struct VaultFormatV2RotationCrashTests {
                     reopenedSystem, password: current, passwords: retired, defaults: suites.fresh("later", from: reopenedDefaults),
                     keys: reopenedKeys, label
                 )
-                await Task.yield()
             }
             let restoring = Self.makeApp(reopenedSystem, defaults: reopenedDefaults, keys: reopenedKeys)
             guard restoring.manager.unlockWithPasswordSynchronously(current) else {
