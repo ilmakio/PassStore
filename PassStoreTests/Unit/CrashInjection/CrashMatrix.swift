@@ -15,6 +15,12 @@ import Testing
 /// here. To cover a second crash during recovery, run the recovery as an operation of its own
 /// from `outcome.restarted.snapshot`. Runs are deterministic — the same operation from the same
 /// state records the same steps — and the runner checks that.
+///
+/// The runner yields the main actor before every run of `operation` and every call to
+/// `verify`. Both mostly run synchronous code (unlocks, reads, checks) on the main actor, so
+/// without the yields a whole matrix, and a recovery matrix nested in a `verify`, ran as one
+/// job: on a three-core CI runner every other main-actor test then waited many seconds for each
+/// turn, long enough to exceed its time limit.
 @MainActor
 enum CrashMatrix {
     enum Mode: String, CaseIterable, CustomStringConvertible {
@@ -58,7 +64,9 @@ enum CrashMatrix {
     ) async throws -> [SimulatedVaultFileSystem.Step] {
         let recording = SimulatedVaultFileSystem(initial)
         var recordedError: Error?
+        await Task.yield()
         do { try await operation(recording) } catch { recordedError = error }
+        await Task.yield()
         try await verify(Outcome(
             step: nil,
             mode: nil,
@@ -80,6 +88,7 @@ enum CrashMatrix {
                 }
                 let fileSystem = SimulatedVaultFileSystem(initial, interruption: interruption)
                 var thrown: Error?
+                await Task.yield()
                 do { try await operation(fileSystem) } catch { thrown = error }
                 guard fileSystem.steps.count > step.index,
                       fileSystem.steps[step.index].name == step.name else {
@@ -88,6 +97,7 @@ enum CrashMatrix {
                 }
                 let states = mode == .directoryFlushFailure ? fileSystem.powerLossStates : fileSystem.restartedStates
                 for (variant, state) in states.enumerated() {
+                    await Task.yield()
                     try await verify(Outcome(
                         step: step,
                         mode: mode,
