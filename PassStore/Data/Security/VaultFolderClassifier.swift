@@ -132,6 +132,28 @@ protocol FormatV2VaultSource: AnyObject {
     /// an interrupted rotation or write left behind (§4 recovery, R7). Needs no key, so it can
     /// run again after any crash with the same result. Best effort.
     func tidyFormatV2Folder(openedWith header: VaultFormatV2.Header)
+
+    // The upgrade from format 1 (design §7, `VaultMigration.swift`).
+
+    /// True while the vault is in the app's own folder rather than one the owner chose (§7.1).
+    var isInManagedFolder: Bool { get }
+    /// `vault.package` exactly as it is on disk, or nil when there is none.
+    func readFormatV1PackageBytes() throws -> Data?
+    /// M1: `vault.package.pre-v2`, replaced if a failed upgrade left one.
+    func writePreV2Copy(_ bytes: Data) throws
+    /// True when `vault.package.pre-v2` is in the folder.
+    func hasPreV2Copy() -> Bool
+    /// Removes `vault.package.pre-v2` (Settings, or once it opens with a retired password).
+    func removePreV2Copy() throws
+    /// P4: moves `vault.package` to `vault.package.1x-<stamp>`, provided it still holds
+    /// `expected` (a format 1 package or something unrecognisable, never the stub). Exclusive:
+    /// a set-aside copy is never written over.
+    func setAsideFormatV1Package(expected: VaultFolderPackageState, at date: Date) throws -> VaultSetAsidePackage
+    /// M5: the format 1 rollback copy and the 1.1.1 mirror, once `vault.package` is this vault's
+    /// stub, and only after the folder was flushed. Best effort, idempotent. With
+    /// `temporaryFiles`, also old temporary files that are not a format 2 write's: only when an
+    /// upgrade commits or is finished, as any other time they are not this vault's to judge.
+    func removeFormatV1Leftovers(temporaryFiles: Bool)
 }
 
 nonisolated struct VaultFolderInspection: Sendable {

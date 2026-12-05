@@ -164,6 +164,27 @@ final class VaultFormatV2LocalState {
         defaults.removeObject(forKey: Self.keyChangeKey)
     }
 
+    // MARK: Upgrade declined (design §7.1)
+
+    /// Format 1 vaults whose owner answered "Not Now" to P6, by the vaultID the upgrade would give
+    /// them, at most `maximumTouchIDFlags`. Settings › Data still offers the upgrade.
+    static let upgradeDeclinedKey = "vault.v2.upgradeDeclined"
+
+    func isUpgradeDeclined(vaultID: Data) -> Bool {
+        loadDeclined().contains(vaultID.v2LowercaseHex)
+    }
+
+    func declineUpgrade(vaultID: Data) {
+        var declined = loadDeclined().filter { $0 != vaultID.v2LowercaseHex }
+        declined.append(vaultID.v2LowercaseHex)
+        defaults.set(Array(declined.suffix(Self.maximumTouchIDFlags)), forKey: Self.upgradeDeclinedKey)
+    }
+
+    private func loadDeclined() -> [String] {
+        ((defaults.array(forKey: Self.upgradeDeclinedKey) as? [String]) ?? [])
+            .filter { Data(v2LowercaseHex: $0)?.count == VaultFormatV2.identifierLength }
+    }
+
     /// Erase: forgets everything this Mac kept about the vault.
     func forget(vaultID: Data) {
         removeSeenRecord(for: vaultID)

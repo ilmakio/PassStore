@@ -172,6 +172,7 @@ struct VaultKeySheets: ViewModifier {
             .sheet(isPresented: $viewModel.isChoosingPasswordForOfferedVersion, onDismiss: declineIfStillWaiting) {
                 OlderVersionNewPasswordSheet(viewModel: viewModel)
             }
+            .modifier(VaultFormatUpgradePrompts(sessionManager: viewModel.container.sessionManager))
     }
 
     /// A sheet that went away without using the copy leaves the vault locked, as "Lock" does.
