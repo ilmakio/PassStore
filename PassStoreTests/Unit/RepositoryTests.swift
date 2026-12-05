@@ -31,13 +31,15 @@ struct RepositoryTests {
             templateID: template.id
         ))
 
-        let envelopeString = try String(contentsOf: directory.appendingPathComponent("vault.enc"), encoding: .utf8)
-        let metadataString = try String(contentsOf: directory.appendingPathComponent("vault.meta"), encoding: .utf8)
-
-        #expect(!envelopeString.contains("Repo Test"))
-        #expect(!envelopeString.contains("shhh"))
-        #expect(!envelopeString.contains("Sensitive note"))
-        #expect(!metadataString.contains("shhh"))
+        // Whatever the vault format, no file in the folder holds the plaintext.
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        #expect(!names.isEmpty)
+        for name in names {
+            let contents = try Data(contentsOf: directory.appendingPathComponent(name))
+            for plaintext in ["Repo Test", "shhh", "Sensitive note"] {
+                #expect(contents.range(of: Data(plaintext.utf8)) == nil, "\(name) holds \(plaintext)")
+            }
+        }
     }
 
     /// Renaming a field so its slug collides with an existing one used to trap in

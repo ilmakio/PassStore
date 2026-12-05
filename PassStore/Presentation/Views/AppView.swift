@@ -87,7 +87,7 @@ struct AppView: View {
             isPresented: $viewModel.isPresentingExportFileExporter,
             document: viewModel.exportFileDocument,
             contentType: .passStoreBackup,
-            defaultFilename: "PassStore-Backup"
+            defaultFilename: viewModel.exportDefaultFilename
         ) { result in
             viewModel.handleExportFileCompletion(result)
         }
@@ -129,6 +129,8 @@ struct AppView: View {
                 ImportEncryptedExportSheet(viewModel: viewModel)
             case .export:
                 ExportSheet(viewModel: viewModel)
+            case .exportForPassStore1:
+                ExportSheet(viewModel: viewModel, forPassStore1: true)
             case .importPreview:
                 ImportPreviewSheet(viewModel: viewModel)
             case .passwordGenerator:

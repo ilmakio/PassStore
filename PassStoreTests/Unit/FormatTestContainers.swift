@@ -46,3 +46,13 @@ enum FormatTestContainers {
         return container
     }
 }
+
+extension UserDefaults {
+    /// These defaults with writing vault format 2 switched off, so a new vault is format 1 and
+    /// is never upgraded. For tests of format 1 files, which PassStore still writes for a vault
+    /// that stays format 1 ("Not Now", design §7.1), and of the switch itself.
+    func writingFormatOne() -> UserDefaults {
+        set(false, forKey: AppSettingsStore.vaultFormatV2Key)
+        return self
+    }
+}
