@@ -757,14 +757,18 @@ struct VaultFormatV2RotationTests {
 
     /// N4: an import's undo copy written while a rotation is between its Argon2id runs and its
     /// commit would be replaced by the copy the rotation re-sealed before: refused instead.
-    @Test func noRollbackCopyIsWrittenWhileARotationRuns() async throws {
+    @Test(.timeLimit(.minutes(3))) func noRollbackCopyIsWrittenWhileARotationRuns() async throws {
         let directory = try Self.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let session = Self.makeSession(directory: directory)
         try Self.vaultAfterAnImport(session)
 
-        let rotation = Task { try await session.manager.rotateVaultKey(password: V2Fixtures.password) }
-        while !session.manager.isBusy { await Task.yield() }
+        // `Task.immediate` runs the rotation on this actor up to its first suspension, the Argon2id
+        // runs it hands off the main actor, and returns only then: the rotation is provably busy,
+        // and cannot commit until this test suspends. Polling `isBusy` instead could miss the whole
+        // window when the cooperative pool is saturated, and then spun forever.
+        let rotation = Task.immediate { try await session.manager.rotateVaultKey(password: V2Fixtures.password) }
+        #expect(session.manager.isBusy)
         #expect(throws: VaultCryptoError.securityOperationInProgress) { try session.manager.writeRollbackCopy() }
         try await rotation.value
 

@@ -20,7 +20,7 @@ struct VaultLocationTests {
     ) -> AppContainer {
         AppContainer(
             inMemory: true,
-            defaults: UserDefaults(suiteName: "VaultLocationTests-\(suite)")!,
+            defaults: UserDefaults(suiteName: "VaultLocationTests-\(suite)")!.writingFormatOne(),
             keyStore: InMemoryVaultKeyStore(isBiometricHardwareAvailable: false),
             encryptedVaultStore: FileEncryptedVaultStore(baseDirectory: directory),
             locationStore: makeLocationStore(defaultDirectory: directory, suite: suite)

@@ -400,6 +400,8 @@ enum VaultSheet: Identifiable {
     case editWorkspace(UUID)
     case importEncryptedExport
     case export
+    /// File › Export for PassStore 1.x…: the export sheet, writing a backup 1.x can restore.
+    case exportForPassStore1
     case passwordGenerator
     case vaultHealth
     case bulkEdit
@@ -438,6 +440,7 @@ enum VaultSheet: Identifiable {
         case let .editWorkspace(id): "edit-workspace-\(id.uuidString)"
         case .importEncryptedExport: "import-encrypted-export"
         case .export: "export"
+        case .exportForPassStore1: "export-for-passstore-1"
         case .passwordGenerator: "password-generator"
         case .vaultHealth: "vault-health"
         case .bulkEdit: "bulk-edit"

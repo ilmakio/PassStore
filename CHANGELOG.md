@@ -6,6 +6,18 @@ All notable changes to PassStore are documented here.
 
 ### Added
 
+- **A new vault format.** New vaults are created in the PassStore 2 format, and an existing vault
+  is upgraded after a password unlock: automatically when it is in the app's own folder and only
+  this Mac has written it, otherwise when you choose Upgrade (Settings › Data keeps the offer). The
+  format notices an older copy of the vault being put back by a sync service, a restored backup or
+  someone with access to the folder, and asks before using it. Every master password change, and
+  the new Rotate Vault Key… in Settings › General, replaces the vault key, so an old password and
+  an old copy of the folder no longer open the current vault. Data a newer PassStore adds is kept
+  instead of thrown away. The upgrade keeps the old file as `vault.package.pre-v2` until the next
+  password change, or until you delete it in Settings › Data. Details in `SECURITY.md`.
+- **Export for PassStore 1.x…** (File menu) writes a backup that PassStore 1.4 can restore. Key
+  Pair items become Generic Secrets with the same values and the sharing key and contacts are left
+  out; the sheet lists what will be lost before you export.
 - **Share secrets with another PassStore user.** Share with… encrypts the selected items for one
   contact, as a `.pshare` file or as text to paste into a chat or a mail. The encryption is
   post-quantum hybrid (HPKE with X-Wing, which combines ML-KEM-768 and X25519), so a share somebody
@@ -186,15 +198,21 @@ All notable changes to PassStore are documented here.
 
 ### Compatibility
 
+- **Sharing and Key Pair items need an upgraded vault.** PassStore 1.4 and earlier turn Key Pair
+  items into Generic Secrets and delete the sharing key and contacts the next time they save a vault,
+  so a vault still in the PassStore 1 format keeps both switched off, with "Upgrade the vault to use
+  this", until it is upgraded. Restoring a backup into such a vault says first what it converts or
+  leaves out.
+- **Upgraded vaults don't open in PassStore 1.x.** PassStore 1.4 and earlier say "This vault was
+  created by a newer PassStore version" instead. A vault in the app's own folder that only this Mac
+  has written is upgraded at the first password unlock; any other vault is upgraded only if you
+  choose Upgrade, so a Mac still on 1.x that shares the folder keeps working until you do. To move
+  data back to 1.x, use File › Export for PassStore 1.x… and restore the file there.
 - **SSH key choices made with `defaults write` are dropped.** Development builds kept the keys the
   SSH agent offers under the `sshAgent.keys` defaults key, where any program could change them.
   The choices now live in the keychain and are made in Settings › Terminal; the old key is removed
   the first time PassStore starts, and its keys are not offered until chosen again. The password
   fallback setting moved to the keychain too: an old "off" is kept, otherwise it stays on.
-- **PassStore 1.4 and earlier read a Key Pair item as a Generic Secret.** Saving the vault in one of
-  those versions keeps the key but permanently changes the item's type.
-- **PassStore 1.4 and earlier drop the sharing key.** They don't know about it, so their next save of
-  the vault removes your sharing key and contacts. A vault that never used sharing is unaffected.
 
 ## [1.4.0] - 2026-08-22
 

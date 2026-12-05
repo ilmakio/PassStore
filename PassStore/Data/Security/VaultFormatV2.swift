@@ -5,8 +5,8 @@ import Foundation
 ///
 /// The on-disk form of a vault from PassStore 2.0 on. This comment is the specification; the
 /// key schedule is implemented in `VaultFormatV2KeySchedule.swift` and the 1.x stub in
-/// `VaultFormatV2Stub.swift`. The app reads these files (`VaultFormatV2Reader`, read-only
-/// sessions); nothing writes them yet.
+/// `VaultFormatV2Stub.swift`. The app reads these files (`VaultFormatV2Reader`) and writes them
+/// for new and upgraded vaults (`VaultFormatV2Writer`, `VaultMigration.swift`).
 ///
 /// ## Files
 ///

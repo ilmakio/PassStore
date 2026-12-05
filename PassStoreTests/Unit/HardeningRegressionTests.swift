@@ -12,7 +12,7 @@ struct HardeningRegressionTests {
         keyStore: VaultKeyStore = InMemoryVaultKeyStore(isBiometricHardwareAvailable: false),
         vaultStore: EncryptedVaultStore? = nil
     ) -> AppContainer {
-        let defaults = UserDefaults(suiteName: "Hardening-\(label)-\(UUID().uuidString)")!
+        let defaults = UserDefaults(suiteName: "Hardening-\(label)-\(UUID().uuidString)")!.writingFormatOne()
         let container = AppContainer(
             inMemory: true,
             defaults: defaults,

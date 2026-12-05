@@ -112,6 +112,13 @@ struct PassStoreCommands: Commands {
                 Label("Export Backup…", systemImage: "square.and.arrow.up")
             }
             .disabled(isLocked)
+
+            Button {
+                viewModel.activeSheet = .exportForPassStore1
+            } label: {
+                Label("Export for PassStore 1.x…", systemImage: "arrow.uturn.backward.square")
+            }
+            .disabled(isLocked)
         }
     }
 

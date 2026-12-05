@@ -12,6 +12,10 @@ final class VaultViewModel {
     @ObservationIgnored private var pendingExportData: Data?
 
     var exportFileDocument: JSONExportDocument?
+    /// The pending export is "Export for PassStore 1.x": named apart, and not counted as a backup,
+    /// because it leaves out what 1.x cannot hold.
+    private(set) var exportIsForPassStore1 = false
+    var exportDefaultFilename: String { exportIsForPassStore1 ? "PassStore-1.x-Backup" : "PassStore-Backup" }
     var isPresentingExportFileExporter = false
 
     var importExportSelectedFileName: String?
@@ -1703,6 +1707,7 @@ final class VaultViewModel {
         isWorking = false
         pendingExportData = nil
         exportFileDocument = nil
+        exportIsForPassStore1 = false
         isPresentingExportFileExporter = false
         locksAfterBackupExport = false
         isEnteringChangedVaultPassword = false
@@ -4425,7 +4430,7 @@ final class VaultViewModel {
     }
 
     @discardableResult
-    func exportSelectedItems(password: String, confirmation: String) async -> Bool {
+    func exportSelectedItems(password: String, confirmation: String, forPassStore1: Bool = false) async -> Bool {
         guard container.sessionManager.lockState == .unlocked else {
             alertMessage = TransferError.missingPassword.localizedDescription
             return false
@@ -4461,7 +4466,7 @@ final class VaultViewModel {
                 return false
             }
             let backup = ExportedBackupPayload(
-                vault: container.memoryStore.makeSnapshot(),
+                vault: forPassStore1 ? passStore1Snapshot() : container.memoryStore.makeSnapshot(),
                 settings: container.settings.makeSettingsSnapshot()
             )
             let data = try container.exportService.finishFullBackupSynchronously(
@@ -4469,6 +4474,7 @@ final class VaultViewModel {
                 material: material
             )
             pendingExportData = data
+            exportIsForPassStore1 = forPassStore1
             return true
         } catch {
             guard isTransientOperationCurrent(operation),
@@ -4499,8 +4505,9 @@ final class VaultViewModel {
         locksAfterBackupExport = false
         switch result {
         case .success:
-            // The file is on disk: the only moment a backup has actually been made.
-            backup.recordSuccessfulExport()
+            // The file is on disk: the only moment a backup has actually been made. One for
+            // PassStore 1.x leaves data out, so it is not that backup.
+            if !exportIsForPassStore1 { backup.recordSuccessfulExport() }
             if locksNow { container.sessionManager.lock() }
         case let .failure(error):
             let ns = error as NSError
@@ -5311,7 +5318,12 @@ final class VaultViewModel {
     /// leaves the built-in Key Pair template too, which a Generic Secret cannot use; a custom
     /// template it uses is converted with it (`admittedTemplate`).
     private func admittedItem(_ item: SecretItemSnapshot) -> SecretItemSnapshot {
-        guard restoreConvertsKeyPairs, Self.isKeyPairType(item.typeRawValue) else { return item }
+        restoreConvertsKeyPairs ? genericSecretItem(item) : item
+    }
+
+    /// `item` as a Generic Secret if it is a Key Pair item, otherwise unchanged.
+    private func genericSecretItem(_ item: SecretItemSnapshot) -> SecretItemSnapshot {
+        guard Self.isKeyPairType(item.typeRawValue) else { return item }
         let builtInKeyPairTemplates = Set(container.memoryStore.allTemplates
             .filter { $0.isBuiltIn && $0.itemType.requiredFormatFeature == .keyPairs }
             .map(\.id))
@@ -5321,7 +5333,11 @@ final class VaultViewModel {
     }
 
     private func admittedTemplate(_ template: TemplateSnapshot) -> TemplateSnapshot {
-        guard restoreConvertsKeyPairs, Self.isKeyPairType(template.itemTypeRawValue) else { return template }
+        restoreConvertsKeyPairs ? genericSecretTemplate(template) : template
+    }
+
+    private func genericSecretTemplate(_ template: TemplateSnapshot) -> TemplateSnapshot {
+        guard Self.isKeyPairType(template.itemTypeRawValue) else { return template }
         return Self.copyTemplate(
             template,
             id: template.id,
@@ -5357,6 +5373,30 @@ final class VaultViewModel {
             adjustment.leftOutContacts = sharing.contacts.count
         }
         return adjustment
+    }
+
+    // MARK: Exporting for PassStore 1.x
+
+    /// The vault as PassStore 1.x restores it from a backup (design §7.4, "Downgrade"): Key Pair
+    /// items and templates as Generic Secrets with the same fields and values, and no sharing key
+    /// or contacts. Members only a newer version knows stay in the file; 1.x ignores them.
+    func passStore1Snapshot() -> VaultSnapshot {
+        var snapshot = container.memoryStore.makeSnapshot()
+        snapshot.items = snapshot.items.map(genericSecretItem)
+        snapshot.customTemplates = snapshot.customTemplates.map(genericSecretTemplate)
+        snapshot.sharing = nil
+        return snapshot
+    }
+
+    /// What `passStore1Snapshot()` changes or leaves out, for the export sheet to say first.
+    var passStore1ExportLoss: PassStore1ExportLoss {
+        let snapshot = container.memoryStore.makeSnapshot()
+        return PassStore1ExportLoss(
+            keyPairItems: snapshot.items.filter { Self.isKeyPairType($0.typeRawValue) }.count,
+            keyPairTemplates: snapshot.customTemplates.filter { Self.isKeyPairType($0.itemTypeRawValue) }.count,
+            hasSharingKey: snapshot.sharing?.identity != nil,
+            contacts: snapshot.sharing?.contacts.count ?? 0
+        )
     }
 
     /// The type a legacy JSON export names by its title ("Key Pair").

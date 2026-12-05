@@ -41,6 +41,7 @@ struct VaultSessionCrashTests {
         let suite = suites.name(role)
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
+        _ = defaults.writingFormatOne()
         let locationSuite = suites.name(role + "-location")
         let locationDefaults = UserDefaults(suiteName: locationSuite)!
         locationDefaults.removePersistentDomain(forName: locationSuite)
