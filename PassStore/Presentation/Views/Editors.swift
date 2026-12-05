@@ -4016,6 +4016,8 @@ private struct TemplateSettingsPane: View {
 struct ExportSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var viewModel: VaultViewModel
+    /// "Export for PassStore 1.x…": a backup 1.x can restore, with what it loses said first.
+    var forPassStore1 = false
 
     @State private var password = ""
     @State private var confirmation = ""
@@ -4034,9 +4036,11 @@ struct ExportSheet: View {
 
     var body: some View {
         VaultSheetScaffold(
-            title: "Export Backup",
-            subtitle: "An encrypted copy of your whole vault, as a .pstore file.",
-            systemImage: "arrow.up.doc"
+            title: forPassStore1 ? "Export for PassStore 1.x" : "Export Backup",
+            subtitle: forPassStore1
+                ? "An encrypted backup that PassStore 1.x can restore, as a .pstore file."
+                : "An encrypted copy of your whole vault, as a .pstore file.",
+            systemImage: forPassStore1 ? "arrow.uturn.backward.square" : "arrow.up.doc"
         ) {
             Button("Cancel") {
                 viewModel.cancelPendingCryptoOperation()
@@ -4058,6 +4062,10 @@ struct ExportSheet: View {
                 .disabled(!canExport)
                 .accessibilityIdentifier("export-confirm")
         } content: {
+            if forPassStore1 {
+                PassStore1ExportLossSection(loss: viewModel.passStore1ExportLoss)
+            }
+
             VaultSection("Backup password", systemImage: "key.horizontal") {
                 VaultField("Password") {
                     SecureField("", text: $password, prompt: Text("Choose a strong password"))
@@ -4085,7 +4093,7 @@ struct ExportSheet: View {
                 VaultNote(text: "There is no recovery if you forget it. Store the file somewhere you trust.", tone: .warning)
             }
         }
-        .frame(width: 460, height: 520)
+        .frame(width: 460, height: forPassStore1 ? 680 : 520)
         .onAppear { isPasswordFocused = true }
         .onDisappear {
             if viewModel.isWorking {
@@ -4096,8 +4104,24 @@ struct ExportSheet: View {
 
     private func export() {
         Task {
-            if await viewModel.exportSelectedItems(password: password, confirmation: confirmation) {
-                dismiss()
+            let exported = await viewModel.exportSelectedItems(
+                password: password,
+                confirmation: confirmation,
+                forPassStore1: forPassStore1
+            )
+            if exported { dismiss() }
+        }
+    }
+}
+
+/// What a backup for PassStore 1.x changes or leaves out, shown before the password is asked.
+private struct PassStore1ExportLossSection: View {
+    let loss: PassStore1ExportLoss
+
+    var body: some View {
+        VaultSection("What PassStore 1.x leaves out", systemImage: "exclamationmark.triangle") {
+            ForEach(loss.notice, id: \.self) { sentence in
+                VaultNote(text: sentence, tone: .warning)
             }
         }
     }

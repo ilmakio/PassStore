@@ -38,7 +38,7 @@ struct VaultFormatV2ReaderTests {
     }
 
     private static func defaults() -> UserDefaults {
-        UserDefaults(suiteName: "VaultFormatV2ReaderTests-\(UUID().uuidString)")!
+        UserDefaults(suiteName: "VaultFormatV2ReaderTests-\(UUID().uuidString)")!.writingFormatOne()
     }
 
     /// A snapshot with one item, as a format 1 session would hold it.

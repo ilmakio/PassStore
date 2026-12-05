@@ -38,7 +38,7 @@ struct MasterPasswordRotationTests {
         let defaultDirectory = directory ?? temporaryDirectory()
         return AppContainer(
             inMemory: true,
-            defaults: UserDefaults(suiteName: "MasterPasswordRotationTests-\(suite)")!,
+            defaults: UserDefaults(suiteName: "MasterPasswordRotationTests-\(suite)")!.writingFormatOne(),
             keyStore: InMemoryVaultKeyStore(isBiometricHardwareAvailable: false),
             encryptedVaultStore: store,
             locationStore: VaultLocationStore(

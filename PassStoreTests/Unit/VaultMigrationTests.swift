@@ -497,7 +497,7 @@ struct VaultMigrationTests {
     }
 
     /// N2: a save of this session while Argon2id runs is not a change elsewhere, and is not lost.
-    @Test func aSaveDuringTheUpgradeStopsItWithoutAConflict() async throws {
+    @Test(.timeLimit(.minutes(3))) func aSaveDuringTheUpgradeStopsItWithoutAConflict() async throws {
         let suites = F.Suites()
         defer { suites.removeAll() }
         let fileSystem = SimulatedVaultFileSystem(try F.formatV1Vault(in: suites, install: F.otherMac))
@@ -505,9 +505,11 @@ struct VaultMigrationTests {
         #expect(app.manager.unlockWithPasswordSynchronously(F.password))
         #expect(app.manager.formatUpgradeOffer == .askOnce)
 
-        let upgrade = Task { try await app.manager.upgradeVaultFormat(password: F.password) }
         // The upgrade suspends at Argon2id with the session busy; the owner saves meanwhile.
-        while !app.manager.isBusy { await Task.yield() }
+        // `Task.immediate` returns only once the upgrade has reached that suspension, and it cannot
+        // go on until this test suspends, so the save lands inside the window every time.
+        let upgrade = Task.immediate { try await app.manager.upgradeVaultFormat(password: F.password) }
+        #expect(app.manager.isBusy)
         try F.save("Saved meanwhile", in: app)
         await #expect(throws: VaultCryptoError.vaultChangedDuringUpgrade) { try await upgrade.value }
 

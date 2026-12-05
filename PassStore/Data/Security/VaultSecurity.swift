@@ -126,12 +126,13 @@ final class AppSettingsStore {
         didSet { defaults.set(sshAgentEnabled, forKey: Keys.sshAgentEnabled) }
     }
 
-    /// Labs, for development until vault format 2 is complete (design §11, PR 9 turns it on):
-    /// create new vaults in format 2 and save format 2 vaults. With it off, a format 2 vault
-    /// opens read-only. There is no switch in Settings: `defaults write` the key `vaultFormatV2Key`
-    /// names. Read whenever a vault is created or unlocked, and kept out of `resetToDefaults`,
-    /// so erasing the vault does not turn it off.
-    var writesVaultFormatV2: Bool { defaults.bool(forKey: Self.vaultFormatV2Key) }
+    /// Create new vaults in format 2, save format 2 vaults and upgrade format 1 vaults (design
+    /// §7.1). On unless the key `vaultFormatV2Key` names is set to false, which is left as a
+    /// support switch with no place in Settings: with it off, new vaults are format 1, format 1
+    /// vaults are not upgraded and a format 2 vault opens read-only. Read whenever a vault is
+    /// created or unlocked, and kept out of `resetToDefaults`, so erasing the vault does not
+    /// change it.
+    var writesVaultFormatV2: Bool { defaults.object(forKey: Self.vaultFormatV2Key) as? Bool ?? true }
     nonisolated static let vaultFormatV2Key = "labs.vaultFormatV2"
 
     /// Runs at the end of `resetToDefaults` (Erase Vault): what the owner confirmed for

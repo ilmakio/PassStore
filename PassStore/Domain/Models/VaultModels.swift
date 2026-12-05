@@ -713,9 +713,44 @@ struct ImportFormatAdjustment: Equatable {
         }
     }
 
-    private static func joined(_ parts: [String]) -> String {
+    fileprivate static func joined(_ parts: [String]) -> String {
         guard parts.count > 1 else { return parts.first ?? "" }
         return parts.dropLast().joined(separator: ", ") + " and " + (parts.last ?? "")
+    }
+}
+
+/// What "Export for PassStore 1.x…" changes or leaves out (vault format v2, design §7.4,
+/// "Downgrade"). PassStore 1.x restores the same `.pstore` backup, but has no Key Pair type and no
+/// sharing, so the export converts or drops them, and the sheet says so before anything is written.
+struct PassStore1ExportLoss: Equatable {
+    var keyPairItems = 0
+    var keyPairTemplates = 0
+    var hasSharingKey = false
+    var contacts = 0
+
+    /// The sentences the sheet shows: what this vault loses, then what any vault loses.
+    var notice: [String] {
+        var converted: [String] = []
+        if keyPairItems > 0 {
+            converted.append(keyPairItems == 1 ? "1 Key Pair item" : "\(keyPairItems) Key Pair items")
+        }
+        if keyPairTemplates > 0 {
+            converted.append(keyPairTemplates == 1 ? "1 Key Pair template" : "\(keyPairTemplates) Key Pair templates")
+        }
+        var sentences: [String] = []
+        if !converted.isEmpty {
+            sentences.append(ImportFormatAdjustment.joined(converted)
+                + " become Generic Secrets, with the same fields and values.")
+        }
+        let contactsText = contacts == 1 ? "1 contact" : "\(contacts) contacts"
+        switch (hasSharingKey, contacts > 0) {
+        case (true, true): sentences.append("Your sharing key and \(contactsText) are left out.")
+        case (true, false): sentences.append("Your sharing key is left out.")
+        case (false, true): sentences.append("Your \(contactsText) \(contacts == 1 ? "is" : "are") left out.")
+        case (false, false): break
+        }
+        sentences.append("PassStore 1.x ignores anything else that only newer versions know about. It cannot open this vault itself: restore the file there with File › Restore Backup….")
+        return sentences
     }
 }
 
