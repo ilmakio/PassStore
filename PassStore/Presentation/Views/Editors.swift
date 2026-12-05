@@ -2286,6 +2286,8 @@ private struct DataSettingsPane: View {
                     }
                 }
 
+                VaultFormatSettingsSection(sessionManager: viewModel.container.sessionManager)
+
                 VaultSection("Linked files", systemImage: "link") {
                     Toggle("Check linked files when PassStore comes to the front", isOn: $settings.checksLinkedFilesOnFocus)
                         .toggleStyle(.checkbox)

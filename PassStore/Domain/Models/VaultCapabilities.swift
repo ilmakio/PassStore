@@ -70,10 +70,13 @@ nonisolated struct VaultCapabilities: Equatable, Sendable {
     /// Nil while the vault is locked.
     let format: VaultFileFormat?
     let access: VaultSessionAccess
+    /// A format 1 vault can be upgraded from Settings › Data right now, so the notices say where.
+    let canUpgradeFormat: Bool
 
-    init(format: VaultFileFormat?, access: VaultSessionAccess) {
+    init(format: VaultFileFormat?, access: VaultSessionAccess, canUpgradeFormat: Bool = false) {
         self.format = format
         self.access = access
+        self.canUpgradeFormat = canUpgradeFormat
     }
 
     /// No restriction at all. For code that runs without a session, such as a repository a test
@@ -102,14 +105,14 @@ nonisolated struct VaultCapabilities: Equatable, Sendable {
 
     /// Throws the explanation when `feature` cannot be used.
     func require(_ feature: VaultFormatFeature) throws {
-        if let error = VaultFeatureUnavailableError(feature: feature, availability: availability(of: feature)) {
+        if let error = unavailableNotice(for: feature) {
             throw error
         }
     }
 
     /// Why `feature` cannot be used, ready to show; nil when it can.
     func unavailableNotice(for feature: VaultFormatFeature) -> VaultFeatureUnavailableError? {
-        VaultFeatureUnavailableError(feature: feature, availability: availability(of: feature))
+        VaultFeatureUnavailableError(feature: feature, availability: availability(of: feature), canUpgrade: canUpgradeFormat)
     }
 }
 
@@ -117,16 +120,19 @@ nonisolated struct VaultCapabilities: Equatable, Sendable {
 nonisolated struct VaultFeatureUnavailableError: LocalizedError, Equatable, Sendable {
     let feature: VaultFormatFeature
     let availability: VaultFeatureAvailability
+    /// The upgrade is offered in Settings › Data, so the reason points there.
+    let canUpgrade: Bool
 
     /// Nil when the feature is available: there is nothing to explain.
-    init?(feature: VaultFormatFeature, availability: VaultFeatureAvailability) {
+    init?(feature: VaultFormatFeature, availability: VaultFeatureAvailability, canUpgrade: Bool = false) {
         guard availability != .available else { return nil }
         self.feature = feature
         self.availability = availability
+        self.canUpgrade = canUpgrade && availability == .needsFormatUpgrade
     }
 
-    /// Short enough for an alert title or a note's first line. It describes the state; it does not
-    /// ask for an upgrade, because there is no way to upgrade yet (vault format v2 PR 8).
+    /// Short enough for an alert title or a note's first line. It describes the state; the reason
+    /// says where to upgrade when this build can.
     var title: String {
         switch availability {
         case .needsFormatUpgrade: "\(feature.title) \(feature.titleNeeds) the New Vault Format"
@@ -140,7 +146,7 @@ nonisolated struct VaultFeatureUnavailableError: LocalizedError, Equatable, Send
         case .needsFormatUpgrade:
             reason + " Until then PassStore 1.x can still open it, and would \(feature.olderVersionLoss) the next time it saved."
         case let .readOnly(featureName, minimumAppVersion):
-            "This vault uses \(featureName) from PassStore \(minimumAppVersion). You can view it; update PassStore to make changes."
+            VaultSessionAccess.readOnlyExplanation(featureName: featureName, minimumAppVersion: minimumAppVersion)
         case .locked, .available:
             "Unlock the vault first."
         }
@@ -152,6 +158,7 @@ nonisolated struct VaultFeatureUnavailableError: LocalizedError, Equatable, Send
         switch availability {
         case .needsFormatUpgrade:
             "\(feature.title) \(feature.titleIs) available once this vault is upgraded to the PassStore 2 format."
+                + (canUpgrade ? " Upgrade it in Settings › Data." : "")
         case .readOnly, .locked, .available:
             errorDescription ?? title
         }

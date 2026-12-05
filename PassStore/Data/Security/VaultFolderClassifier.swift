@@ -25,6 +25,14 @@ nonisolated enum VaultArtifacts {
     /// `vault.package.1x-<UTC yyyyMMdd-HHmmss>`: a format 1 package written by PassStore 1.x after
     /// the upgrade, moved aside. Never deleted automatically.
     static let setAsidePrefix = "vault.package.1x-"
+    /// The infix of every set-aside name: `<format 1 name>.1x-<UTC yyyyMMdd-HHmmss>`. Besides the
+    /// package, 1.x can leave a mirror (1.1.1 creates a new vault there once the upgrade removed
+    /// the old mirror) or a rollback copy; those are set aside under their own names the same way.
+    static let setAsideInfix = ".1x-"
+    /// The format 1 names a set-aside copy can carry, longest first so a prefix test is unambiguous.
+    static let setAsideBaseNames: [String] = [
+        rollbackMirrorMetadata, rollbackMirrorEnvelope, rollbackPackage, package, mirrorMetadata, mirrorEnvelope,
+    ]
 
     /// Every fixed name, in copy order: the files that make up a vault first.
     static let fixedNames: [String] = [
@@ -40,10 +48,10 @@ nonisolated enum VaultArtifacts {
         preV2Copy
     ]
 
-    /// `vault.package.1x-yyyyMMdd-HHmmss`, exactly.
+    /// `<format 1 name>.1x-yyyyMMdd-HHmmss`, exactly (`vault.package.1x-…`, `vault.meta.1x-…`, …).
     static func isSetAsideCopy(_ name: String) -> Bool {
-        guard name.hasPrefix(setAsidePrefix) else { return false }
-        let stamp = Array(name.utf8.dropFirst(setAsidePrefix.utf8.count))
+        guard let base = setAsideBaseNames.first(where: { name.hasPrefix($0 + setAsideInfix) }) else { return false }
+        let stamp = Array(name.utf8.dropFirst(base.utf8.count + setAsideInfix.utf8.count))
         guard stamp.count == 15, stamp[8] == UInt8(ascii: "-") else { return false }
         return stamp.enumerated().allSatisfy { index, byte in
             index == 8 || (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte)
@@ -59,12 +67,25 @@ nonisolated enum VaultArtifacts {
     /// rollback copy or the staged one): `.<name>.<UUID>.tmp`. The only temporary files a format
     /// 2 session removes by itself.
     static func isFormatV2TemporaryFile(_ name: String) -> Bool {
-        guard name.hasPrefix("."), name.hasSuffix(".tmp") else { return false }
+        temporaryFileBase(name).map { [formatV2, formatV2Rollback, formatV2RollbackPending].contains($0) } ?? false
+    }
+
+    /// The same for a write of a format 1 file (`.vault.package.<UUID>.tmp`, …) or of the pre-v2
+    /// copy: what an upgraded vault's session removes once old.
+    static func isFormatV1TemporaryFile(_ name: String) -> Bool {
+        temporaryFileBase(name).map {
+            [package, mirrorMetadata, mirrorEnvelope, rollbackPackage, rollbackMirrorMetadata, rollbackMirrorEnvelope, preV2Copy].contains($0)
+        } ?? false
+    }
+
+    /// `<name>` of `.<name>.<UUID>.tmp`, or nil for any other name.
+    private static func temporaryFileBase(_ name: String) -> String? {
+        guard name.hasPrefix("."), name.hasSuffix(".tmp") else { return nil }
         let inner = name.dropFirst().dropLast(4)
         guard let dot = inner.lastIndex(of: "."), UUID(uuidString: String(inner[inner.index(after: dot)...])) != nil else {
-            return false
+            return nil
         }
-        return [formatV2, formatV2Rollback, formatV2RollbackPending].contains(String(inner[..<dot]))
+        return String(inner[..<dot])
     }
 
     /// A vault file of either format, not counting temporary files.
@@ -132,6 +153,40 @@ protocol FormatV2VaultSource: AnyObject {
     /// an interrupted rotation or write left behind (§4 recovery, R7). Needs no key, so it can
     /// run again after any crash with the same result. Best effort.
     func tidyFormatV2Folder(openedWith header: VaultFormatV2.Header)
+
+    // The upgrade from format 1 (design §7, `VaultMigration.swift`).
+
+    /// True while the vault is in the app's own folder rather than one the owner chose (§7.1).
+    var isInManagedFolder: Bool { get }
+    /// `vault.package` exactly as it is on disk, or nil when there is none.
+    func readFormatV1PackageBytes() throws -> Data?
+    /// M1: `vault.package.pre-v2`, replaced if a failed upgrade left one.
+    func writePreV2Copy(_ bytes: Data) throws
+    /// True when `vault.package.pre-v2` is in the folder.
+    func hasPreV2Copy() -> Bool
+    /// Removes `vault.package.pre-v2` (Settings, or once it opens with a retired password).
+    func removePreV2Copy() throws
+    /// P4: moves `vault.package` to `vault.package.1x-<stamp>`, provided it still holds
+    /// `expected` (a format 1 package or something unrecognisable, never the stub). Exclusive:
+    /// a set-aside copy is never written over.
+    func setAsideFormatV1Package(expected: VaultFolderPackageState, at date: Date) throws -> VaultSetAsidePackage
+    /// M5, at every read-write open of a format 2 vault whose `vault.package` is its stub: the
+    /// 1.1.1 mirror and the format 1 rollback copy. Each is removed only when it holds nothing
+    /// that is not kept elsewhere: the vault the upgrade was based on (B₁, the pre-v2 copy checked
+    /// against `header.migratedFrom`) or a package set aside in this open (`alsoKept`). Anything
+    /// else PassStore 1.x wrote since (a vault 1.1.1 created once the mirror was gone, a rollback
+    /// copy 1.4 took) is set aside as `<name>.1x-<stamp>` and returned (P4). Files that do not
+    /// decode open nowhere and are removed. Also old format 1 temporary files (`.vault.package.*`
+    /// interrupted writes). Removals wait for a successful folder flush. Best effort, idempotent.
+    func settleFormatV1Leftovers(
+        openedWith header: VaultFormatV2.Header,
+        alsoKept: [VaultSetAsidePackage],
+        at date: Date
+    ) -> [VaultSetAsidePackage]
+    /// True when `vault.v2.rollback.pending` is a staged copy under `header`'s key. The name is
+    /// shared by every Mac that upgrades or rotates the vault: one staged under another key is
+    /// another Mac's, and neither promoted nor removed as this session's.
+    func pendingFormatV2RollbackIsUnder(_ header: VaultFormatV2.Header) -> Bool
 }
 
 nonisolated struct VaultFolderInspection: Sendable {

@@ -1051,7 +1051,7 @@ nonisolated struct VaultMetadata: Codable, Sendable {
     }
 }
 
-nonisolated struct VaultEnvelope: Codable, Sendable {
+nonisolated struct VaultEnvelope: Codable, Equatable, Sendable {
     let version: Int
     let nonce: String
     let ciphertext: String
@@ -1865,4 +1865,25 @@ nonisolated enum VaultSessionAccess: Equatable, Sendable {
     case readWrite
     /// `featureName` and `minimumAppVersion` come from the feature that forbids writing.
     case readOnly(featureName: String, minimumAppVersion: String)
+
+    /// A format 2 vault opened while this build does not write format 2 (`labs.vaultFormatV2`
+    /// off). No feature in a header can look like it: feature names have no spaces.
+    static let formatV2WritingOff = VaultSessionAccess.readOnly(featureName: "vault format 2", minimumAppVersion: "2.0")
+
+    /// A format 1 copy of a vault this Mac has already opened in format 2 (design §5.2): an older
+    /// copy put back, viewed until the owner chooses to use it.
+    static let olderFormatCopy = VaultSessionAccess.readOnly(featureName: "older format copy", minimumAppVersion: "2.0")
+
+    /// What a read-only session says about itself. "Update PassStore" is right for a feature from
+    /// a newer version, and wrong for a 2.0 build that only has writing format 2 switched off.
+    static func readOnlyExplanation(featureName: String, minimumAppVersion: String) -> String {
+        let access = readOnly(featureName: featureName, minimumAppVersion: minimumAppVersion)
+        if access == formatV2WritingOff {
+            return "This vault is in the PassStore 2 format, which this build of PassStore can open but not save yet. You can view it; changes cannot be saved."
+        }
+        if access == olderFormatCopy {
+            return "This is an older copy of a vault this Mac has already opened in the PassStore 2 format. You can view it; changes are saved only once you choose to use this version."
+        }
+        return "This vault uses \(featureName) from PassStore \(minimumAppVersion). You can view it; update PassStore to make changes."
+    }
 }
