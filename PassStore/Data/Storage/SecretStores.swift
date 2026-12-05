@@ -28,10 +28,10 @@ extension Error {
     /// The build cannot use the Keychain at all (an unsigned or ad-hoc build lacks the
     /// entitlement), so nothing can be stored, read or removed there, and retrying won't help.
     var isMissingKeychainEntitlement: Bool {
-        if case let VaultKeyStoreError.unexpectedStatus(status) = self {
-            return status == errSecMissingEntitlement
+        guard let error = self as? VaultKeyStoreError, case let .unexpectedStatus(status) = error else {
+            return false
         }
-        return false
+        return status == errSecMissingEntitlement
     }
 }
 
