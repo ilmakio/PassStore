@@ -1,5 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
-<dict/>
+<dict>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.apple.security.temporary-exception.files.home-relative-path.read-write</key>
+	<array>
+		<string>/.passstore/</string>
+	</array>
+	<key>com.apple.security.temporary-exception.sbpl</key>
+	<array>
+		<string>(allow network-bind (local unix-socket (subpath (string-append (param "_HOME") "/.passstore"))))</string>
+		<string>(allow network-outbound (remote unix-socket (subpath (string-append (param "_HOME") "/.passstore"))))</string>
+		<string>(allow file-read* (require-all (subpath (string-append (param "_HOME") "/Applications")) (regex #"\.app/Contents/Info\.plist$")))</string>
+	</array>
+</dict>
 </plist>

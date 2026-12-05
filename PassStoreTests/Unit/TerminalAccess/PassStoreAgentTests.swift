@@ -1,3 +1,4 @@
+import CoreServices
 import Darwin
 import Foundation
 import PassStoreAgentCore
@@ -851,11 +852,52 @@ struct PassStoreAgentBundleTests {
         #expect(NSDictionary(dictionary: direct).isEqual(to: appStore))
     }
 
-    /// The agent runs unsandboxed with no entitlements at all; its hardened runtime is a build
-    /// setting, checked on signed builds by `scripts/xcode/verify-embedded-helpers.sh`.
-    @Test func theAgentHasNoEntitlements() throws {
+    /// The agent is sandboxed: macOS refuses `SMAppService.agent(...).register()` for a sandboxed
+    /// app whose agent is not ("SMAppService target executable must be sandboxed because the app
+    /// is sandboxed"). It gets exactly the SSH socket's folder, binding and connecting sockets
+    /// there, and reading an app's Info.plist in ~/Applications (its own app's build). Nothing
+    /// else: no network, no other file. `scripts/xcode/verify-embedded-helpers.sh` checks the
+    /// signed agent against this file; its hardened runtime is a build setting.
+    @Test func theAgentIsSandboxedWithOnlyItsOwnExceptions() throws {
         let entitlements = try Self.plist(at: Self.repository.appendingPathComponent("PassStoreAgent/PassStoreAgent.entitlements"))
-        #expect(entitlements.isEmpty)
+        let folder = "com.apple.security.temporary-exception.files.home-relative-path.read-write"
+        let rules = "com.apple.security.temporary-exception.sbpl"
+        #expect(Set(entitlements.keys) == ["com.apple.security.app-sandbox", folder, rules])
+        #expect(entitlements["com.apple.security.app-sandbox"] as? Bool == true)
+        #expect(entitlements[folder] as? [String] == ["/" + PassStoreAgentNames.socketDirectoryName + "/"])
+        let socketFolder = #"(string-append (param "_HOME") "/.passstore")"#
+        #expect(entitlements[rules] as? [String] == [
+            #"(allow network-bind (local unix-socket (subpath \#(socketFolder))))"#,
+            #"(allow network-outbound (remote unix-socket (subpath \#(socketFolder))))"#,
+            #"(allow file-read* (require-all (subpath (string-append (param "_HOME") "/Applications")) (regex #"\.app/Contents/Info\.plist$")))"#,
+        ])
+    }
+
+    /// The agent target is built with the App Sandbox on, so Xcode's own entitlement processing
+    /// agrees with the file.
+    @Test func theAgentTargetEnablesTheSandbox() throws {
+        let project = try String(contentsOf: Self.repository.appendingPathComponent("PassStore.xcodeproj/project.pbxproj"), encoding: .utf8)
+        let blocks = project.components(separatedBy: "isa = XCBuildConfiguration;")
+            .filter { $0.contains("CODE_SIGN_ENTITLEMENTS = PassStoreAgent/PassStoreAgent.entitlements;") }
+        #expect(blocks.count == 2)
+        for block in blocks {
+            #expect(block.contains("ENABLE_APP_SANDBOX = YES;"))
+        }
+    }
+
+    /// PassStore Agent marks its launches in the opening Apple event: LaunchServices drops the
+    /// arguments of a sandboxed caller.
+    @Test func aBackgroundRequestEventSuppressesTheWindow() {
+        let launch = BackgroundLaunch(arguments: ["/Applications/PassStore.app/Contents/MacOS/PassStore"])
+        #expect(!launch.isRequested)
+        launch.noteOpenEvent(NSAppleEventDescriptor(
+            eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEOpenApplication), targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID)
+        ))
+        #expect(!launch.isRequested)
+        launch.noteOpenEvent(BackgroundRequestEvent.make())
+        #expect(launch.isRequested)
+        #expect(BackgroundLaunch(arguments: ["/Applications/PassStore.app/Contents/MacOS/PassStore", "--background-request"]).isRequested)
     }
 
     @Test func aBackgroundRequestIsRecognisedOnlyAsAnArgument() {

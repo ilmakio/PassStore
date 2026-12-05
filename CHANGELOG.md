@@ -59,8 +59,8 @@ All notable changes to PassStore are documented here.
     signature asks by default; a key can instead allow ten minutes in the same terminal. Private
     keys never leave PassStore, and forwarded connections get no keys.
   - **PassStore Agent** is a small background helper inside the app that lets the command and
-    `ssh` reach the sandboxed app. It holds no secret and never sees a request or a value of the
-    command. It is registered as a background item only while one of the two features is on, and
+    `ssh` reach the sandboxed app. It is sandboxed itself, with access only to `~/.passstore`.
+    It holds no secret and never sees a request or a value of the command. It is registered as a background item only while one of the two features is on, and
     removed when both are off.
   - **The Terminal settings tab** turns each feature on after a confirmation, shows the
     background item's state, gives the install command and the SSH configuration lines, and

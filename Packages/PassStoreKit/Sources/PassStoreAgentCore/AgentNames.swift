@@ -19,7 +19,9 @@ public enum PassStoreAgentNames {
     public static let appService = label + ".app"
     /// The tool asks for the app's endpoint here. Peers must be the `passstore` tool.
     public static let toolService = label + ".cli"
-    /// The launch argument with which the agent opens the app: no window, no activation.
+    /// The launch argument that opens the app without its window, for a launch from the command
+    /// line. PassStore Agent is sandboxed, and LaunchServices drops the arguments of a sandboxed
+    /// caller: the agent marks its launches with `BackgroundRequestEvent` instead.
     public static let backgroundRequestArgument = "--background-request"
     /// The argument the SSH job's plist starts the agent with: serve the SSH socket, and never
     /// exit while idle.

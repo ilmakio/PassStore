@@ -146,8 +146,10 @@ cannot host a Mach service itself, and the owner of the SSH agent socket.
   is being opened for an SSH client, `passstore status` or `scan --staged` (`launch: false`)
   still get `notRunning`, and if SSH clients fill the room a tool is told `busy`.
 - **App not running.** The agent opens the app it lives in (found from its own path at start,
-  never from a message) in the background with `--background-request`, once for all the tools
-  waiting together, and gives up after 10 s. A launch older than 10 s no longer counts: the
+  never from a message) in the background, once for all the tools waiting together, and gives
+  up after 10 s. The agent is sandboxed and LaunchServices drops a sandboxed caller's launch
+  arguments, so the request is marked in the opening Apple event (`BackgroundRequestEvent`);
+  `--background-request` still works from the command line. A launch older than 10 s no longer counts: the
   next request opens the app again.
 - **`run` binds the approval to a file, not a guarantee.** The program's `stat`, `#!` check and
   cdhash come from one open descriptor (cdhash through `/dev/fd/N`), and the path must still

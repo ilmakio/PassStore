@@ -25,12 +25,23 @@
 #   Signed builds (ad-hoc included), additionally:
 #     - each helper's signature is valid, with its expected identifier (the peer requirements
 #       name it) and the hardened runtime;
-#     - its entitlements are empty, except com.apple.security.get-task-allow, which Xcode adds
-#       to every development build and archive and export removes. Any other key fails (a
-#       whitelist, not a list of forbidden keys): Xcode or a --deep re-sign can copy
-#       PassStore.entitlements onto nested code (seen with Sparkle's XPC services). A sandboxed
-#       agent cannot open the app or own ~/.passstore/agent.sock; a sandboxed tool would run
-#       every `passstore run` command inside PassStore's sandbox.
+#     - its entitlements are exactly the allowed ones (a whitelist, not a list of forbidden
+#       keys), plus com.apple.security.get-task-allow, which Xcode adds to every development
+#       build and archive and export removes. Any other key, or another value, fails: Xcode or a
+#       --deep re-sign can copy PassStore.entitlements onto nested code (seen with Sparkle's XPC
+#       services).
+#         passstore       none. A sandboxed tool would run every `passstore run` command
+#                         inside a sandbox.
+#         PassStoreAgent  the App Sandbox: macOS refuses to register a LaunchAgent of a
+#                         sandboxed app unless the agent is sandboxed too. Exactly
+#                         com.apple.security.app-sandbox = true;
+#                         ...temporary-exception.files.home-relative-path.read-write =
+#                         ["/.passstore/"] (the SSH socket's folder); and
+#                         ...temporary-exception.sbpl with exactly the rules in
+#                         PassStoreAgent/PassStoreAgent.entitlements: bind and connect Unix
+#                         sockets under ~/.passstore (the file exception does not cover them),
+#                         and read the Info.plist of an app in ~/Applications (the agent reads
+#                         its own app's build; /Applications is readable anyway).
 #   Unsigned builds (CODE_SIGNING_ALLOWED=NO, as in CI) skip the signature checks and say so.
 #
 # App Store variant (build setting PASSSTORE_APP_STORE=YES, R7): the opposite. Every helper (the
@@ -46,7 +57,7 @@
 #     - every helper and the app are signed with a Developer ID Application certificate, by the
 #       same team, with a secure timestamp;
 #     - the app has the hardened runtime and no get-task-allow;
-#     - no helper carries any entitlement at all (not even get-task-allow);
+#     - the helpers carry exactly the entitlements above (not even get-task-allow);
 #     - the app's entitlements carry the mach-lookup exception for <bundle id>.agent.app.
 #   verify-embedded-helpers.sh --exported-app-store /path/to/PassStore.app
 #     The App Store variant's checks above, on an exported app.
@@ -65,6 +76,13 @@ SSH_AGENT_PLIST_RELATIVE="Contents/Library/LaunchAgents/${SSH_AGENT_LABEL}.plist
 EXPECTED_PLIST_KEYS="AssociatedBundleIdentifiers BundleProgram Label LimitLoadToSessionType MachServices ProcessType"
 EXPECTED_SSH_PLIST_KEYS="AssociatedBundleIdentifiers BundleProgram KeepAlive Label LimitLoadToSessionType MachServices ProcessType ProgramArguments RunAtLoad"
 EXPECTED_MACH_SERVICES="${AGENT_LABEL}.app ${AGENT_LABEL}.cli"
+# PassStore Agent's entitlements (see above). The sbpl rules are compared with this file.
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+AGENT_ENTITLEMENTS_FILE="${SCRIPT_DIR}/../../PassStoreAgent/PassStoreAgent.entitlements"
+AGENT_SANDBOX_KEY="com.apple.security.app-sandbox"
+AGENT_FOLDER_KEY="com.apple.security.temporary-exception.files.home-relative-path.read-write"
+AGENT_SBPL_KEY="com.apple.security.temporary-exception.sbpl"
+AGENT_FOLDER="/.passstore/"
 EXPORTED=0
 APP_STORE=0
 
@@ -230,6 +248,36 @@ fi
 
 # --- Signatures (signed builds and exports) -----------------------------------------------
 
+# Checks PassStore Agent's entitlements ($1, XML) hold exactly the expected values: the sandbox
+# on, the one folder exception, and the sbpl rules of PassStoreAgent.entitlements, in order.
+# The keys themselves are checked by the whitelist.
+check_agent_entitlements() {
+  local signed
+  signed=$(mktemp "${TMPDIR:-/tmp}/passstore-agent-entitlements.XXXXXX")
+  # codesign prints an "Executable=" line before the XML.
+  printf '%s\n' "$1" | sed -n '/^<?xml/,$p' >"$signed"
+  local sandbox_value folder_first folder_second
+  sandbox_value=$(plist_value "$signed" "${AGENT_SANDBOX_KEY//./\\.}")
+  folder_first=$(plist_value "$signed" "${AGENT_FOLDER_KEY//./\\.}.0")
+  folder_second=$(plist_value "$signed" "${AGENT_FOLDER_KEY//./\\.}.1")
+  local index=0 expected actual
+  local sbpl_mismatch=""
+  [[ -f "$AGENT_ENTITLEMENTS_FILE" ]] || { rm -f "$signed"; fail "missing ${AGENT_ENTITLEMENTS_FILE}"; }
+  while :; do
+    expected=$(plist_value "$AGENT_ENTITLEMENTS_FILE" "${AGENT_SBPL_KEY//./\\.}.${index}")
+    actual=$(plist_value "$signed" "${AGENT_SBPL_KEY//./\\.}.${index}")
+    [[ "$expected" == "$actual" ]] || { sbpl_mismatch="rule ${index}"; break; }
+    [[ -z "$expected" ]] && break
+    index=$((index + 1))
+  done
+  rm -f "$signed"
+  [[ "$sandbox_value" == "true" ]] || fail "PassStoreAgent is not sandboxed (${AGENT_SANDBOX_KEY} is not true); macOS refuses to register it"
+  [[ "$folder_first" == "$AGENT_FOLDER" && -z "$folder_second" ]] \
+    || fail "PassStoreAgent: ${AGENT_FOLDER_KEY} is not exactly [${AGENT_FOLDER}]"
+  [[ -z "$sbpl_mismatch" && $index -gt 0 ]] \
+    || fail "PassStoreAgent: ${AGENT_SBPL_KEY} differs from PassStoreAgent/PassStoreAgent.entitlements (${sbpl_mismatch:-no rules})"
+}
+
 app_team=""
 if [[ $EXPORTED -eq 1 ]]; then
   /usr/bin/codesign --verify --deep --strict "$APP" || fail "${APP} does not pass codesign --verify --deep --strict"
@@ -261,15 +309,21 @@ for entry in "${HELPERS[@]}"; do
   grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtime' <<<"$info" \
     || fail "${name} is not signed with the hardened runtime"
 
-  # Whitelist: no entitlement at all, except get-task-allow outside an export.
+  # Whitelist: the helper's own keys, plus get-task-allow outside an export.
   entitlements=$(entitlements_of "$path")
+  allowed=""
+  [[ "$name" == "PassStoreAgent" ]] && allowed="${AGENT_SANDBOX_KEY} ${AGENT_FOLDER_KEY} ${AGENT_SBPL_KEY}"
   while IFS= read -r key; do
     [[ -z "$key" ]] && continue
     if [[ "$key" == "com.apple.security.get-task-allow" && $EXPORTED -eq 0 ]]; then
       continue
     fi
-    fail "${name} carries the entitlement ${key}; it must be signed with its own empty entitlements"
+    [[ " ${allowed} " == *" ${key} "* ]] \
+      || fail "${name} carries the entitlement ${key}; it must be signed with its own entitlements (${name}'s allow: ${allowed:-none})"
   done < <(keys_in <<<"$entitlements")
+  if [[ "$name" == "PassStoreAgent" ]]; then
+    check_agent_entitlements "$entitlements"
+  fi
 
   if [[ $EXPORTED -eq 1 ]]; then
     grep -q '^Authority=Developer ID Application: ' <<<"$info" \

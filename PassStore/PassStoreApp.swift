@@ -63,7 +63,9 @@ struct PassStoreApp: App {
                 .background(MainWindowIdentifierMarker().frame(width: 0, height: 0))
         }
         // Opened by PassStore Agent for a terminal request: no window, the menu bar item only.
-        .defaultLaunchBehavior(PassStoreScene.isBackgroundRequest() ? .suppressed : .automatic)
+        // Read through an observable: the agent's marker arrives with the opening Apple event,
+        // after this body was first evaluated (see `BackgroundLaunch`).
+        .defaultLaunchBehavior(BackgroundLaunch.shared.isRequested ? .suppressed : .automatic)
         .commands {
             PassStoreCommands(viewModel: viewModel)
         }
@@ -89,9 +91,9 @@ struct PassStoreApp: App {
 enum PassStoreScene {
     static let mainWindowID = "main"
 
-    /// Whether PassStore Agent opened the app to answer the `passstore` tool
-    /// (`--background-request`, X4). The app then starts without its window; the approval
-    /// panel still appears when a request needs it.
+    /// Whether the command line asks for a background launch (`--background-request`, X4): no
+    /// main window; the approval panel still appears when a request needs it. PassStore Agent
+    /// marks its launches in the opening Apple event instead (`BackgroundLaunch`).
     static func isBackgroundRequest(arguments: [String] = ProcessInfo.processInfo.arguments) -> Bool {
         arguments.dropFirst().contains(PassStoreAgentNames.backgroundRequestArgument)
     }
