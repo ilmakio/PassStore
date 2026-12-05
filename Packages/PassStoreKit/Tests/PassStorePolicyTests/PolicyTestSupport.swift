@@ -107,6 +107,9 @@ enum Peers {
     /// ssh ← git ← zsh ← login ← Terminal.
     static let ssh = terminal(path: "/usr/bin/ssh")
 
+    /// ssh-keygen (git commit signing) ← git ← zsh ← login ← Terminal.
+    static let sshKeygen = terminal(path: "/usr/bin/ssh-keygen")
+
     static let ide = make(terminal: .none, ancestors: [
         ancestor(800, "/usr/bin/git", offset: 1),
         ancestor(520, "/Applications/Visual Studio Code.app/Contents/MacOS/Electron", offset: 6000),

@@ -29,7 +29,7 @@ struct AgentServiceTests {
     @Test func aToolGetsTheRegisteredAppsEndpointAndTalksToTheAppDirectly() async throws {
         let agent = try Agent()
         let app = try FakeApp()
-        let registration = try app.register(with: agent)
+        let registration = try await app.register(with: agent)
         #expect(await registration.reply() == .registered)
         #expect(await eventually { agent.service.isAppRegistered })
 
@@ -61,7 +61,7 @@ struct AgentServiceTests {
         #expect(agent.launcher.openCount == 1)
 
         let app = try FakeApp()
-        let registration = try app.register(with: agent)
+        let registration = try await app.register(with: agent)
         #expect(await registration.reply() == .registered)
         #expect(await first.finalReply() == .endpoint)
         #expect(await second.finalReply() == .endpoint)
@@ -87,7 +87,7 @@ struct AgentServiceTests {
     @Test func theRegistrationEndsWithTheAppsConnection() async throws {
         let agent = try Agent(launchTimeout: 120)
         let app = try FakeApp()
-        let registration = try app.register(with: agent)
+        let registration = try await app.register(with: agent)
         #expect(await registration.reply() == .registered)
         #expect(await eventually { agent.service.isAppRegistered })
 
@@ -104,11 +104,11 @@ struct AgentServiceTests {
     @Test func aSecondAppIsRefusedWhileTheFirstIsRegistered() async throws {
         let agent = try Agent()
         let first = try FakeApp()
-        let firstRegistration = try first.register(with: agent)
+        let firstRegistration = try await first.register(with: agent)
         #expect(await firstRegistration.reply() == .registered)
         let registered = agent.service.registrationID
         let second = try FakeApp()
-        let secondRegistration = try second.register(with: agent)
+        let secondRegistration = try await second.register(with: agent)
         #expect(await secondRegistration.reply() == .refused(.alreadyRegistered))
         #expect(await secondRegistration.waitForClose() != nil)
         #expect(agent.service.registrationID == registered)
@@ -127,7 +127,7 @@ struct AgentServiceTests {
         // When the first one goes, the second one's next try is accepted.
         firstRegistration.client.cancel()
         #expect(await eventually { !agent.service.isAppRegistered })
-        let retry = try second.register(with: agent)
+        let retry = try await second.register(with: agent)
         #expect(await retry.reply() == .registered)
     }
 
@@ -138,7 +138,7 @@ struct AgentServiceTests {
     @Test func anOutdatedAgentRefusesTheAppAndStepsAside() async throws {
         let agent = try Agent(build: "17", installedBuild: "18")
         let app = try FakeApp()
-        let registration = try app.register(with: agent, build: "18")
+        let registration = try await app.register(with: agent, build: "18")
         #expect(await registration.reply() == .refused(.otherBuild))
         #expect(await eventually { agent.otherBuildReports == 1 })
         #expect(!agent.service.isAppRegistered)
@@ -150,12 +150,12 @@ struct AgentServiceTests {
     @Test func anAppOfAnotherBuildIsRefusedAndTheCurrentAgentStays() async throws {
         let agent = try Agent(build: "17", installedBuild: "17")
         let app = try FakeApp()
-        let registration = try app.register(with: agent, build: "15")
+        let registration = try await app.register(with: agent, build: "15")
         #expect(await registration.reply() == .refused(.otherBuild))
         #expect(await registration.waitForClose() != nil)
         // Past the moment the agent would have exited, it has not asked to.
         let current = try FakeApp()
-        let currentRegistration = try current.register(with: agent, build: "17")
+        let currentRegistration = try await current.register(with: agent, build: "17")
         #expect(await currentRegistration.reply() == .registered)
         try await Task.sleep(for: .seconds(1))
         #expect(agent.otherBuildReports == 0)
@@ -166,52 +166,149 @@ struct AgentServiceTests {
     @Test func anAgentWhoseBundleIsGoneStepsAside() async throws {
         let agent = try Agent(build: "17", installedBuild: .some(nil))
         let app = try FakeApp()
-        #expect(await (try app.register(with: agent, build: "18")).reply() == .refused(.otherBuild))
+        #expect(await (try await app.register(with: agent, build: "18")).reply() == .refused(.otherBuild))
         #expect(await eventually { agent.otherBuildReports == 1 })
     }
 
-    @Test func aRegistrationWithoutAnEndpointIsRefused() async throws {
+    /// F1: the app's endpoint never travels on the Mach service. A `register` carrying one is
+    /// refused by the transport before the agent reads it.
+    @Test func aRegistrationCarryingAnEndpointIsRefused() async throws {
         let agent = try Agent()
+        let app = try FakeApp()
         let client = try XPCMessageClient(
             target: .endpoint(agent.service.appEndpoint()), serverRequirement: Self.ownPin(), sendPolicy: .singleExchange
         )
         let replies = Replies(client)
-        try client.send(AgentCodec.encode(AgentAppRequest.register(build: "16")))
-        #expect(await replies.first().flatMap { try? AgentCodec.decodeAppReply($0) } == .refused(.missingEndpoint))
+        try client.send(AgentCodec.encode(AgentAppRequest.register(build: "16")), endpoint: app.listener.endpoint())
+        #expect(await replies.waitForClose() == .peerGone)
+        #expect(replies.messages.isEmpty)
+        #expect(await eventually { agent.service.appRefusals == [.invalidMessage: 1] })
         #expect(!agent.service.isAppRegistered)
+    }
+
+    /// F1: `registered` carries the link's endpoint, the Mach exchange then ends, and the app
+    /// is registered only once it has attached on the link.
+    @Test func theRegistrationStartsOnlyWhenTheAppAttachesOnTheLink() async throws {
+        let agent = try Agent()
+        let client = try XPCMessageClient(
+            target: .endpoint(agent.service.appEndpoint()), serverRequirement: Self.ownPin(), sendPolicy: .session,
+            maximumMessageBytes: AgentProtocol.maximumMessageBytes, acceptsEndpoints: true
+        )
+        let replies = Replies(client)
+        try client.send(AgentCodec.encode(AgentAppRequest.register(build: "16")))
+        #expect(await replies.first().flatMap { try? AgentCodec.decodeAppReply($0) } == .registered)
+        let endpoint = try #require(replies.endpoints.first)
+        // One exchange: the agent ends the Mach connection after its answer.
+        #expect(await replies.waitForClose() == .peerGone)
+        #expect(!agent.service.isAppRegistered)
+
+        let app = try FakeApp()
+        let link = try LinkClient(endpoint)
+        try link.send(.hello)
+        #expect(await link.message(0) == .ready)
+        #expect(!agent.service.isAppRegistered)
+        try link.send(.attach(terminal: true), endpoint: app.listener.endpoint())
+        #expect(await link.message(1) == .attached)
+        #expect(await eventually { agent.service.isAppRegistered })
+
+        link.client.cancel()
+        #expect(await eventually { !agent.service.isAppRegistered })
+    }
+
+    @Test func aRegistrationThatIsNeverAttachedLapses() async throws {
+        let agent = try Agent(attachTimeout: 0.3)
+        let client = try XPCMessageClient(
+            target: .endpoint(agent.service.appEndpoint()), serverRequirement: Self.ownPin(), sendPolicy: .singleExchange,
+            maximumMessageBytes: AgentProtocol.maximumMessageBytes, acceptsEndpoints: true
+        )
+        let replies = Replies(client)
+        try client.send(AgentCodec.encode(AgentAppRequest.register(build: "16")))
+        #expect(await replies.first().flatMap { try? AgentCodec.decodeAppReply($0) } == .registered)
+        #expect(await eventually { agent.service.refusals == [.attachTimedOut: 1] })
+        // The link is gone: connecting to it now reaches nobody.
+        let link = try LinkClient(try #require(replies.endpoints.first))
+        // XPC may already have told the client the listener is gone.
+        try? link.send(.hello)
+        #expect(await link.replies.waitForClose() != nil)
+        #expect(link.messages.isEmpty)
+        // And another instance may register.
+        let app = try FakeApp()
+        let registration = try await app.register(with: agent)
+        #expect(await registration.reply() == .registered)
+        #expect(registration.isAttached)
+    }
+
+    /// The link's order: `hello`, then `attach`, with the endpoint exactly when it says so.
+    @Test(arguments: [
+        [LinkStep.attach(terminal: true, endpoint: true)],
+        [LinkStep.hello(endpoint: true)],
+        [LinkStep.hello(endpoint: false), .attach(terminal: true, endpoint: false)],
+        [LinkStep.hello(endpoint: false), .attach(terminal: false, endpoint: true)],
+        [LinkStep.hello(endpoint: false), .hello(endpoint: false)],
+    ])
+    func aLinkOutOfOrderEnds(_ steps: [LinkStep]) async throws {
+        let agent = try Agent()
+        let app = try FakeApp()
+        let endpoint = try await app.requestLink(from: agent)
+        let link = try LinkClient(endpoint)
+        for (index, step) in steps.enumerated() {
+            switch step {
+            case let .hello(withEndpoint):
+                try link.send(.hello, endpoint: withEndpoint ? app.listener.endpoint() : nil)
+            case let .attach(terminal, withEndpoint):
+                try link.send(.attach(terminal: terminal), endpoint: withEndpoint ? app.listener.endpoint() : nil)
+            }
+            if index < steps.count - 1 { #expect(await link.message(index) == .ready) }
+        }
+        #expect(await link.replies.waitForClose() != nil)
+        #expect(!agent.service.isAppRegistered)
+        #expect(agent.service.refusals == [.unexpectedMessage: 1])
     }
 
     @Test func anAppOfAnotherProtocolIsTold() async throws {
         let agent = try Agent()
-        let app = try FakeApp()
         let client = try XPCMessageClient(
             target: .endpoint(agent.service.appEndpoint()), serverRequirement: Self.ownPin(), sendPolicy: .singleExchange
         )
         let replies = Replies(client)
-        try client.send(AgentCodec.encode(AgentAppRequest.otherProtocol(2)), endpoint: app.listener.endpoint())
+        try client.send(AgentCodec.encode(AgentAppRequest.otherProtocol(2)))
         #expect(await replies.first().flatMap { try? AgentCodec.decodeAppReply($0) } == .refused(.unsupportedProtocol))
     }
 
-    @Test func aSecondMessageOnTheAppLinkEndsIt() async throws {
+    @Test func aSecondMessageOnTheMachExchangeIsNotRead() async throws {
         let agent = try Agent()
-        let app = try FakeApp()
         // A session client, so the test can send what the real app never does.
         let client = try XPCMessageClient(
-            target: .endpoint(agent.service.appEndpoint()), serverRequirement: Self.ownPin(), sendPolicy: .session
+            target: .endpoint(agent.service.appEndpoint()), serverRequirement: Self.ownPin(), sendPolicy: .session,
+            acceptsEndpoints: true
         )
         let replies = Replies(client)
-        try client.send(AgentCodec.encode(AgentAppRequest.register(build: "16")), endpoint: app.listener.endpoint())
+        try client.send(AgentCodec.encode(AgentAppRequest.register(build: "16")))
         #expect(await replies.first().flatMap { try? AgentCodec.decodeAppReply($0) } == .registered)
-        try client.send(AgentCodec.encode(AgentAppRequest.register(build: "16")), endpoint: app.listener.endpoint())
+        try? client.send(AgentCodec.encode(AgentAppRequest.register(build: "16")))
         #expect(await replies.waitForClose() == .peerGone)
-        #expect(await eventually { !agent.service.isAppRegistered })
-        #expect(agent.service.refusals == [.unexpectedMessage: 1])
+        #expect(!agent.service.isAppRegistered)
+        #expect(replies.messages.count == 1)
+    }
+
+    /// With the SSH agent on and terminal access off, the app attaches without an endpoint and
+    /// a tool is told so.
+    @Test func aToolIsToldWhenTerminalAccessIsOff() async throws {
+        let agent = try Agent()
+        let app = try FakeApp()
+        let registration = try await app.register(with: agent, terminal: false)
+        #expect(registration.isAttached)
+        let tool = try ToolClient(agent)
+        try tool.ask()
+        #expect(await tool.finalReply() == .appUnavailable(.terminalAccessOff))
+        #expect(tool.endpoint == nil)
+        #expect(agent.launcher.openCount == 0)
     }
 
     @Test func onlyTheAppMayRegister() async throws {
         let agent = try Agent(appRequirement: Self.otherProgram())
         let app = try FakeApp()
-        let registration = try app.register(with: agent)
+        let registration = try await app.register(with: agent)
         #expect(await registration.waitForClose() != nil)
         #expect(registration.replies.messages.isEmpty)
         #expect(await eventually { agent.service.appRefusals == [.requirementNotSatisfied: 1] })
@@ -233,7 +330,7 @@ struct AgentServiceTests {
     @Test func aToolThatHoldsTheAgentToAnotherProgramGetsNothing() async throws {
         let agent = try Agent()
         let app = try FakeApp()
-        #expect(await (try app.register(with: agent)).reply() == .registered)
+        #expect(await (try await app.register(with: agent)).reply() == .registered)
         // The agent answers, but XPC drops the answer: the tool hears an error, not an endpoint.
         let tool = try ToolClient(agent, agentRequirement: Self.otherProgram())
         try tool.ask()
@@ -290,7 +387,7 @@ struct AgentServiceTests {
 
         let busy = try Agent(idleExitAfter: 0.2)
         let app = try FakeApp()
-        let registration = try app.register(with: busy)
+        let registration = try await app.register(with: busy)
         #expect(await registration.reply() == .registered)
         let reportsWhileRegistered = busy.idleReports
         try await Task.sleep(for: .milliseconds(600))
@@ -303,7 +400,7 @@ struct AgentServiceTests {
     @Test func stoppingEndsEveryConnection() async throws {
         let agent = try Agent()
         let app = try FakeApp()
-        let registration = try app.register(with: agent)
+        let registration = try await app.register(with: agent)
         #expect(await registration.reply() == .registered)
         agent.service.stop()
         #expect(await registration.waitForClose() != nil)
@@ -357,7 +454,9 @@ final class Agent: Sendable {
         launchTimeout: TimeInterval = 120,
         launchSucceeds: Bool = true,
         idleExitAfter: TimeInterval? = nil,
-        installedBuild: String?? = .none
+        installedBuild: String?? = .none,
+        attachTimeout: TimeInterval = 120,
+        sshDirectory: String? = nil
     ) throws {
         let installed: String? = installedBuild ?? build
         let launcher = RecordingLauncher(succeeds: launchSucceeds)
@@ -373,7 +472,9 @@ final class Agent: Sendable {
                 toolRequirement: toolRequirement ?? pin,
                 build: build,
                 rendezvous: .init(launchTimeout: launchTimeout),
-                idleExitAfter: idleExitAfter
+                idleExitAfter: idleExitAfter,
+                attachTimeout: attachTimeout,
+                sshSocket: sshDirectory.map { SSHSocketServer.Configuration(directory: $0) }
             ),
             launcher: launcher,
             installedBuild: { installed },
@@ -442,9 +543,15 @@ final class FakeApp: Sendable {
     private let received = Recorder<[UInt8]>()
 
     struct Registration {
-        let client: XPCMessageClient
-        let replies: Replies
-        func reply() async -> AgentAppReply? { await replies.first().flatMap { try? AgentCodec.decodeAppReply($0) } }
+        /// The `register` exchange on `….agent.app`.
+        let mach: Replies
+        /// The link, once `registered` arrived; its connection is the registration.
+        let link: LinkClient?
+        let isAttached: Bool
+        /// Ending it ends the registration.
+        var client: XPCMessageClient { link?.client ?? mach.client }
+        var replies: Replies { link?.replies ?? mach }
+        func reply() async -> AgentAppReply? { await mach.first().flatMap { try? AgentCodec.decodeAppReply($0) } }
         func waitForClose() async -> XPCPeerClosure? { await replies.waitForClose() }
     }
 
@@ -463,17 +570,42 @@ final class FakeApp: Sendable {
     var messages: [[UInt8]] { received.withLock { $0 } }
     func waitForMessages(_ count: Int) async -> Bool { await eventually { messages.count >= count } }
 
-    /// Registers this app's endpoint the way the app does: one exchange, endpoint attached.
-    func register(with agent: Agent, build: String = "16") throws -> Registration {
+    /// Asks for a registration and returns the link's endpoint, without connecting to it.
+    func requestLink(from agent: Agent, build: String = "16") async throws -> XPCListenerEndpoint {
         let client = try XPCMessageClient(
             target: .endpoint(agent.service.appEndpoint()),
             serverRequirement: try AgentServiceTests.ownPin(),
             sendPolicy: .singleExchange,
-            maximumMessageBytes: AgentProtocol.maximumMessageBytes
+            maximumMessageBytes: AgentProtocol.maximumMessageBytes,
+            acceptsEndpoints: true
         )
         let replies = Replies(client)
-        try client.send(AgentCodec.encode(AgentAppRequest.register(build: build)), endpoint: listener.endpoint())
-        return Registration(client: client, replies: replies)
+        try client.send(AgentCodec.encode(AgentAppRequest.register(build: build)))
+        _ = await replies.first()
+        return try #require(replies.endpoints.first)
+    }
+
+    /// Registers the way the app does: `register` on the Mach service; on `registered`, the
+    /// link: `hello`, `ready`, `attach` (with this app's endpoint when `terminal`), `attached`.
+    func register(with agent: Agent, build: String = "16", terminal: Bool = true) async throws -> Registration {
+        let client = try XPCMessageClient(
+            target: .endpoint(agent.service.appEndpoint()),
+            serverRequirement: try AgentServiceTests.ownPin(),
+            sendPolicy: .singleExchange,
+            maximumMessageBytes: AgentProtocol.maximumMessageBytes,
+            acceptsEndpoints: true
+        )
+        let mach = Replies(client)
+        try client.send(AgentCodec.encode(AgentAppRequest.register(build: build)))
+        guard let first = await mach.first(), (try? AgentCodec.decodeAppReply(first)) == .registered,
+              let endpoint = mach.endpoints.first
+        else { return Registration(mach: mach, link: nil, isAttached: false) }
+        let link = try LinkClient(endpoint)
+        try link.send(.hello)
+        guard await link.message(0) == .ready else { return Registration(mach: mach, link: link, isAttached: false) }
+        try link.send(.attach(terminal: terminal), endpoint: terminal ? listener.endpoint() : nil)
+        let attached = await link.message(1) == .attached
+        return Registration(mach: mach, link: link, isAttached: attached)
     }
 
     deinit { listener.cancel() }
@@ -510,4 +642,44 @@ final class ToolClient: Sendable {
     var endpoint: XPCListenerEndpoint? { replies.endpoints.first }
     var isClosed: Bool { replies.closure != nil }
     func waitForClose() async -> XPCPeerClosure? { await replies.waitForClose() }
+}
+
+/// The app's end of the link.
+final class LinkClient: Sendable {
+    let client: XPCMessageClient
+    let replies: Replies
+
+    init(_ endpoint: XPCListenerEndpoint) throws {
+        client = try XPCMessageClient(
+            target: .endpoint(endpoint),
+            serverRequirement: try AgentServiceTests.ownPin(),
+            sendPolicy: .session,
+            maximumMessageBytes: AgentLinkProtocol.maximumMessageBytes
+        )
+        replies = Replies(client)
+    }
+
+    func send(_ message: AgentLinkAppMessage, endpoint: XPCListenerEndpoint? = nil) throws {
+        try client.send(AgentLinkCodec.encode(message), endpoint: endpoint)
+    }
+
+    func message(_ index: Int) async -> AgentLinkAgentMessage? {
+        await replies.message(index).flatMap { try? AgentLinkCodec.decodeAgentMessage($0) }
+    }
+
+    var messages: [AgentLinkAgentMessage] { replies.messages.compactMap { try? AgentLinkCodec.decodeAgentMessage($0) } }
+
+    func waitForMessages(_ count: Int) async -> Bool { await eventually { messages.count >= count } }
+}
+
+enum LinkStep: Sendable, CustomTestStringConvertible {
+    case hello(endpoint: Bool)
+    case attach(terminal: Bool, endpoint: Bool)
+
+    var testDescription: String {
+        switch self {
+        case let .hello(endpoint): "hello\(endpoint ? "+endpoint" : "")"
+        case let .attach(terminal, endpoint): "attach(terminal: \(terminal))\(endpoint ? "+endpoint" : "")"
+        }
+    }
 }

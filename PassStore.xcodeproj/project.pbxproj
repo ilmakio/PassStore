@@ -16,6 +16,8 @@
 		F7AAA0072F7D580000456378 /* PassStoreAgentCore in Frameworks */ = {isa = PBXBuildFile; productRef = F7AAA0062F7D580000456378 /* PassStoreAgentCore */; };
 		F7AAA0102F7D580000456378 /* PassStoreAgent in Embed PassStore Agent */ = {isa = PBXBuildFile; fileRef = F7AAA0012F7D580000456378 /* PassStoreAgent */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		F7AAA0122F7D580000456378 /* app.makio.PassStore.agent.plist in Embed PassStore Agent launchd plist */ = {isa = PBXBuildFile; fileRef = F7AAA0112F7D580000456378 /* app.makio.PassStore.agent.plist */; };
+		F7AAA0192F7D580000456378 /* app.makio.PassStore.agent.ssh.plist in Embed PassStore Agent launchd plist */ = {isa = PBXBuildFile; fileRef = F7AAA0182F7D580000456378 /* app.makio.PassStore.agent.ssh.plist */; };
+		F7AAA01B2F7D580000456378 /* SSHAgentCore in Frameworks */ = {isa = PBXBuildFile; productRef = F7AAA01A2F7D580000456378 /* SSHAgentCore */; };
 		F7AAA0152F7D580000456378 /* PassStoreAgentCore in Frameworks */ = {isa = PBXBuildFile; productRef = F7AAA0162F7D580000456378 /* PassStoreAgentCore */; };
 /* End PBXBuildFile section */
 
@@ -62,6 +64,7 @@
 			dstSubfolderSpec = 1;
 			files = (
 				F7AAA0122F7D580000456378 /* app.makio.PassStore.agent.plist in Embed PassStore Agent launchd plist */,
+				F7AAA0192F7D580000456378 /* app.makio.PassStore.agent.ssh.plist in Embed PassStore Agent launchd plist */,
 			);
 			name = "Embed PassStore Agent launchd plist";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -75,6 +78,7 @@
 		C0E0EC682F7F39ED00456378 /* PassStore.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = PassStore.icon; sourceTree = "<group>"; };
 		F7AAA0012F7D580000456378 /* PassStoreAgent */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = PassStoreAgent; sourceTree = BUILT_PRODUCTS_DIR; };
 		F7AAA0112F7D580000456378 /* app.makio.PassStore.agent.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = app.makio.PassStore.agent.plist; sourceTree = "<group>"; };
+		F7AAA0182F7D580000456378 /* app.makio.PassStore.agent.ssh.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = app.makio.PassStore.agent.ssh.plist; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -134,6 +138,7 @@
 				F3CCC0052F7D580000456378 /* PassStoreIPC in Frameworks */,
 				F3CCC0072F7D580000456378 /* PassStorePolicy in Frameworks */,
 				F7AAA0152F7D580000456378 /* PassStoreAgentCore in Frameworks */,
+				F7AAA01B2F7D580000456378 /* SSHAgentCore in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -190,6 +195,7 @@
 			isa = PBXGroup;
 			children = (
 				F7AAA0112F7D580000456378 /* app.makio.PassStore.agent.plist */,
+				F7AAA0182F7D580000456378 /* app.makio.PassStore.agent.ssh.plist */,
 			);
 			path = LaunchAgents;
 			sourceTree = "<group>";
@@ -226,6 +232,7 @@
 				F3CCC0042F7D580000456378 /* PassStoreIPC */,
 				F3CCC0062F7D580000456378 /* PassStorePolicy */,
 				F7AAA0162F7D580000456378 /* PassStoreAgentCore */,
+				F7AAA01A2F7D580000456378 /* SSHAgentCore */,
 			);
 			productName = PassStore;
 			productReference = C0E0EB0D2F7D57E100456378 /* PassStore.app */;
@@ -962,6 +969,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = F3CCC0012F7D580000456378 /* XCLocalSwiftPackageReference "Packages/PassStoreKit" */;
 			productName = PassStoreAgentCore;
+		};
+		F7AAA01A2F7D580000456378 /* SSHAgentCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = F3CCC0012F7D580000456378 /* XCLocalSwiftPackageReference "Packages/PassStoreKit" */;
+			productName = SSHAgentCore;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

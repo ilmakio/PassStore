@@ -24,13 +24,39 @@ nonisolated protocol AgentServiceManaging: Sendable {
     func unregister() async throws
 }
 
-/// The live registration of `Contents/Library/LaunchAgents/app.makio.PassStore.agent.plist`.
-/// Registering shows macOS's "Background Items Added" notification: only a user turning
-/// terminal access on may cause it.
+/// Which of PassStore Agent's two launchd jobs is wanted. Both run the same program with the
+/// same services; only one is ever registered.
+nonisolated enum AgentJob: String, Sendable, CaseIterable {
+    /// Terminal access only: started on demand by a lookup, exits when idle.
+    case onDemand
+    /// The SSH agent is on: started at login and kept running (`RunAtLoad`, `KeepAlive` after a
+    /// failure), because `~/.passstore/agent.sock` must exist while the app is closed.
+    case sshAgent
+
+    var plistName: String {
+        switch self {
+        case .onDemand: PassStoreAgentNames.plistName
+        case .sshAgent: PassStoreAgentNames.sshPlistName
+        }
+    }
+
+    /// The job the flags ask for, or `nil` when both are off.
+    static func wanted(terminalAccess: Bool, sshAgent: Bool) -> AgentJob? {
+        sshAgent ? .sshAgent : terminalAccess ? .onDemand : nil
+    }
+}
+
+/// The live registration of one of the plists in `Contents/Library/LaunchAgents`. Registering
+/// shows macOS's "Background Items Added" notification: only a user turning terminal access or
+/// the SSH agent on may cause it.
 nonisolated final class LaunchAgentService: AgentServiceManaging, @unchecked Sendable {
     // `SMAppService` is not marked Sendable; this one is never mutated, and its calls are
     // requests to the system.
-    private let service = SMAppService.agent(plistName: PassStoreAgentNames.plistName)
+    private let service: SMAppService
+
+    init(job: AgentJob) {
+        service = SMAppService.agent(plistName: job.plistName)
+    }
 
     var status: AgentServiceStatus {
         switch service.status {
@@ -53,7 +79,8 @@ nonisolated final class LaunchAgentService: AgentServiceManaging, @unchecked Sen
     }
 }
 
-/// Which copy of PassStore registered the agent: launchd runs the agent from that bundle.
+/// Which copy of PassStore registered the agent, and which job: launchd runs the agent from
+/// that bundle.
 nonisolated struct AgentRegistrationRecord: Equatable, Sendable {
     /// `CFBundleVersion`.
     var build: String
@@ -62,20 +89,36 @@ nonisolated struct AgentRegistrationRecord: Equatable, Sendable {
     /// How the copy is signed (anchor and team), so a differently signed bundle at the same
     /// path counts as another copy.
     var signing: String
+    var job: AgentJob
 
-    var dictionary: [String: String] { ["build": build, "bundlePath": bundlePath, "signing": signing] }
+    var dictionary: [String: String] { ["build": build, "bundlePath": bundlePath, "signing": signing, "job": job.rawValue] }
 
-    init(build: String, bundlePath: String, signing: String) {
+    init(build: String, bundlePath: String, signing: String, job: AgentJob = .onDemand) {
         self.build = build
         self.bundlePath = bundlePath
         self.signing = signing
+        self.job = job
     }
 
+    /// A record written before the SSH job existed has no `job`: it was the on-demand one.
     init?(_ dictionary: [String: Any]?) {
         guard let dictionary, let build = dictionary["build"] as? String, let bundlePath = dictionary["bundlePath"] as? String,
               let signing = dictionary["signing"] as? String
         else { return nil }
-        self.init(build: build, bundlePath: bundlePath, signing: signing)
+        let job = (dictionary["job"] as? String).map { AgentJob(rawValue: $0) } ?? .onDemand
+        guard let job else { return nil }
+        self.init(build: build, bundlePath: bundlePath, signing: signing, job: job)
+    }
+
+    /// The same copy of the app, whichever job it registered.
+    func isSameCopy(as other: AgentRegistrationRecord) -> Bool {
+        build == other.build && bundlePath == other.bundlePath && signing == other.signing
+    }
+
+    func with(job: AgentJob) -> AgentRegistrationRecord {
+        var record = self
+        record.job = job
+        return record
     }
 
     /// This running app.
@@ -107,8 +150,14 @@ nonisolated struct AgentRegistrationRecord: Equatable, Sendable {
     }
 }
 
-/// Keeps PassStore Agent registered with launchd exactly while terminal access is on (X5).
+/// Keeps PassStore Agent registered with launchd exactly while terminal access or the SSH agent
+/// is on (X5), as the job the flags ask for (`AgentJob`).
 ///
+/// - **Job.** Turning on asks launchd about the other job every time, whatever the record says
+///   (a record can be lost, or written by another copy): if it is registered, it is
+///   unregistered first, waiting until launchd is done, then this one is registered. The two
+///   jobs declare the same services and never run together. Only a record naming the other job
+///   as another copy's that is still there leaves it (and this job) to that copy.
 /// - **On.** Registers if it is not registered. If it is, the copy that registered it is
 ///   remembered (build, bundle path, signing; `recordKey`), and it is re-registered (unregister,
 ///   wait until launchd is done, then register) only when that copy is this bundle at this path
@@ -144,15 +193,15 @@ actor AgentRegistration {
     static let recordKey = "terminalAccess.agentRegistration"
 
     private(set) var state: State = .off
-    private let makeService: @Sendable () -> any AgentServiceManaging
-    private var madeService: (any AgentServiceManaging)?
+    private let makeService: @Sendable (AgentJob) -> any AgentServiceManaging
+    private var madeServices: [AgentJob: any AgentServiceManaging] = [:]
     private let defaults: UserDefaults
     /// This copy; read (with a code-signing check) only when turning on.
     private let currentCopy: @Sendable () -> AgentRegistrationRecord
     private let copyIsGone: @Sendable (AgentRegistrationRecord) -> Bool
 
     init(
-        service: @escaping @Sendable () -> any AgentServiceManaging,
+        service: @escaping @Sendable (AgentJob) -> any AgentServiceManaging,
         defaults: UserDefaults,
         current: @escaping @Sendable () -> AgentRegistrationRecord,
         copyIsGone: @escaping @Sendable (AgentRegistrationRecord) -> Bool = AgentRegistrationRecord.copyIsGone
@@ -163,10 +212,10 @@ actor AgentRegistration {
         self.copyIsGone = copyIsGone
     }
 
-    private var service: any AgentServiceManaging {
-        if let madeService { return madeService }
-        let service = makeService()
-        madeService = service
+    private func service(_ job: AgentJob) -> any AgentServiceManaging {
+        if let made = madeServices[job] { return made }
+        let service = makeService(job)
+        madeServices[job] = service
         return service
     }
 
@@ -190,7 +239,7 @@ actor AgentRegistration {
         }
         // Registered by a copy that left no record: nothing says it is newer; take it.
         guard let recorded else { return .reregister }
-        if recorded == current { return .keep }
+        if recorded.isSameCopy(as: current) { return .keep }
         // The copy at this path is now this one: the registered one is gone (updated or
         // replaced), and launchd keeps the old registration's details until it is removed.
         if recorded.bundlePath == current.bundlePath { return .reregister }
@@ -198,9 +247,30 @@ actor AgentRegistration {
     }
 
     @discardableResult
-    func turnOn() async -> State {
+    func turnOn(_ job: AgentJob = .onDemand) async -> State {
+        let current = currentCopy().with(job: job)
+        for otherJob in AgentJob.allCases where otherJob != job {
+            // Registered (by whichever copy): replace it, unless the record says another copy
+            // that is still there holds it.
+            let other = service(otherJob)
+            let otherStatus = other.status
+            if otherStatus == .enabled || otherStatus == .requiresApproval {
+                if let recorded, recorded.job == otherJob,
+                   Self.decide(status: otherStatus, recorded: recorded, current: current, copyIsGone: copyIsGone) == .leaveToOtherCopy {
+                    state = .registeredByAnotherCopy
+                    return state
+                }
+                do {
+                    try await other.unregister()
+                } catch {
+                    state = .failed(error.localizedDescription)
+                    return state
+                }
+            }
+            if recorded?.job == otherJob { recorded = nil }
+        }
+        let service = service(job)
         let status = service.status
-        let current = currentCopy()
         let decision = Self.decide(status: status, recorded: recorded, current: current, copyIsGone: copyIsGone)
         switch decision {
         case .keep:
@@ -233,10 +303,11 @@ actor AgentRegistration {
 
     @discardableResult
     func turnOff() async -> State {
-        guard recorded != nil else {
+        guard let recorded else {
             state = .off
             return state
         }
+        let service = service(recorded.job)
         switch service.status {
         case .enabled, .requiresApproval:
             do {
@@ -248,7 +319,7 @@ actor AgentRegistration {
         case .notRegistered, .notFound:
             break
         }
-        recorded = nil
+        self.recorded = nil
         state = .off
         return state
     }

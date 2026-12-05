@@ -15,14 +15,20 @@ import Foundation
 ///
 /// | Service | Direction | `type` | Fields | XPC endpoint |
 /// |---|---|---|---|---|
-/// | `….agent.app` | app → agent | `register` | `protocol`, `build` | the app's listener, required |
-/// | | agent → app | `registered` | — | — |
-/// | | agent → app | `refused` | `reason` (`unsupportedProtocol`, `otherBuild`, `missingEndpoint`, `alreadyRegistered`) | — |
+/// | `….agent.app` | app → agent | `register` | `protocol`, `build` | none (refused if attached) |
+/// | | agent → app | `registered` | — | this registration's link listener, required |
+/// | | agent → app | `refused` | `reason` (`unsupportedProtocol`, `otherBuild`, `alreadyRegistered`) | — |
 /// | `….agent.cli` | tool → agent | `endpoint` | `protocol` | — |
 /// | | agent → tool | `appStarting` | — | — |
 /// | | agent → tool | `endpoint` | — | the app's listener |
-/// | | agent → tool | `appUnavailable` | `reason` (`timedOut`, `launchFailed`, `busy`) | — |
+/// | | agent → tool | `appUnavailable` | `reason` (`timedOut`, `launchFailed`, `busy`, `terminalAccessOff`) | — |
 /// | | agent → tool | `unsupportedProtocol` | `agentProtocol` | — |
+///
+/// The app's endpoint never travels on the Mach service (review F1 of PR 3): the opening
+/// message of a Mach-service client reaches whoever answers the name, verified or not. The
+/// agent answers `registered` with an anonymous listener made for this registration only; the
+/// app connects there holding the agent to its requirement, and sends its endpoint only once
+/// the agent has answered on that connection (`AgentLinkAppMessage`).
 ///
 /// No message carries a secret, a reference or a path: the agent never sees what the tool asks
 /// the app.
@@ -40,7 +46,7 @@ public enum AgentProtocol {
     }
 }
 
-/// App → agent, on `….agent.app`. The app's listener endpoint travels beside the payload.
+/// App → agent, on `….agent.app`. It carries no endpoint.
 public enum AgentAppRequest: Hashable, Sendable {
     case register(build: String)
     /// A request of another protocol version; answered `refused(.unsupportedProtocol)`.
@@ -55,7 +61,6 @@ public enum AgentRegistrationRefusal: String, Hashable, Sendable, CaseIterable {
     /// the app connects again. Otherwise the app is the other build (an old copy) and the agent
     /// stays.
     case otherBuild
-    case missingEndpoint
     /// Another app instance is registered and its connection is alive; it keeps the
     /// registration. The app may ask again later (when that instance quits).
     case alreadyRegistered
@@ -63,6 +68,9 @@ public enum AgentRegistrationRefusal: String, Hashable, Sendable, CaseIterable {
 
 /// Agent → app.
 public enum AgentAppReply: Hashable, Sendable {
+    /// The link listener of this registration travels beside the payload. The registration
+    /// starts once the app has connected there and attached (`AgentLinkAppMessage.attach`); one
+    /// that has not attached within `AgentService.Configuration.attachTimeout` lapses.
     case registered
     case refused(AgentRegistrationRefusal)
 }
@@ -80,6 +88,8 @@ public enum AgentAppUnavailable: String, Hashable, Sendable, CaseIterable {
     case launchFailed
     /// Too many tools are already waiting for the app.
     case busy
+    /// The app is running for the SSH agent only: terminal access is off.
+    case terminalAccessOff
 }
 
 /// Agent → tool. `appStarting` may precede the final reply; every other reply is final.

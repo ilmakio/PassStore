@@ -127,8 +127,9 @@ nonisolated struct TerminalAgentRequirements: Sendable {
 struct TerminalAgentEnvironment {
     var resolveRequirements: () -> Result<TerminalAgentRequirements, TerminalAccessUnavailable>
     /// Called off the main thread, by `AgentRegistration`.
-    var makeServiceManager: @Sendable () -> any AgentServiceManaging
-    /// A client of the agent's `….agent.app` service, holding the agent to `requirement`.
+    var makeServiceManager: @Sendable (AgentJob) -> any AgentServiceManaging
+    /// A single-exchange client of the agent's `….agent.app` service, holding the agent to
+    /// `requirement` and accepting the link's endpoint in its answer.
     var makeClient: (_ requirement: XPCPeerCodeRequirement) throws -> XPCMessageClient
     /// Where the copy that registered the agent (build, path, signing) is remembered.
     var defaults: UserDefaults
@@ -144,13 +145,14 @@ struct TerminalAgentEnvironment {
         #else
         return TerminalAgentEnvironment(
             resolveRequirements: { TerminalAgentRequirements.resolve(ownIdentity: CodeSigning.ownIdentity()) },
-            makeServiceManager: { LaunchAgentService() },
+            makeServiceManager: { LaunchAgentService(job: $0) },
             makeClient: { requirement in
                 try XPCMessageClient(
                     target: .machService(PassStoreAgentNames.appService),
                     serverRequirement: requirement,
                     sendPolicy: .singleExchange,
                     maximumMessageBytes: AgentProtocol.maximumMessageBytes,
+                    acceptsEndpoints: true,
                     label: "app.makio.PassStore.agent-link"
                 )
             },
@@ -167,15 +169,19 @@ enum TerminalAgentStatus: Equatable {
     case active(registration: AgentRegistration.State, link: AgentLink.Status)
 }
 
-/// Owns terminal access: starts the `cli.sock` server when `labs.terminalAccess` is on, stops
-/// it (and removes the socket) when it is turned off or the app quits, and ends every
-/// connection, prompt and approval window on lock, sleep, screen lock and session switch.
+/// Owns terminal access and the SSH agent: starts the `cli.sock` server when
+/// `labs.terminalAccess` is on, stops it (and removes the socket) when it is turned off or the
+/// app quits, and ends every connection, prompt and approval window on lock, sleep, screen lock
+/// and session switch.
 ///
-/// With an agent environment (the live app, signed), the flag also starts the XPC path
-/// (protocol 3, not used by any shipped tool yet): the terminal server's anonymous listener,
-/// PassStore Agent's registration with launchd, and the app's registration with the agent.
-/// Turning the flag off unregisters the agent; quitting the app does not, so the agent can
-/// open the app for the tool (X4, X5).
+/// With an agent environment (the live app, signed), the flags also start the XPC path (not
+/// used by any shipped tool yet): PassStore Agent's registration with launchd (as the job the
+/// flags ask for, `AgentJob`) and the app's link to the agent; with terminal access, the
+/// terminal server's anonymous listener; with `labs.sshAgent`, the SSH relay
+/// (`SSHAgentRelay`), which answers what the agent reads from `~/.passstore/agent.sock`. Both
+/// share one `VaultAccessService`: one policy, one prompt queue, one log. Turning both flags
+/// off unregisters the agent; quitting the app does not, so the agent can open the app for the
+/// tool and for ssh (X4, X5).
 @MainActor
 @Observable
 final class TerminalAccessController {
@@ -192,6 +198,10 @@ final class TerminalAccessController {
     @ObservationIgnored private(set) var server: IPCServer?
     @ObservationIgnored private(set) var xpcServer: XPCTerminalServer?
     @ObservationIgnored private(set) var agentLink: AgentLink?
+    @ObservationIgnored private(set) var sshRelay: SSHAgentRelay?
+    /// What is running: the flags `start` was called with, `nil` when stopped.
+    @ObservationIgnored private var running: (terminal: Bool, ssh: Bool)?
+    @ObservationIgnored private let sshKeySettings: SSHAgentKeySettings
     @ObservationIgnored private let agentEnvironment: TerminalAgentEnvironment?
     @ObservationIgnored private var registrationStore: AgentRegistration?
     /// The registration's last answer, mirrored on the main actor.
@@ -221,9 +231,11 @@ final class TerminalAccessController {
         makeAuthenticator: @escaping @MainActor () -> any ApprovalAuthenticating = { LocalAuthenticationApprovalAuthenticator() },
         describer: any IPCPeerDescribing = PeerInspector(source: AppProcessInfoSource()),
         readSessionState: @escaping () -> SystemSessionState = SystemSessionMonitor.currentSessionState,
-        agentEnvironment: TerminalAgentEnvironment? = nil
+        agentEnvironment: TerminalAgentEnvironment? = nil,
+        sshKeySettings: SSHAgentKeySettings? = nil
     ) {
         self.agentEnvironment = agentEnvironment
+        self.sshKeySettings = sshKeySettings ?? SSHAgentKeySettings(defaults: agentEnvironment?.defaults ?? .standard)
         self.monitor = SystemSessionMonitor(readState: readSessionState)
         self.settings = settings
         self.sessionManager = sessionManager
@@ -244,20 +256,29 @@ final class TerminalAccessController {
         refresh()
     }
 
-    /// Starts or stops the server to match the flag. With the flag off, PassStore Agent is
-    /// unregistered too (if this app registered it).
+    /// Starts or stops what the flags ask for. With both off, PassStore Agent is unregistered
+    /// too (if this app registered it). A change of either flag while running restarts the
+    /// whole path with the new set, and moves the agent to the job it now needs.
     func refresh() {
-        if settings.terminalAccessEnabled {
-            start()
-        } else {
+        let terminal = settings.terminalAccessEnabled
+        let ssh = settings.sshAgentEnabled
+        guard terminal || ssh else {
             stop(unregisteringAgent: true)
+            return
         }
+        if let running {
+            guard running.terminal != terminal || running.ssh != ssh else { return }
+            stop(unregisteringAgent: false)
+        }
+        start(terminal: terminal, ssh: ssh)
     }
 
-    /// The vault locked (including auto-lock): every connection, prompt and window ends.
+    /// The vault locked (including auto-lock): every connection, prompt and window ends, SSH
+    /// clients' too.
     func vaultDidLock() {
         server?.closeAllConnections()
         xpcServer?.closeAllConnections()
+        sshRelay?.closeAll()
         service?.handle(.vaultLocked)
     }
 
@@ -275,20 +296,24 @@ final class TerminalAccessController {
 
     // MARK: Start and stop
 
-    private func start() {
+    private func start(terminal: Bool, ssh: Bool) {
         guard service == nil else { return }
-        let socketSetup = makeSetup()
+        // The socket server serves terminal access only; the SSH agent exists only through
+        // PassStore Agent.
+        let socketSetup = terminal ? makeSetup() : nil
         let agentRequirements = agentEnvironment.map { $0.resolveRequirements() }
-        if case let .failure(reason) = socketSetup { status = .unavailable(reason.description) }
+        if case let .failure(reason)? = socketSetup { status = .unavailable(reason.description) }
         if case let .failure(reason)? = agentRequirements { agentStatus = .unavailable(reason.description) }
-        let socket = try? socketSetup.get()
+        if agentEnvironment == nil, ssh, !terminal { agentStatus = .unavailable("The SSH agent needs PassStore Agent, which this build does not include.") }
+        let socket = try? socketSetup?.get()
         let requirements = try? agentRequirements?.get()
         guard socket != nil || requirements != nil else { return }
 
         let monitor = self.monitor
         let authenticator = makeAuthenticator()
+        let vault = LiveVaultAccessReader(sessionManager: sessionManager, itemRepository: itemRepository)
         let service = VaultAccessService(
-            vault: LiveVaultAccessReader(sessionManager: sessionManager, itemRepository: itemRepository),
+            vault: vault,
             presenter: makePresenter(),
             authenticator: authenticator,
             timers: RunLoopApprovalTimers(),
@@ -321,50 +346,68 @@ final class TerminalAccessController {
             }
         }
         if let requirements, let agentEnvironment {
-            startAgentPath(requirements, environment: agentEnvironment, service: service)
+            startAgentPath(requirements, environment: agentEnvironment, service: service, vault: vault, terminal: terminal, ssh: ssh)
         }
-        guard server != nil || xpcServer != nil else { return }
+        guard server != nil || agentLink != nil else { return }
 
         self.service = service
+        running = (terminal, ssh)
         monitor.onEvent = { [weak self] event in self?.handleSystemEvent(event) }
         monitor.start()
     }
 
-    /// The terminal server's anonymous listener, the agent's registration with launchd, and
-    /// the app's registration with the agent.
+    /// The agent's registration with launchd, the app's link to the agent, and what it serves:
+    /// the terminal server's anonymous listener, the SSH relay.
     private func startAgentPath(
         _ requirements: TerminalAgentRequirements,
         environment: TerminalAgentEnvironment,
-        service: VaultAccessService
+        service: VaultAccessService,
+        vault: any VaultAccessReading,
+        terminal: Bool,
+        ssh: Bool
     ) {
         let build = Self.buildIdentity()
-        let xpcServer = XPCTerminalServer(
-            configuration: .init(app: build, peerRequirement: requirements.tool),
-            describer: describer,
-            handler: service
-        )
-        xpcServer.start()
-        let endpoint: XPCListenerEndpoint
-        do {
-            endpoint = try xpcServer.endpoint()
-        } catch {
-            xpcServer.stop()
-            agentStatus = .unavailable(String(describing: error))
-            return
+        var toolEndpoint: XPCListenerEndpoint?
+        if terminal {
+            let xpcServer = XPCTerminalServer(
+                configuration: .init(app: build, peerRequirement: requirements.tool),
+                describer: describer,
+                handler: service
+            )
+            xpcServer.start()
+            do {
+                toolEndpoint = try xpcServer.endpoint()
+            } catch {
+                xpcServer.stop()
+                agentStatus = .unavailable(String(describing: error))
+                return
+            }
+            self.xpcServer = xpcServer
         }
-        self.xpcServer = xpcServer
 
         // The link first: registering with launchd happens off the main thread and may take
         // seconds; an agent that is already registered gets the endpoint meanwhile (F4).
-        let link = AgentLink(build: build.build, retry: environment.retry) {
+        let link = AgentLink(build: build.build, agentRequirement: requirements.agent, retry: environment.retry) {
             try environment.makeClient(requirements.agent)
         }
         link.onStatusChange = { [weak self] _ in self?.updateAgentStatus() }
+        if ssh {
+            let relay = SSHAgentRelay(
+                access: service,
+                keyring: SSHAgentKeyring(vault: vault, settings: sshKeySettings),
+                describer: describer
+            ) { [weak link] message in
+                link?.send(message)
+            }
+            link.onRelayMessage = { [weak relay] message in relay?.receive(message) }
+            link.onLinkEnded = { [weak relay] in relay?.linkEnded() }
+            sshRelay = relay
+        }
         agentLink = link
         registrationState = .checking
-        link.start(endpoint: endpoint)
+        link.start(toolEndpoint: toolEndpoint)
         updateAgentStatus()
-        changeRegistration(environment, on: true)
+        changeRegistration(environment, job: AgentJob.wanted(terminalAccess: terminal, sshAgent: ssh))
     }
 
     private func agentRegistration(_ environment: TerminalAgentEnvironment) -> AgentRegistration {
@@ -379,14 +422,15 @@ final class TerminalAccessController {
         return registration
     }
 
-    /// Turns PassStore Agent's registration on or off, after any change still under way.
-    private func changeRegistration(_ environment: TerminalAgentEnvironment, on: Bool) {
+    /// Registers PassStore Agent as `job`, or unregisters it (`nil`), after any change still
+    /// under way.
+    private func changeRegistration(_ environment: TerminalAgentEnvironment, job: AgentJob?) {
         let registration = agentRegistration(environment)
         let previous = registrationTask
         registrationTask = Task { [weak self] in
             await previous?.value
-            let state = on ? await registration.turnOn() : await registration.turnOff()
-            self?.registrationChanged(to: state, on: on)
+            let state = if let job { await registration.turnOn(job) } else { await registration.turnOff() }
+            self?.registrationChanged(to: state, on: job != nil)
         }
     }
 
@@ -416,6 +460,9 @@ final class TerminalAccessController {
         server = nil
         agentLink?.stop()
         agentLink = nil
+        sshRelay?.linkEnded()
+        sshRelay = nil
+        running = nil
         xpcServer?.stop()
         xpcServer = nil
         service?.approvals.expireAll()
@@ -423,13 +470,14 @@ final class TerminalAccessController {
         status = .off
         agentStatus = .off
         if unregisteringAgent, let agentEnvironment {
-            changeRegistration(agentEnvironment, on: false)
+            changeRegistration(agentEnvironment, job: nil)
         }
     }
 
     private func handleSystemEvent(_ event: PolicyEvent) {
         server?.closeAllConnections()
         xpcServer?.closeAllConnections()
+        sshRelay?.closeAll()
         service?.handle(event)
     }
 
@@ -438,6 +486,7 @@ final class TerminalAccessController {
     private func observeFlag() {
         withObservationTracking {
             _ = settings.terminalAccessEnabled
+            _ = settings.sshAgentEnabled
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 self?.refresh()

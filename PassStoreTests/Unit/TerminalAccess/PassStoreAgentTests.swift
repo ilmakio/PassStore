@@ -128,12 +128,19 @@ struct AgentRegistrationTests {
     static let installed = AgentRegistrationRecord(build: "16", bundlePath: "/Applications/PassStore.app", signing: "developerTeam:ABCDE12345")
     static let oldCopy = AgentRegistrationRecord(build: "15", bundlePath: "/Users/someone/Downloads/PassStore.app", signing: "developerTeam:ABCDE12345")
 
+    /// The SSH job, never registered here: these tests are about the on-demand one.
+    let sshJob = FakeAgentServiceManager()
+
     func registration(
         _ fake: FakeAgentServiceManager,
         current: AgentRegistrationRecord = Self.installed,
         gone: Set<String> = []
     ) -> AgentRegistration {
-        AgentRegistration(service: { fake.make() }, defaults: defaults, current: { current }, copyIsGone: { gone.contains($0.bundlePath) })
+        let sshJob = sshJob
+        return AgentRegistration(
+            service: { $0 == .onDemand ? fake.make() : sshJob.make() },
+            defaults: defaults, current: { current }, copyIsGone: { gone.contains($0.bundlePath) }
+        )
     }
 
     var recorded: AgentRegistrationRecord? { AgentRegistrationRecord(defaults.dictionary(forKey: AgentRegistration.recordKey)) }
@@ -292,20 +299,24 @@ final class InProcessAgent {
     private(set) var clientsMade = 0
     var agentRequirement: XPCPeerCodeRequirement
     let build: String
+    /// The SSH socket's folder, when this agent serves one.
+    let sshDirectory: String?
 
-    init(build: String? = nil) throws {
+    init(build: String? = nil, sshDirectory: String? = nil) throws {
         let build = build ?? TerminalAccessController.buildIdentity().build
         self.build = build
+        self.sshDirectory = sshDirectory
         agentRequirement = try XPCTerminalServerTests.ownPin()
-        service = try Self.makeService(build: build)
+        service = try Self.makeService(build: build, sshDirectory: sshDirectory)
     }
 
-    static func makeService(build: String) throws -> AgentService {
+    static func makeService(build: String, sshDirectory: String? = nil) throws -> AgentService {
         let pin = try XPCTerminalServerTests.ownPin()
         let service = AgentService(
             configuration: .init(
                 appService: .anonymous, toolService: .anonymous, appRequirement: pin, toolRequirement: pin, build: build,
-                rendezvous: .init(launchTimeout: 600), idleExitAfter: nil
+                rendezvous: .init(launchTimeout: 600), idleExitAfter: nil,
+                sshSocket: sshDirectory.map { SSHSocketServer.Configuration(directory: $0) }
             ),
             launcher: NeverLaunches(),
             installedBuild: { build }
@@ -321,14 +332,15 @@ final class InProcessAgent {
             target: .endpoint(service.appEndpoint()),
             serverRequirement: requirement ?? agentRequirement,
             sendPolicy: .singleExchange,
-            maximumMessageBytes: AgentProtocol.maximumMessageBytes
+            maximumMessageBytes: AgentProtocol.maximumMessageBytes,
+            acceptsEndpoints: true
         )
     }
 
     /// The agent exits; launchd starts a new one on the next lookup.
     func restart() throws {
         service.stop()
-        service = try Self.makeService(build: build)
+        service = try Self.makeService(build: build, sshDirectory: sshDirectory)
     }
 
     func stop() { service.stop() }
@@ -382,8 +394,8 @@ struct AgentLinkTests {
         defer { agent.stop() }
         let listener = try Self.appListener()
         defer { listener.cancel() }
-        let link = AgentLink(build: agent.build, retry: Self.fastRetry) { try agent.makeClient() }
-        link.start(endpoint: try listener.endpoint())
+        let link = AgentLink(build: agent.build, agentRequirement: agent.agentRequirement, retry: Self.fastRetry) { try agent.makeClient() }
+        link.start(toolEndpoint: try listener.endpoint())
         #expect(await eventuallyAcrossThreads({ link.status == .registered }, timeout: 60))
         #expect(await eventuallyAcrossThreads({ agent.service.isAppRegistered }, timeout: 60))
         #expect(agent.clientsMade == 1)
@@ -398,9 +410,9 @@ struct AgentLinkTests {
         defer { agent.stop() }
         let listener = try Self.appListener()
         defer { listener.cancel() }
-        let link = AgentLink(build: agent.build, retry: Self.fastRetry) { try agent.makeClient() }
+        let link = AgentLink(build: agent.build, agentRequirement: agent.agentRequirement, retry: Self.fastRetry) { try agent.makeClient() }
         defer { link.stop() }
-        link.start(endpoint: try listener.endpoint())
+        link.start(toolEndpoint: try listener.endpoint())
         #expect(await eventuallyAcrossThreads({ link.status == .registered }, timeout: 60))
 
         try agent.restart()
@@ -417,9 +429,9 @@ struct AgentLinkTests {
         agent.agentRequirement = try XPCPeerCodeRequirement(.team("ABCDE12345", signingIdentifier: PassStoreSigningIdentifier.agent))
         let listener = try Self.appListener()
         defer { listener.cancel() }
-        let link = AgentLink(build: agent.build, retry: Self.fastRetry) { try agent.makeClient() }
+        let link = AgentLink(build: agent.build, agentRequirement: agent.agentRequirement, retry: Self.fastRetry) { try agent.makeClient() }
         defer { link.stop() }
-        link.start(endpoint: try listener.endpoint())
+        link.start(toolEndpoint: try listener.endpoint())
         #expect(await eventuallyAcrossThreads({ link.status == .impostor }, timeout: 60))
         #expect(await eventuallyAcrossThreads({ agent.clientsMade >= 2 }, timeout: 60))
         #expect(link.status != .registered)
@@ -437,21 +449,21 @@ struct AgentLinkTests {
         defer { secondListener.cancel() }
         var firstClients = 0
         var secondClients = 0
-        let first = AgentLink(build: agent.build, retry: Self.fastRetry) {
+        let first = AgentLink(build: agent.build, agentRequirement: agent.agentRequirement, retry: Self.fastRetry) {
             firstClients += 1
             return try agent.makeClient()
         }
         defer { first.stop() }
-        let second = AgentLink(build: agent.build, retry: Self.fastRetry) {
+        let second = AgentLink(build: agent.build, agentRequirement: agent.agentRequirement, retry: Self.fastRetry) {
             secondClients += 1
             return try agent.makeClient()
         }
         defer { second.stop() }
 
-        first.start(endpoint: try firstListener.endpoint())
+        first.start(toolEndpoint: try firstListener.endpoint())
         #expect(await eventuallyAcrossThreads({ first.status == .registered && agent.service.isAppRegistered }, timeout: 60))
         let registration = agent.service.registrationID
-        second.start(endpoint: try secondListener.endpoint())
+        second.start(toolEndpoint: try secondListener.endpoint())
         #expect(await eventuallyAcrossThreads({ second.status == .anotherInstanceRegistered }, timeout: 60))
         // Several of the second one's retries later, nothing has moved.
         #expect(await eventuallyAcrossThreads({ secondClients >= 3 }, timeout: 60))
@@ -472,9 +484,9 @@ struct AgentLinkTests {
         defer { agent.stop() }
         let listener = try Self.appListener()
         defer { listener.cancel() }
-        let link = AgentLink(build: "16", retry: Self.fastRetry) { try agent.makeClient() }
+        let link = AgentLink(build: "16", agentRequirement: try XPCTerminalServerTests.ownPin(), retry: Self.fastRetry) { try agent.makeClient() }
         defer { link.stop() }
-        link.start(endpoint: try listener.endpoint())
+        link.start(toolEndpoint: try listener.endpoint())
         #expect(await eventuallyAcrossThreads({ agent.clientsMade == 3 }, timeout: 60))
         #expect(await eventuallyAcrossThreads({ link.status == .otherBuild }, timeout: 60))
         try await Task.sleep(for: .milliseconds(400))
@@ -486,18 +498,18 @@ struct AgentLinkTests {
         let listener = try Self.appListener()
         defer { listener.cancel() }
         var attempts = 0
-        let link = AgentLink(build: "16", retry: Self.fastRetry) {
+        let link = AgentLink(build: "16", agentRequirement: try XPCTerminalServerTests.ownPin(), retry: Self.fastRetry) {
             attempts += 1
             throw XPCTransportError.closed
         }
         defer { link.stop() }
-        link.start(endpoint: try listener.endpoint())
+        link.start(toolEndpoint: try listener.endpoint())
         #expect(link.status == .agentUnavailable)
         #expect(await eventuallyAcrossThreads({ attempts >= 3 }, timeout: 60))
     }
 
-    @Test func retriesSlowDownUpToTheLimit() {
-        let link = AgentLink(build: "16", retry: .init(initialDelay: .seconds(1), maximumDelay: .seconds(60))) {
+    @Test func retriesSlowDownUpToTheLimit() throws {
+        let link = AgentLink(build: "16", agentRequirement: try XPCTerminalServerTests.ownPin(), retry: .init(initialDelay: .seconds(1), maximumDelay: .seconds(60))) {
             throw XPCTransportError.closed
         }
         #expect(link.retryDelay(afterFailures: 1) == .seconds(1))
@@ -519,23 +531,29 @@ struct TerminalAccessAgentTests {
         let controller: TerminalAccessController
         let agent: InProcessAgent
         let manager = FakeAgentServiceManager()
+        /// The SSH job's registration (`AgentJob.sshAgent`).
+        let sshManager = FakeAgentServiceManager()
         let defaults: UserDefaults
         var managersMade: Int { manager.managersMade }
 
-        init(ownIdentity: Observed<CodeIdentity>? = nil) throws {
+        let presenter = RecordingPresenter()
+
+        init(ownIdentity: Observed<CodeIdentity>? = nil, sshDirectory: String? = nil, describer: any IPCPeerDescribing = FixedDescriber()) throws {
             defaults = UserDefaults(suiteName: "PassStoreTerminalAccessAgentTests-\(UUID().uuidString)")!
             container = AppContainer(inMemory: true, defaults: defaults, pasteboard: PrivatePasteboard())
             container.sessionManager.createVaultSynchronously(password: "test-password-1")
-            let agent = try InProcessAgent()
+            let agent = try InProcessAgent(sshDirectory: sshDirectory)
             self.agent = agent
             let pin = try XPCTerminalServerTests.ownPin()
             let manager = manager
+            let sshManager = sshManager
+            let presenter = presenter
             var environment = TerminalAgentEnvironment(
                 resolveRequirements: {
                     if let ownIdentity { return TerminalAgentRequirements.resolve(ownIdentity: ownIdentity) }
                     return .success(TerminalAgentRequirements(tool: pin, agent: pin))
                 },
-                makeServiceManager: { manager.make() },
+                makeServiceManager: { job in job == .sshAgent ? sshManager.make() : manager.make() },
                 makeClient: { requirement in try MainActor.assumeIsolated { try agent.makeClient(requirement) } },
                 defaults: defaults
             )
@@ -549,11 +567,12 @@ struct TerminalAccessAgentTests {
                 clipboard: container.clipboard,
                 // No socket: only the XPC path runs.
                 makeSetup: { .failure(.needsSandboxContainer) },
-                makePresenter: { RecordingPresenter() },
+                makePresenter: { presenter },
                 makeAuthenticator: { FakeAuthenticator() },
-                describer: FixedDescriber(),
+                describer: describer,
                 readSessionState: { SystemSessionState() },
-                agentEnvironment: environment
+                agentEnvironment: environment,
+                sshKeySettings: SSHAgentKeySettings(defaults: defaults)
             )
         }
 
@@ -747,6 +766,27 @@ struct PassStoreAgentBundleTests {
         ])
         // The agent is found where its own code looks for itself.
         #expect(AgentHostApp.locate(executablePath: agent.path).map(\.build) == .success(TerminalAccessController.buildIdentity().build))
+    }
+
+    /// The job registered while the SSH agent is on: the same program and services, plus the
+    /// argument that serves the socket, started at login and restarted only after a failure (its
+    /// socket must exist while the app is closed, X3/X5).
+    @Test func theSSHJobsPlistKeepsTheAgentRunning() throws {
+        let app = Bundle.main.bundleURL
+        let plist = try Self.plist(at: app.appendingPathComponent("Contents/Library/LaunchAgents/\(PassStoreAgentNames.sshPlistName)"))
+        #expect(plist["Label"] as? String == PassStoreAgentNames.sshLabel)
+        #expect(plist["BundleProgram"] as? String == PassStoreAgentNames.bundleProgram)
+        #expect(plist["ProgramArguments"] as? [String] == ["PassStoreAgent", PassStoreAgentNames.sshAgentArgument])
+        #expect(plist["AssociatedBundleIdentifiers"] as? [String] == [PassStoreSigningIdentifier.app])
+        #expect(plist["MachServices"] as? [String: Bool] == [PassStoreAgentNames.appService: true, PassStoreAgentNames.toolService: true])
+        #expect(plist["RunAtLoad"] as? Bool == true)
+        #expect(plist["KeepAlive"] as? [String: Bool] == ["SuccessfulExit": false])
+        #expect(plist["LimitLoadToSessionType"] as? String == "Aqua")
+        #expect(plist["ProcessType"] as? String == "Interactive")
+        #expect(Set(plist.keys) == [
+            "Label", "BundleProgram", "ProgramArguments", "AssociatedBundleIdentifiers", "MachServices", "RunAtLoad", "KeepAlive",
+            "LimitLoadToSessionType", "ProcessType",
+        ])
     }
 
     /// X2: one more mach-lookup exception, for the agent's app-facing service only.

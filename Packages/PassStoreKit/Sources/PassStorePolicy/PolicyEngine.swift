@@ -13,7 +13,9 @@ import PassStoreIPC
 /// 2. `status` is then always allowed.
 /// 3. Origin (D11): remote, headless or undetermined lineage is denied without a prompt.
 /// 4. Session state: inactive console or locked screen is denied without a prompt.
-/// 5. Rate limits (§3.6): a blocked session, then the global cap.
+/// 5. Rate limits (§3.6): a blocked session, then the global cap. SSH identity listing has its
+///    own cap (`RateLimits.identityListingCap`): a client listing in a loop never starves
+///    signatures and tool requests, and they never starve it.
 /// 6. Request rules: forwarded agent (§5.5), D12 implicit variables, reserved names (§4.3).
 /// 7. Locked vault: `scan --staged` fails open (D10) or, with `--strict`, closed; SSH identity
 ///    listing needs an unlock only; everything else is a prompt that unlocks and approves.
@@ -32,6 +34,8 @@ public struct PolicyEngine: Sendable {
     private var epoch: UInt64 = 0
     /// Times of requests admitted past the global cap.
     private var admitted: [Date] = []
+    /// Times of SSH identity listings admitted past their own cap.
+    private var admittedListings: [Date] = []
     private var recentDenials: [RateLimitKey: [Date]] = [:]
     private var blocked: [RateLimitKey: Date] = [:]
     private var blockCauses: [RateLimitKey: String] = [:]
@@ -77,9 +81,15 @@ public struct PolicyEngine: Sendable {
         if let until = RateLimitKey.keys(for: session).compactMap({ blocked[$0] }).max() {
             return .deny(.sessionRateLimited(until: until))
         }
-        admitted.removeAll { $0 <= now - limits.globalInterval || $0 > now }
-        guard admitted.count < limits.globalRequestCap else { return .deny(.globalRateLimited) }
-        admitted.append(now)
+        if case .sshIdentities = request {
+            admittedListings.removeAll { $0 <= now - limits.globalInterval || $0 > now }
+            guard admittedListings.count < limits.identityListingCap else { return .deny(.globalRateLimited) }
+            admittedListings.append(now)
+        } else {
+            admitted.removeAll { $0 <= now - limits.globalInterval || $0 > now }
+            guard admitted.count < limits.globalRequestCap else { return .deny(.globalRateLimited) }
+            admitted.append(now)
+        }
 
         if let denial = Self.requestRuleViolation(request) { return .deny(denial) }
 
@@ -98,7 +108,7 @@ public struct PolicyEngine: Sendable {
 
         if case .sshIdentities = request { return .allow(.noApprovalNeeded) }
 
-        if let scope = Self.windowScope(for: request, session: session) {
+        if let scope = Self.windowScope(for: request, session: session, peer: peer) {
             pruneWindows(at: now)
             if let id = windows.values.filter({ $0.scope == scope && $0.isLive(at: now) }).map(\.id).min() {
                 windows[id]!.uses += 1
@@ -167,6 +177,7 @@ public struct PolicyEngine: Sendable {
         blockCauses.removeAll()
         recentDenials.removeAll()
         admitted.removeAll()
+        admittedListings.removeAll()
     }
 
     // MARK: - Events, revocation, settings
@@ -202,8 +213,9 @@ public struct PolicyEngine: Sendable {
 
     // MARK: - Rules
 
-    /// D4: which requests can be covered by a window, and by what scope.
-    public static func windowScope(for request: AccessRequest, session: SessionAnchor) -> WindowScope? {
+    /// D4: which requests can be covered by a window, and by what scope. `peer` is the
+    /// requester: an SSHSIG window is bound to its program (`SSHSignatureRequester`).
+    public static func windowScope(for request: AccessRequest, session: SessionAnchor, peer: PeerDescription) -> WindowScope? {
         switch request {
         case .status, .get, .copy, .scanPaths, .sshIdentities:
             return nil
@@ -240,7 +252,12 @@ public struct PolicyEngine: Sendable {
             case .authentication(_, nil, _), .unrecognized:
                 return nil
             case let .signature(namespace):
-                return .sshSignature(session: session, keyFingerprint: sign.keyFingerprint, namespace: namespace)
+                // SSHSIG data carries no host key and no session binding, so the forwarding
+                // state is always unknown: the window is bound to the program that asked too,
+                // and never covers `ssh` itself (a connection that never binds, such as an
+                // `ssh -A` session, could otherwise sign through a window `ssh-keygen` opened).
+                guard let requester = SSHSignatureRequester(peer) else { return nil }
+                return .sshSignature(session: session, keyFingerprint: sign.keyFingerprint, namespace: namespace, requester: requester)
             }
         }
     }
@@ -295,7 +312,7 @@ public struct PolicyEngine: Sendable {
         nextPromptID += 1
 
         var offer: WindowOffer?
-        if let scope = Self.windowScope(for: request, session: session), let limits = settings.effectiveLimits(for: scope.kind) {
+        if let scope = Self.windowScope(for: request, session: session, peer: peer), let limits = settings.effectiveLimits(for: scope.kind) {
             offer = WindowOffer(scope: scope, duration: limits.duration, maximumUses: limits.maximumUses)
         }
 
