@@ -34,7 +34,7 @@
 #   Unsigned builds (CODE_SIGNING_ALLOWED=NO, as in CI) skip the signature checks and say so.
 #
 # App Store variant (build setting PASSSTORE_APP_STORE=YES, R7): the opposite. Every helper (the
-# agent and the tool), the agent's plist and the Contents/Library/LaunchAgents folder must be
+# agent and the tool), the agent's plists and the Contents/Library/LaunchAgents folder must be
 # absent (strip-agent-for-app-store.sh removed them), and on a signed build the app's
 # entitlements must not name <bundle id>.agent.app.
 #
@@ -146,9 +146,9 @@ if [[ $APP_STORE -eq 1 ]]; then
     if grep -q "\.agent\.app</string>" <<<"$app_entitlements"; then
       fail "the App Store variant's entitlements name PassStore Agent's service (.agent.app)"
     fi
-    echo "verify-embedded-helpers: App Store variant without PassStore Agent, passstore, the agent's plist or its mach-lookup exception"
+    echo "verify-embedded-helpers: App Store variant without PassStore Agent, passstore, the agent's plists or its mach-lookup exception"
   else
-    echo "note: code signing disabled; App Store variant has no PassStore Agent, passstore or agent plist (entitlements not checked: unsigned build)"
+    echo "note: code signing disabled; App Store variant has no PassStore Agent, passstore or the agent's plists (entitlements not checked: unsigned build)"
   fi
   exit 0
 fi

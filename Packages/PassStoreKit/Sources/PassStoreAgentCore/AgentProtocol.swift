@@ -30,6 +30,16 @@ import Foundation
 /// app connects there holding the agent to its requirement, and sends its endpoint only once
 /// the agent has answered on that connection (`AgentLinkAppMessage`).
 ///
+/// `endpoint` with `launch: false` (`endpointIfRunning`) never opens the app: without a
+/// registration it is answered `notRunning`. A registration attached without the terminal
+/// endpoint (the SSH agent on, terminal access off) answers every `endpoint` request
+/// `terminalAccessOff` at once, with or without `launch`, and opens nothing.
+///
+/// SSH clients that arrive while the app is closed wait in the same `AgentRendezvous` as tools
+/// and count toward the same `maximumWaiters`. So while the app is being opened for an SSH
+/// client, a `launch: false` request (`status`, `scan --staged`) is still told `notRunning`,
+/// and when SSH clients fill the waiting room a tool is told `busy`.
+///
 /// No message carries a secret, a reference or a path: the agent never sees what the tool asks
 /// the app.
 public enum AgentProtocol {

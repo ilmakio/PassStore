@@ -95,8 +95,8 @@ struct AgentServiceTests {
 
         // Once the app is registered, the same request gets the endpoint.
         let app = try FakeApp()
-        let registration = try app.register(with: agent)
-        #expect(await registration.reply() == .registered)
+        let registration = try await app.register(with: agent)
+        #expect(registration.isAttached)
         let second = try ToolClient(agent)
         try second.client.send(AgentCodec.encode(AgentToolRequest.endpointIfRunning))
         #expect(await second.finalReply() == .endpoint)
@@ -323,6 +323,25 @@ struct AgentServiceTests {
         #expect(await tool.finalReply() == .appUnavailable(.terminalAccessOff))
         #expect(tool.endpoint == nil)
         #expect(agent.launcher.openCount == 0)
+    }
+
+    /// The same with `launch: false` (`status`, `scan --staged`) and with `launch` (any other
+    /// command): an SSH-only registration answers `terminalAccessOff` at once, and nothing is
+    /// opened or waited for.
+    @Test func anSSHOnlyAppAnswersTerminalAccessOffWithoutOpening() async throws {
+        let agent = try Agent(launchTimeout: 120)
+        let app = try FakeApp()
+        let registration = try await app.register(with: agent, terminal: false)
+        #expect(registration.isAttached)
+        for request in [AgentToolRequest.endpointIfRunning, .endpoint] {
+            let tool = try ToolClient(agent)
+            try tool.client.send(AgentCodec.encode(request))
+            #expect(await tool.firstReply() == .appUnavailable(.terminalAccessOff))
+            #expect(await tool.waitForClose() != nil)
+            #expect(tool.endpoint == nil)
+        }
+        #expect(agent.launcher.openCount == 0)
+        #expect(agent.service.waitingToolCount == 0)
     }
 
     @Test func onlyTheAppMayRegister() async throws {

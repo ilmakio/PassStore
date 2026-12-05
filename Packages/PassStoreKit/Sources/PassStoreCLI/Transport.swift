@@ -241,7 +241,9 @@ enum AgentLookup {
     }
 
     /// The Mach service did not answer at all: the agent is not registered with launchd, so
-    /// terminal access is off, or this is not the Mac's graphical login session.
+    /// neither terminal access nor the SSH agent is on, or this is not the Mac's graphical
+    /// login session. With the SSH agent on, its plist declares `….agent.cli` too, and terminal
+    /// access off arrives as `appUnavailable(terminalAccessOff)` instead.
     static let notAvailable = CLIFailure(
         .appUnavailable,
         "PassStore's terminal access is not available.",
@@ -274,6 +276,12 @@ enum AgentLookup {
             CLIFailure(.appUnavailable, "PassStore Agent could not open PassStore.", details: ["Open PassStore yourself, then run the command again."])
         case .busy:
             CLIFailure(.appUnavailable, "Too many passstore commands are waiting for PassStore to start. Try again in a moment.")
+        case .terminalAccessOff:
+            CLIFailure(
+                .appUnavailable,
+                "PassStore is open but terminal access is off.",
+                details: ["Turn on terminal access in PassStore's settings, then run the command again."]
+            )
         }
     }
 }

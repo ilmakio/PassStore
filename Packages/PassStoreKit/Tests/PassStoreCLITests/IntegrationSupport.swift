@@ -348,16 +348,47 @@ final class Rendezvous: @unchecked Sendable {
         if registered { try register() }
     }
 
-    /// Registers the app's endpoint with the agent, as `AgentLink` does.
+    /// Registers with the agent as `AgentLink` does: `register` on the Mach service; on
+    /// `registered`, the link: `hello`, `ready`, then `attach` with the app's endpoint,
+    /// `attached`. Returns at once; `waitUntilRegistered` waits for the attach.
     func register() throws {
         let client = try XPCMessageClient(
             target: .endpoint(agent.appEndpoint()),
             serverRequirement: try Pins.own(),
             sendPolicy: .singleExchange,
-            maximumMessageBytes: AgentProtocol.maximumMessageBytes
+            maximumMessageBytes: AgentProtocol.maximumMessageBytes,
+            acceptsEndpoints: true
         )
-        try client.send(AgentCodec.encode(AgentAppRequest.register(build: "16")), endpoint: app.endpoint)
         lock.withLock { registrations.append(client) }
+        let events = client.events
+        let appEndpoint = try app.endpoint
+        try client.send(AgentCodec.encode(AgentAppRequest.register(build: "16")))
+        Task { [weak self] in
+            var linkEndpoint: XPCListenerEndpoint?
+            for await event in events {
+                if case let .message(payload, endpoint) = event,
+                   (try? AgentCodec.decodeAppReply(payload)) == .registered {
+                    linkEndpoint = endpoint
+                }
+                break
+            }
+            guard let self, let linkEndpoint else { return }
+            guard let link = try? XPCMessageClient(
+                target: .endpoint(linkEndpoint),
+                serverRequirement: try Pins.own(),
+                sendPolicy: .session,
+                maximumMessageBytes: AgentLinkProtocol.maximumMessageBytes
+            ) else { return }
+            lock.withLock { registrations.append(link) }
+            let linkEvents = link.events
+            try? link.send(AgentLinkCodec.encode(AgentLinkAppMessage.hello))
+            for await event in linkEvents {
+                guard case let .message(payload, _) = event else { return }
+                if (try? AgentLinkCodec.decodeAgentMessage(payload)) == .ready {
+                    try? link.send(AgentLinkCodec.encode(AgentLinkAppMessage.attach(terminal: true)), endpoint: appEndpoint)
+                }
+            }
+        }
     }
 
     /// Settings that send the tool to this agent, holding agent and app to this process.

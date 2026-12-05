@@ -14,7 +14,8 @@ import Foundation
 ///   the tools waiting together (X4). A launch older than `launchTimeout` no longer counts as
 ///   running: a request after it opens the app again, even while earlier tools still wait.
 ///   The agent opens only its own bundle; nothing in a message names what to open.
-/// - **Bounds.** At most `maximumWaiters` tools wait at once; one more is told `busy`.
+/// - **Bounds.** At most `maximumWaiters` tools wait at once; one more is told `busy`. The
+///   agent's SSH clients wait here too (`AgentService`), so they share this bound with tools.
 ///
 /// Generic over the endpoint and the tool's key so tests can use plain values.
 public struct AgentRendezvous<Endpoint, Tool: Hashable> {
