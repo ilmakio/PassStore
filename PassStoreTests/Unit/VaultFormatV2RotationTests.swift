@@ -83,7 +83,7 @@ struct VaultFormatV2RotationTests {
             memoryStore: memoryStore,
             keys: keys,
             localState: VaultFormatV2LocalState(defaults: defaults),
-            items: SecretItemRepository(store: memoryStore, settings: settings),
+            items: SecretItemRepository(store: memoryStore, settings: settings) { .unrestricted },
             defaults: defaults
         )
     }

@@ -87,7 +87,7 @@ struct VaultFormatV2RotationCrashTests {
             formatV2Policy: policy,
             formatV2KeyStore: keys
         )
-        return App(manager: manager, memoryStore: memoryStore, items: SecretItemRepository(store: memoryStore, settings: settings))
+        return App(manager: manager, memoryStore: memoryStore, items: SecretItemRepository(store: memoryStore, settings: settings) { .unrestricted })
     }
 
     private static func save(_ title: String, in app: App) throws {
