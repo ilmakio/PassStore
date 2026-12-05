@@ -9,6 +9,18 @@ enum SharingCopy {
 
 // MARK: - Settings section
 
+/// Why sharing is off in this vault, where the owner looks for it. Shows nothing when it is on.
+struct SharingUnavailableNote: View {
+    let sharing: SharingViewModel
+
+    var body: some View {
+        if let text = sharing.unavailableNoteText {
+            VaultNote(text: text, tone: .warning)
+                .accessibilityIdentifier("sharing-unavailable-note")
+        }
+    }
+}
+
 /// "Sharing" in Settings → Data: the way to the sharing key and the contacts.
 struct SharingSettingsSection: View {
     @Bindable var viewModel: VaultViewModel
@@ -21,6 +33,8 @@ struct SharingSettingsSection: View {
     var body: some View {
         VaultSection("Sharing", systemImage: "paperplane") {
             VaultNote(text: "Send items to another PassStore user, encrypted with post-quantum encryption so only they can open them. Your sharing key and your contacts are kept inside this vault.")
+
+            SharingUnavailableNote(sharing: sharing)
 
             if let fingerprint = sharing.myFingerprint {
                 LabeledContent("Your fingerprint") {
@@ -35,6 +49,8 @@ struct SharingSettingsSection: View {
                 Button("My Sharing Key…") { isShowingKey = true }
                     .buttonStyle(VaultButtonStyle(.secondary))
                     .controlSize(.small)
+                    // Off with sharing, unless there is a key to look at.
+                    .disabled(!sharing.isAvailable && !sharing.hasIdentity)
                     .accessibilityIdentifier("settings-sharing-key")
 
                 Button(sharing.contacts.isEmpty ? "Contacts…" : "Contacts (\(sharing.contacts.count))…") {
@@ -42,6 +58,7 @@ struct SharingSettingsSection: View {
                 }
                 .buttonStyle(VaultButtonStyle(.secondary))
                 .controlSize(.small)
+                .disabled(!sharing.isAvailable && sharing.contacts.isEmpty)
                 .accessibilityIdentifier("settings-sharing-contacts")
 
                 Spacer(minLength: 0)
@@ -80,7 +97,7 @@ struct MySharingKeySheet: View {
         ) {
             Button("Reset Sharing Key…") { isConfirmingReset = true }
                 .buttonStyle(VaultButtonStyle(.destructive))
-                .disabled(!sharing.hasIdentity)
+                .disabled(!sharing.hasIdentity || !sharing.isAvailable)
                 .accessibilityIdentifier("sharing-key-reset")
 
             Spacer(minLength: 0)
@@ -101,6 +118,7 @@ struct MySharingKeySheet: View {
 
             VaultSection("Public key", systemImage: "square.and.arrow.up") {
                 VaultNote(text: "Safe to send over any channel: it only lets people encrypt to you. What protects you is comparing the fingerprint.")
+                SharingUnavailableNote(sharing: sharing)
                 HStack(spacing: VaultSpacing.s) {
                     Button("Copy Public Key") { sharing.copyMyPublicKey() }
                         .buttonStyle(VaultButtonStyle(.secondary))
@@ -110,6 +128,7 @@ struct MySharingKeySheet: View {
                         .accessibilityIdentifier("sharing-key-save")
                     Spacer(minLength: 0)
                 }
+                .disabled(!sharing.isAvailable)
             }
 
             VaultSection("Where it is kept", systemImage: "lock") {
@@ -165,6 +184,7 @@ struct SharingContactsSheet: View {
         ) {
             Button("Add Contact…") { isAddingContact = true }
                 .buttonStyle(VaultButtonStyle(.secondary))
+                .disabled(!sharing.isAvailable)
                 .accessibilityIdentifier("sharing-contacts-add")
 
             Spacer(minLength: 0)
@@ -181,6 +201,7 @@ struct SharingContactsSheet: View {
                 )
                 .frame(maxWidth: .infinity)
             } else {
+                SharingUnavailableNote(sharing: sharing)
                 VaultSection("Saved", systemImage: "person.2") {
                     ForEach(sharing.contacts) { contact in
                         contactRow(contact)
@@ -232,7 +253,9 @@ struct SharingContactsSheet: View {
                 if contact.isVerified {
                     Button("Mark as Not Verified") { sharing.setVerified(false, contactID: contact.id) }
                 } else {
+                    // Trusting a key is using sharing; taking trust away or removing is not.
                     Button("Mark as Verified") { sharing.setVerified(true, contactID: contact.id) }
+                        .disabled(!sharing.isAvailable)
                 }
                 Divider()
                 Button("Remove…", role: .destructive) { contactPendingRemoval = contact }
@@ -241,6 +264,7 @@ struct SharingContactsSheet: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
+            .disabled(!sharing.canRemoveSharingData)
             .accessibilityLabel("Actions for \(contact.name)")
         }
         .accessibilityElement(children: .contain)

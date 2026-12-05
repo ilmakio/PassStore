@@ -14,7 +14,9 @@ struct MainWindowDropTests {
 
     // MARK: - Fixtures
 
-    private func makeContainer(_ label: String) -> AppContainer {
+    private func makeContainer(_ label: String, formatV2: Bool = false) -> AppContainer {
+        // Opening a share needs a format 2 vault.
+        if formatV2 { return FormatTestContainers.formatV2("MainWindowDrops-\(label)") }
         let container = AppContainer(
             inMemory: true,
             defaults: UserDefaults(suiteName: "MainWindowDrops-\(label)-\(UUID().uuidString)")!,
@@ -81,8 +83,8 @@ struct MainWindowDropTests {
         let globex: WorkspaceEntity
     }
 
-    private func makeFixture(_ label: String) throws -> Fixture {
-        let container = makeContainer(label)
+    private func makeFixture(_ label: String, formatV2: Bool = false) throws -> Fixture {
+        let container = makeContainer(label, formatV2: formatV2)
         let viewModel = VaultViewModel(container: container)
         let acme = try #require(viewModel.createWorkspace(workspaceDraft("Acme", environments: ["Dev", "Prod"])))
         let globex = try #require(viewModel.createWorkspace(workspaceDraft("Globex", environments: ["Staging"])))
@@ -221,7 +223,7 @@ struct MainWindowDropTests {
     }
 
     @Test func aSharedFileOpensOpenSharedSecretsWithTheFileStaged() async throws {
-        let fixture = try makeFixture("Share")
+        let fixture = try makeFixture("Share", formatV2: true)
         let folder = try TemporaryFolder()
         let file = try folder.file("from-alice.pshare", contents: Data([0x50, 0x53, 0x48]))
 
@@ -230,6 +232,19 @@ struct MainWindowDropTests {
         #expect(outcome == .openedSharedSecrets)
         #expect(fixture.viewModel.activeSheet?.id == VaultSheet.openSharedSecrets.id)
         #expect(fixture.viewModel.sharing.stagedShareName == "from-alice.pshare")
+    }
+
+    @Test func aSharedFileDroppedOnAFormat1VaultSaysWhySharingIsOff() async throws {
+        let fixture = try makeFixture("ShareFormat1")
+        let folder = try TemporaryFolder()
+        let file = try folder.file("from-alice.pshare", contents: Data([0x50, 0x53, 0x48]))
+
+        let outcome = await fixture.viewModel.handleDroppedFiles([file], on: .window)
+
+        #expect(outcome == .refused)
+        #expect(fixture.viewModel.activeSheet == nil)
+        #expect(fixture.viewModel.sharing.stagedShareName == nil)
+        #expect(fixture.viewModel.alertTitle == "Sharing Needs the New Vault Format")
     }
 
     @Test func nothingIsAcceptedWhileLockedDuringSetupOrBehindASheet() async throws {

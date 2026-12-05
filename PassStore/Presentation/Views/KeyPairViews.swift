@@ -5,7 +5,7 @@ import SwiftUI
 
 /// The part of the new / edit sheet that makes or takes in the key of a Key Pair item.
 ///
-/// It fills the item's fields rather than holding a key of its own: once Generate returns, the
+/// It fills the item's fields rather than holding a key of its own: once a generation finishes, the
 /// draft is the only place the private key exists, and Cancel drops it with the rest of the
 /// sheet.
 struct KeyPairEditorSection: View {
@@ -48,17 +48,26 @@ struct KeyPairEditorSection: View {
 
             HStack(spacing: VaultSpacing.s) {
                 Button(holdsKey ? "Regenerate…" : "Generate Key Pair") {
-                    model.requestGeneration(into: &draft)
+                    model.requestGeneration(into: $draft)
                 }
                 .buttonStyle(VaultButtonStyle(.secondary))
+                .disabled(model.isGenerating)
                 .accessibilityIdentifier("keypair-generate")
 
                 Button("Paste Private Key") {
                     model.requestImport(NSPasteboard.general.string(forType: .string) ?? "", into: &draft)
                 }
                 .buttonStyle(VaultButtonStyle(.secondary))
+                .disabled(model.isGenerating)
                 .help("Reads an unencrypted OpenSSH Ed25519 key in full; anything else is stored as pasted")
                 .accessibilityIdentifier("keypair-paste-private-key")
+
+                if model.isGenerating {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("Generating key pair")
+                        .accessibilityIdentifier("keypair-generating")
+                }
 
                 Spacer(minLength: 0)
             }
@@ -85,7 +94,7 @@ struct KeyPairEditorSection: View {
             titleVisibility: .visible
         ) {
             Button("Replace Private Key", role: .destructive) {
-                model.confirmReplacement(into: &draft)
+                model.confirmReplacement(into: $draft)
             }
             Button("Cancel", role: .cancel) {
                 model.cancelReplacement()
@@ -93,6 +102,7 @@ struct KeyPairEditorSection: View {
         } message: {
             Text(KeyPairEditorModel.replaceConfirmationMessage)
         }
+        .onDisappear { model.cancelGeneration() }
     }
 
     private func algorithmRow(_ algorithm: KeyPairAlgorithm) -> some View {

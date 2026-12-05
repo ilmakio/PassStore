@@ -650,8 +650,73 @@ struct ImportPreview {
     let identicalItemCount: Int
     /// True for legacy v1/v2 exports, which carry items only — no settings, no workspaces.
     let isLegacyFormat: Bool
+    /// What a format 1 vault takes differently from the backup. Empty for a format 2 vault.
+    var formatAdjustment = ImportFormatAdjustment()
 
     var newItemCount: Int { max(0, itemCount - conflictingItemCount - identicalItemCount) }
+}
+
+/// What restoring a backup changes or leaves out because the vault is still format 1 (vault
+/// format v2, decision 6).
+///
+/// PassStore 1.x turns Key Pair items into Generic Secrets and drops the sharing key and contacts
+/// the next time it saves a format 1 vault. So a restore into one does that up front, and the
+/// preview says so before anything is written: Key Pair items and templates arrive as Generic
+/// Secrets with the same fields and values (nothing secret is lost, and the type can be set back
+/// after the upgrade), and the backup's sharing data stays out, leaving the vault's own.
+struct ImportFormatAdjustment: Equatable {
+    /// Key Pair items restored as Generic Secrets by a replace: all of the backup's.
+    var keyPairItemsReplacing = 0
+    /// The same for a merge, which skips the ones the vault already holds.
+    var keyPairItemsMerging = 0
+    /// Key Pair templates restored as Generic Secret templates by a replace, and by a merge.
+    var keyPairTemplatesReplacing = 0
+    var keyPairTemplatesMerging = 0
+    /// The backup holds a sharing key, which a replace leaves out.
+    var leavesOutSharingKey = false
+    /// Contacts in the backup, which a replace leaves out.
+    var leftOutContacts = 0
+
+    /// What the preview says for `mode`; nil when the restore changes nothing. A merge never takes
+    /// the backup's sharing data, whatever the format, so only a replace mentions it.
+    func notice(for mode: ImportPreview.Mode) -> String? {
+        let keyPairItems = mode == .replace ? keyPairItemsReplacing : keyPairItemsMerging
+        let keyPairTemplates = mode == .replace ? keyPairTemplatesReplacing : keyPairTemplatesMerging
+        var parts: [String] = []
+        if keyPairItems > 0 {
+            parts.append(keyPairItems == 1
+                ? "1 Key Pair item will be restored as a Generic Secret"
+                : "\(keyPairItems) Key Pair items will be restored as Generic Secrets")
+        }
+        if keyPairTemplates > 0 {
+            parts.append(keyPairTemplates == 1
+                ? "1 Key Pair template will be restored as a Generic Secret template"
+                : "\(keyPairTemplates) Key Pair templates will be restored as Generic Secret templates")
+        }
+        if mode == .replace, let sharing = leftOutSharing {
+            parts.append(sharing)
+        }
+        guard !parts.isEmpty else { return nil }
+        let sentence = Self.joined(parts)
+        return sentence.prefix(1).uppercased() + sentence.dropFirst()
+            + ", because this vault is still in the PassStore 1 format. "
+            + "Restoring this backup again after the vault is upgraded brings everything back as it is in the backup."
+    }
+
+    private var leftOutSharing: String? {
+        let contacts = leftOutContacts == 1 ? "1 contact" : "\(leftOutContacts) contacts"
+        switch (leavesOutSharingKey, leftOutContacts > 0) {
+        case (true, true): return "the backup’s sharing key and \(contacts) are left out"
+        case (true, false): return "the backup’s sharing key is left out"
+        case (false, true): return "the backup’s \(contacts) \(leftOutContacts == 1 ? "is" : "are") left out"
+        case (false, false): return nil
+        }
+    }
+
+    private static func joined(_ parts: [String]) -> String {
+        guard parts.count > 1 else { return parts.first ?? "" }
+        return parts.dropLast().joined(separator: ", ") + " and " + (parts.last ?? "")
+    }
 }
 
 /// Result of applying an import, for the confirmation message.

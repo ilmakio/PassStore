@@ -1670,7 +1670,10 @@ final class VaultViewModel {
     /// the error is shown; otherwise later edits can target detached, stale objects.
     private func handleMutationFailure(_ error: Error) {
         reload()
-        presentFailure("Couldn’t Save Changes", message: error.localizedDescription)
+        // A feature this vault does not allow has its own title, so the alert says why rather
+        // than reporting a failed save.
+        let title = (error as? VaultFeatureUnavailableError)?.title ?? "Couldn’t Save Changes"
+        presentFailure(title, message: error.localizedDescription)
     }
 
     /// Invalidates the filtered-list cache without re-reading the store.
@@ -4662,9 +4665,15 @@ final class VaultViewModel {
             )
             var identical = 0
             var conflicting = 0
+            var identicalIDs: Set<UUID> = []
             for incoming in backup.vault.items {
                 guard let current = existing[incoming.id] else { continue }
-                if Self.isSameContent(current, incoming) { identical += 1 } else { conflicting += 1 }
+                if isAlreadyRestored(incoming, as: current) {
+                    identical += 1
+                    identicalIDs.insert(incoming.id)
+                } else {
+                    conflicting += 1
+                }
             }
             return ImportPreview(
                 itemCount: backup.vault.items.count,
@@ -4674,9 +4683,13 @@ final class VaultViewModel {
                 fileName: fileName,
                 conflictingItemCount: conflicting,
                 identicalItemCount: identical,
-                isLegacyFormat: false
+                isLegacyFormat: false,
+                formatAdjustment: formatAdjustment(for: backup.vault, skippedByMerge: identicalIDs)
             )
         case let .legacyItems(payloads):
+            let keyPairItems = restoreConvertsKeyPairs
+                ? payloads.filter { Self.legacyItemType(of: $0).requiredFormatFeature == .keyPairs }.count
+                : 0
             return ImportPreview(
                 itemCount: payloads.count,
                 workspaceCount: Set(payloads.compactMap(\.workspaceName)).count,
@@ -4685,7 +4698,11 @@ final class VaultViewModel {
                 fileName: fileName,
                 conflictingItemCount: 0,
                 identicalItemCount: 0,
-                isLegacyFormat: true
+                isLegacyFormat: true,
+                formatAdjustment: ImportFormatAdjustment(
+                    keyPairItemsReplacing: keyPairItems,
+                    keyPairItemsMerging: keyPairItems
+                )
             )
         }
     }
@@ -4779,8 +4796,14 @@ final class VaultViewModel {
             // audit trail therefore does not describe this vault's current credential.
             var replacement = backup.vault
             replacement.masterPasswordHistory = container.memoryStore.masterPasswordHistory
-            // A backup from before sharing was used must not cost this vault its sharing key.
-            if replacement.sharing == nil { replacement.sharing = container.memoryStore.sharing }
+            // A backup from before sharing was used must not cost this vault its sharing key. A
+            // format 1 vault never takes the backup's: it may not hold sharing data it does not
+            // already have, so it keeps its own.
+            if replacement.sharing == nil || restoreKeepsLocalSharing {
+                replacement.sharing = container.memoryStore.sharing
+            }
+            replacement.items = replacement.items.map(admittedItem)
+            replacement.customTemplates = replacement.customTemplates.map(admittedTemplate)
             try container.memoryStore.replaceContents(with: replacement)
             container.settings.applySettings(from: backup.settings)
             // The restored preference and the Keychain entry must not disagree: a backup that
@@ -4804,7 +4827,9 @@ final class VaultViewModel {
         _ sourceSnapshot: VaultSnapshot,
         coalescingWorkspaceNames: Bool = false
     ) throws -> ImportOutcome {
-        let snapshot = container.memoryStore.normalizedSnapshotCopy(sourceSnapshot)
+        var snapshot = container.memoryStore.normalizedSnapshotCopy(sourceSnapshot)
+        // Templates are converted up front; items below, after the check for ones already here.
+        snapshot.customTemplates = snapshot.customTemplates.map(admittedTemplate)
         var merged = container.memoryStore.makeSnapshot()
         var addedWorkspaces = 0
         var workspaceRemap: [UUID: UUID] = [:]
@@ -4930,19 +4955,20 @@ final class VaultViewModel {
                 templateID: incoming.templateID.flatMap { templateRemap[$0] ?? $0 }
             )
             if let current = merged.items.first(where: { $0.id == incoming.id }) {
-                if Self.isSameContent(current, remapped) {
+                if isAlreadyRestored(remapped, as: current) {
                     skipped += 1
                     continue
                 }
+                let admitted = admittedItem(remapped)
                 var attempt = 0
                 while true {
                     let conflictID = Self.deterministicImportedID(
-                        for: remapped,
+                        for: admitted,
                         namespace: "item-conflict",
                         attempt: attempt
                     )
                     let conflict = Self.copyItem(
-                        remapped,
+                        admitted,
                         id: conflictID,
                         title: "\(incoming.title) (imported)"
                     )
@@ -4963,7 +4989,7 @@ final class VaultViewModel {
 
             // Different stable IDs represent different records, even when every visible value
             // matches. Collapsing by content silently deleted intentional duplicate secrets.
-            merged.items.append(remapped)
+            merged.items.append(admittedItem(remapped))
             added += 1
         }
 
@@ -4981,13 +5007,14 @@ final class VaultViewModel {
         _ item: SecretItemSnapshot,
         id: UUID? = nil,
         title: String? = nil,
+        typeRawValue: String? = nil,
         workspaceID: UUID?? = nil,
         templateID: UUID?? = nil
     ) -> SecretItemSnapshot {
         SecretItemSnapshot(
             id: id ?? item.id,
             title: title ?? item.title,
-            typeRawValue: item.typeRawValue,
+            typeRawValue: typeRawValue ?? item.typeRawValue,
             environmentRawValue: item.environmentRawValue,
             customEnvironmentName: item.customEnvironmentName,
             notes: item.notes,
@@ -5244,16 +5271,97 @@ final class VaultViewModel {
         return false
     }
 
-    private static func copyTemplate(_ template: TemplateSnapshot, id: UUID, name: String) -> TemplateSnapshot {
+    private static func copyTemplate(
+        _ template: TemplateSnapshot,
+        id: UUID,
+        name: String,
+        itemTypeRawValue: String? = nil
+    ) -> TemplateSnapshot {
         TemplateSnapshot(
             id: id,
-            itemTypeRawValue: template.itemTypeRawValue,
+            itemTypeRawValue: itemTypeRawValue ?? template.itemTypeRawValue,
             name: name,
             createdAt: template.createdAt,
             updatedAt: template.updatedAt,
             fieldDefinitions: template.fieldDefinitions,
             unknownMembers: template.unknownMembers
         )
+    }
+
+    // MARK: Restoring into a format 1 vault
+
+    /// A format 1 vault takes Key Pair items and templates as Generic Secrets (vault format v2,
+    /// decision 6). Backups, legacy exports and merges write whole snapshots, past the item
+    /// repository's check, so this is their copy of that rule. See `ImportFormatAdjustment`.
+    private var restoreConvertsKeyPairs: Bool {
+        capabilities.availability(of: .keyPairs) == .needsFormatUpgrade
+    }
+
+    /// A format 1 vault keeps its own sharing key and contacts and never takes a backup's.
+    private var restoreKeepsLocalSharing: Bool {
+        capabilities.availability(of: .sharing) == .needsFormatUpgrade
+    }
+
+    private static func isKeyPairType(_ rawValue: String) -> Bool {
+        SecretItemType(rawValue: rawValue)?.requiredFormatFeature == .keyPairs
+    }
+
+    /// `item` as this vault takes it. In a format 1 vault a Key Pair item becomes a Generic Secret
+    /// with the same fields and values, which is what PassStore 1.x does on its next save. It
+    /// leaves the built-in Key Pair template too, which a Generic Secret cannot use; a custom
+    /// template it uses is converted with it (`admittedTemplate`).
+    private func admittedItem(_ item: SecretItemSnapshot) -> SecretItemSnapshot {
+        guard restoreConvertsKeyPairs, Self.isKeyPairType(item.typeRawValue) else { return item }
+        let builtInKeyPairTemplates = Set(container.memoryStore.allTemplates
+            .filter { $0.isBuiltIn && $0.itemType.requiredFormatFeature == .keyPairs }
+            .map(\.id))
+        let usesBuiltIn = item.templateID.map(builtInKeyPairTemplates.contains) ?? false
+        let templateID: UUID?? = usesBuiltIn ? .some(nil) : .none
+        return Self.copyItem(item, typeRawValue: SecretItemType.generic.rawValue, templateID: templateID)
+    }
+
+    private func admittedTemplate(_ template: TemplateSnapshot) -> TemplateSnapshot {
+        guard restoreConvertsKeyPairs, Self.isKeyPairType(template.itemTypeRawValue) else { return template }
+        return Self.copyTemplate(
+            template,
+            id: template.id,
+            name: template.name,
+            itemTypeRawValue: SecretItemType.generic.rawValue
+        )
+    }
+
+    /// Whether a merge skips `incoming` because the vault already holds it, as it is or as this
+    /// vault took it the last time the same backup was restored.
+    private func isAlreadyRestored(_ incoming: SecretItemSnapshot, as current: SecretItemSnapshot) -> Bool {
+        Self.isSameContent(current, incoming) || Self.isSameContent(current, admittedItem(incoming))
+    }
+
+    /// What restoring `snapshot` will change or leave out here, for the preview to say.
+    private func formatAdjustment(for snapshot: VaultSnapshot, skippedByMerge: Set<UUID>) -> ImportFormatAdjustment {
+        var adjustment = ImportFormatAdjustment()
+        if restoreConvertsKeyPairs {
+            let keyPairItems = snapshot.items.filter { Self.isKeyPairType($0.typeRawValue) }
+            adjustment.keyPairItemsReplacing = keyPairItems.count
+            adjustment.keyPairItemsMerging = keyPairItems.filter { !skippedByMerge.contains($0.id) }.count
+            let keyPairTemplates = snapshot.customTemplates.filter { Self.isKeyPairType($0.itemTypeRawValue) }
+            adjustment.keyPairTemplatesReplacing = keyPairTemplates.count
+            // A merge skips a template the vault already holds as this restore would write it.
+            let local = container.memoryStore.makeSnapshot().customTemplates
+            adjustment.keyPairTemplatesMerging = keyPairTemplates.filter { incoming in
+                let admitted = admittedTemplate(incoming)
+                return !local.contains { $0.id == incoming.id && Self.isSameTemplate($0, admitted) }
+            }.count
+        }
+        if restoreKeepsLocalSharing, let sharing = snapshot.sharing {
+            adjustment.leavesOutSharingKey = sharing.identity != nil
+            adjustment.leftOutContacts = sharing.contacts.count
+        }
+        return adjustment
+    }
+
+    /// The type a legacy JSON export names by its title ("Key Pair").
+    private static func legacyItemType(of payload: ExportedItemPayload) -> SecretItemType {
+        SecretItemType.allCases.first { $0.title == payload.type } ?? .generic
     }
 
     private func applyLegacyItems(_ payloads: [ExportedItemPayload], mode: ImportPreview.Mode) throws -> ImportOutcome {
@@ -5280,7 +5388,7 @@ final class VaultViewModel {
         }
         let legacyItems = payloads.map { payload -> SecretItemSnapshot in
             let environment = environmentFromExport(payload.environment)
-            let type = SecretItemType.allCases.first { $0.title == payload.type } ?? .generic
+            let type = Self.legacyItemType(of: payload)
             return SecretItemSnapshot(
                 id: payload.id,
                 title: payload.title,
@@ -5322,7 +5430,9 @@ final class VaultViewModel {
         )
         switch mode {
         case .replace:
-            try container.memoryStore.replaceContents(with: legacySnapshot)
+            var replacement = legacySnapshot
+            replacement.items = replacement.items.map(admittedItem)
+            try container.memoryStore.replaceContents(with: replacement)
             return ImportOutcome(
                 mode: .replace,
                 addedItems: legacyItems.count,

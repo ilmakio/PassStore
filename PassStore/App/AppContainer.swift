@@ -13,6 +13,8 @@ final class AppContainer {
     let linkedFiles: LinkedFileService
     let envDiscovery: EnvFileDiscoveryService
     let memoryStore: VaultMemoryStore
+    /// Which format 2 features the open vault allows (sharing, Key Pair items).
+    let featureGate: VaultFeatureGate
     /// The `passstore` command-line server. Idle unless `labs.terminalAccess` is on.
     let terminalAccess: TerminalAccessController
 
@@ -69,8 +71,10 @@ final class AppContainer {
         self.linkedFiles = LinkedFileService()
         self.envDiscovery = EnvFileDiscoveryService()
         self.workspaceRepository = WorkspaceRepository(store: memoryStore)
-        self.itemRepository = SecretItemRepository(store: memoryStore, settings: settings)
-        self.templateRepository = TemplateRepository(store: memoryStore)
+        let featureGate = VaultFeatureGate(sessionManager: sessionManager)
+        self.featureGate = featureGate
+        self.itemRepository = SecretItemRepository(store: memoryStore, settings: settings) { featureGate.capabilities }
+        self.templateRepository = TemplateRepository(store: memoryStore) { featureGate.capabilities }
         let terminalAccess = TerminalAccessController(
             settings: settings,
             sessionManager: sessionManager,

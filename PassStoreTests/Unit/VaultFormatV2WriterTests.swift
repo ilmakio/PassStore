@@ -81,7 +81,7 @@ struct VaultFormatV2WriterTests {
             memoryStore: memoryStore,
             keys: keys,
             localState: VaultFormatV2LocalState(defaults: defaults),
-            items: SecretItemRepository(store: memoryStore, settings: settings),
+            items: SecretItemRepository(store: memoryStore, settings: settings) { .unrestricted },
             installID: installID,
             store: store
         )

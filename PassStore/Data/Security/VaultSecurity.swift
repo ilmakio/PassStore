@@ -638,6 +638,11 @@ final class VaultSessionManager {
     /// write (format v2, §6): every write path refuses, including the ones that bypass the memory
     /// store (metadata, password change, rollback copy). Back to read-write when the vault locks.
     private(set) var access: VaultSessionAccess = .readWrite
+    /// Which format 2 features the open vault allows (design decision 6).
+    var capabilities: VaultCapabilities {
+        guard lockState == .unlocked else { return VaultCapabilities(format: nil, access: access) }
+        return VaultCapabilities(format: formatV2Session == nil ? .format1 : .format2, access: access)
+    }
     private var lastInteractionAt = ContinuousClock.now
     /// The idle check. Readable so a test can check the run-loop modes it fires in.
     private(set) var timer: Timer?
