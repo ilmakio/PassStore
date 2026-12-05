@@ -1,0 +1,255 @@
+import Darwin
+import Foundation
+import PassStoreAgentCore
+import PassStoreIPC
+import ServiceManagement
+
+/// What `SMAppService` reports about PassStore Agent, as far as registration cares.
+nonisolated enum AgentServiceStatus: Equatable, Sendable {
+    case notRegistered
+    case enabled
+    /// Registered, but the owner has turned it off in System Settings → General → Login Items
+    /// (or has not allowed it yet).
+    case requiresApproval
+    case notFound
+}
+
+/// `SMAppService.agent(plistName:)`, behind a protocol so tests and CI never reach launchd.
+/// Called off the main actor only: every call talks to launchd and can take seconds.
+nonisolated protocol AgentServiceManaging: Sendable {
+    var status: AgentServiceStatus { get }
+    func register() throws
+    /// Returns once launchd has removed the job and the running agent is gone: only then is it
+    /// safe to register again (`SMAppService.unregister(completionHandler:)`).
+    func unregister() async throws
+}
+
+/// The live registration of `Contents/Library/LaunchAgents/app.makio.PassStore.agent.plist`.
+/// Registering shows macOS's "Background Items Added" notification: only a user turning
+/// terminal access on may cause it.
+nonisolated final class LaunchAgentService: AgentServiceManaging, @unchecked Sendable {
+    // `SMAppService` is not marked Sendable; this one is never mutated, and its calls are
+    // requests to the system.
+    private let service = SMAppService.agent(plistName: PassStoreAgentNames.plistName)
+
+    var status: AgentServiceStatus {
+        switch service.status {
+        case .enabled: .enabled
+        case .requiresApproval: .requiresApproval
+        case .notRegistered: .notRegistered
+        case .notFound: .notFound
+        @unknown default: .notFound
+        }
+    }
+
+    func register() throws { try service.register() }
+
+    func unregister() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            service.unregister { error in
+                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+            }
+        }
+    }
+}
+
+/// Which copy of PassStore registered the agent: launchd runs the agent from that bundle.
+nonisolated struct AgentRegistrationRecord: Equatable, Sendable {
+    /// `CFBundleVersion`.
+    var build: String
+    /// The app bundle's path, symbolic links resolved.
+    var bundlePath: String
+    /// How the copy is signed (anchor and team), so a differently signed bundle at the same
+    /// path counts as another copy.
+    var signing: String
+
+    var dictionary: [String: String] { ["build": build, "bundlePath": bundlePath, "signing": signing] }
+
+    init(build: String, bundlePath: String, signing: String) {
+        self.build = build
+        self.bundlePath = bundlePath
+        self.signing = signing
+    }
+
+    init?(_ dictionary: [String: Any]?) {
+        guard let dictionary, let build = dictionary["build"] as? String, let bundlePath = dictionary["bundlePath"] as? String,
+              let signing = dictionary["signing"] as? String
+        else { return nil }
+        self.init(build: build, bundlePath: bundlePath, signing: signing)
+    }
+
+    /// This running app.
+    static func current(bundle: Bundle = .main, identity: Observed<CodeIdentity>) -> AgentRegistrationRecord {
+        let signing: String = switch identity {
+        case let .observed(identity): "\(identity.anchor.rawValue):\(identity.teamIdentifier ?? "-")"
+        default: "unknown"
+        }
+        return AgentRegistrationRecord(
+            build: bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0",
+            bundlePath: bundle.bundleURL.resolvingSymlinksInPath().path,
+            signing: signing
+        )
+    }
+
+    /// Whether the copy this record names is gone: no bundle at its path any more, or one that
+    /// holds another build or is not PassStore (it was replaced). Anything that cannot be told
+    /// (the sandbox refuses the path, the plist is unreadable) is *not* gone: another copy's
+    /// registration is never taken over on a guess.
+    static func copyIsGone(_ record: AgentRegistrationRecord) -> Bool {
+        let plistPath = record.bundlePath + "/Contents/Info.plist"
+        var info = stat()
+        if stat(plistPath, &info) != 0 { return errno == ENOENT || errno == ENOTDIR }
+        guard let data = FileManager.default.contents(atPath: plistPath),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        else { return false }
+        return plist["CFBundleIdentifier"] as? String != PassStoreSigningIdentifier.app
+            || plist["CFBundleVersion"] as? String != record.build
+    }
+}
+
+/// Keeps PassStore Agent registered with launchd exactly while terminal access is on (X5).
+///
+/// - **On.** Registers if it is not registered. If it is, the copy that registered it is
+///   remembered (build, bundle path, signing; `recordKey`), and it is re-registered (unregister,
+///   wait until launchd is done, then register) only when that copy is this bundle at this path
+///   in another version (an update, as `SMAppService` asks after the executable or the plist
+///   changed), or when that copy is gone. A copy elsewhere that is still there keeps it: opening
+///   an old or other copy (in Downloads, a Debug build) never moves the agent to that copy's
+///   bundle (N2). Turning terminal access off and on again moves it on purpose.
+/// - **Off.** Unregisters, but only if a copy of this app registered it: a user who never turned
+///   terminal access on never has `ServiceManagement` asked anything.
+/// - Nothing here runs unless terminal access is on or was on, so tests and CI never register.
+/// - An actor: `ServiceManagement` is never called on the main thread (it can block for seconds,
+///   and a background launch for the tool has ten).
+actor AgentRegistration {
+    enum State: Equatable, Sendable {
+        case off
+        /// Asking launchd; the answer comes off the main thread.
+        case checking
+        case enabled
+        /// Registered, waiting for the owner in System Settings → General → Login Items.
+        case requiresApproval
+        /// Registered from another copy of PassStore that is still there; left to it.
+        case registeredByAnotherCopy
+        case failed(String)
+    }
+
+    enum Decision: Equatable, Sendable {
+        case keep
+        case register
+        case reregister
+        case leaveToOtherCopy
+    }
+
+    static let recordKey = "terminalAccess.agentRegistration"
+
+    private(set) var state: State = .off
+    private let makeService: @Sendable () -> any AgentServiceManaging
+    private var madeService: (any AgentServiceManaging)?
+    private let defaults: UserDefaults
+    /// This copy; read (with a code-signing check) only when turning on.
+    private let currentCopy: @Sendable () -> AgentRegistrationRecord
+    private let copyIsGone: @Sendable (AgentRegistrationRecord) -> Bool
+
+    init(
+        service: @escaping @Sendable () -> any AgentServiceManaging,
+        defaults: UserDefaults,
+        current: @escaping @Sendable () -> AgentRegistrationRecord,
+        copyIsGone: @escaping @Sendable (AgentRegistrationRecord) -> Bool = AgentRegistrationRecord.copyIsGone
+    ) {
+        self.makeService = service
+        self.defaults = defaults
+        self.currentCopy = current
+        self.copyIsGone = copyIsGone
+    }
+
+    private var service: any AgentServiceManaging {
+        if let madeService { return madeService }
+        let service = makeService()
+        madeService = service
+        return service
+    }
+
+    private var recorded: AgentRegistrationRecord? {
+        get { AgentRegistrationRecord(defaults.dictionary(forKey: Self.recordKey)) }
+        set {
+            if let newValue { defaults.set(newValue.dictionary, forKey: Self.recordKey) } else { defaults.removeObject(forKey: Self.recordKey) }
+        }
+    }
+
+    /// What `turnOn` does, given launchd's status and the remembered copy.
+    static func decide(
+        status: AgentServiceStatus,
+        recorded: AgentRegistrationRecord?,
+        current: AgentRegistrationRecord,
+        copyIsGone: (AgentRegistrationRecord) -> Bool
+    ) -> Decision {
+        switch status {
+        case .notRegistered, .notFound: return .register
+        case .enabled, .requiresApproval: break
+        }
+        // Registered by a copy that left no record: nothing says it is newer; take it.
+        guard let recorded else { return .reregister }
+        if recorded == current { return .keep }
+        // The copy at this path is now this one: the registered one is gone (updated or
+        // replaced), and launchd keeps the old registration's details until it is removed.
+        if recorded.bundlePath == current.bundlePath { return .reregister }
+        return copyIsGone(recorded) ? .reregister : .leaveToOtherCopy
+    }
+
+    @discardableResult
+    func turnOn() async -> State {
+        let status = service.status
+        let current = currentCopy()
+        let decision = Self.decide(status: status, recorded: recorded, current: current, copyIsGone: copyIsGone)
+        switch decision {
+        case .keep:
+            state = status == .enabled ? .enabled : .requiresApproval
+            return state
+        case .leaveToOtherCopy:
+            state = .registeredByAnotherCopy
+            return state
+        case .register, .reregister:
+            break
+        }
+        do {
+            // Wait until launchd has removed the old job before registering again: a register
+            // right after an unregister can race with the removal.
+            if decision == .reregister { try await service.unregister() }
+            try service.register()
+        } catch {
+            state = service.status == .requiresApproval ? .requiresApproval : .failed(error.localizedDescription)
+            if state == .requiresApproval { recorded = current }
+            return state
+        }
+        recorded = current
+        switch service.status {
+        case .enabled: state = .enabled
+        case .requiresApproval: state = .requiresApproval
+        case .notRegistered, .notFound: state = .failed("macOS did not keep PassStore Agent registered.")
+        }
+        return state
+    }
+
+    @discardableResult
+    func turnOff() async -> State {
+        guard recorded != nil else {
+            state = .off
+            return state
+        }
+        switch service.status {
+        case .enabled, .requiresApproval:
+            do {
+                try await service.unregister()
+            } catch {
+                state = .failed(error.localizedDescription)
+                return state
+            }
+        case .notRegistered, .notFound:
+            break
+        }
+        recorded = nil
+        state = .off
+        return state
+    }
+}

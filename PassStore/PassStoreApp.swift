@@ -1,4 +1,5 @@
 import AppKit
+import PassStoreAgentCore
 import SwiftUI
 
 @main
@@ -61,6 +62,8 @@ struct PassStoreApp: App {
             AppView(viewModel: viewModel)
                 .background(MainWindowIdentifierMarker().frame(width: 0, height: 0))
         }
+        // Opened by PassStore Agent for a terminal request: no window, the menu bar item only.
+        .defaultLaunchBehavior(PassStoreScene.isBackgroundRequest() ? .suppressed : .automatic)
         .commands {
             PassStoreCommands(viewModel: viewModel)
         }
@@ -85,6 +88,13 @@ struct PassStoreApp: App {
 
 enum PassStoreScene {
     static let mainWindowID = "main"
+
+    /// Whether PassStore Agent opened the app to answer the `passstore` tool
+    /// (`--background-request`, X4). The app then starts without its window; the approval
+    /// panel still appears when a request needs it.
+    static func isBackgroundRequest(arguments: [String] = ProcessInfo.processInfo.arguments) -> Bool {
+        arguments.dropFirst().contains(PassStoreAgentNames.backgroundRequestArgument)
+    }
 }
 
 // MARK: - Menu bar extra

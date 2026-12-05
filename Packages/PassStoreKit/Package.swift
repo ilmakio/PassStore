@@ -50,3 +50,12 @@ package.targets.append(contentsOf: [
         exclude: ["Golden"]
     ),
 ])
+
+// PassStore Agent: the LaunchAgent that serves the two Mach services of terminal access and
+// hands the tool the app's endpoint (rendezvous). It holds no secret and links no vault code;
+// the app links it too, for the protocol and so its tests can run the agent in-process.
+package.products.append(.library(name: "PassStoreAgentCore", targets: ["PassStoreAgentCore"]))
+package.targets.append(contentsOf: [
+    .target(name: "PassStoreAgentCore", dependencies: ["PassStoreIPC"]),
+    .testTarget(name: "PassStoreAgentCoreTests", dependencies: ["PassStoreAgentCore", "PassStoreIPC"]),
+])

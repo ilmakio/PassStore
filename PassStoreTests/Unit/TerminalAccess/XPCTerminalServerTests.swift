@@ -705,7 +705,7 @@ nonisolated final class XPCTestClient: @unchecked Sendable {
         Task.detached { [weak self] in
             for await event in events {
                 switch event {
-                case let .message(payload):
+                case let .message(payload, _):
                     guard let message = try? MessageCodec.decodeServerMessage(payload) else { continue }
                     self?.lock.withLock { self?.received.append(message) }
                 case let .closed(closure):
