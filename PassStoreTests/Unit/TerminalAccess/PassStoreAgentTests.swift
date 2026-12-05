@@ -548,8 +548,8 @@ struct TerminalAccessAgentTests {
         ) throws {
             consent = InMemoryTerminalAccessConsentStore(TerminalAccessConsent(confirmedFeatures: confirmed))
             defaults = UserDefaults(suiteName: "PassStoreTerminalAccessAgentTests-\(UUID().uuidString)")!
-            container = AppContainer(inMemory: true, defaults: defaults, pasteboard: PrivatePasteboard())
-            container.sessionManager.createVaultSynchronously(password: "test-password-1")
+            // Format 2: the SSH tests keep keys in Key Pair items, which format 1 vaults gate off.
+            container = FormatTestContainers.formatV2(defaults: defaults, password: "test-password-1", pasteboard: PrivatePasteboard())
             let agent = try InProcessAgent(sshDirectory: sshDirectory)
             self.agent = agent
             let pin = try XPCTerminalServerTests.ownPin()
@@ -730,11 +730,11 @@ struct TerminalAccessAgentTests {
         #expect(!String(describing: fixture.container.settings.makeSettingsSnapshot()).contains("terminalAccess"))
     }
 
-    /// A build without PassStore Agent (the App Store variant) serves nothing.
-    @Test func aBuildWithoutTheAgentServesNothing() {
+    /// A build without PassStore Agent (the App Store variant) serves nothing, even with the
+    /// flag on and confirmed in Settings.
+    @Test func aBuildWithoutTheAgentServesNothing() throws {
         let defaults = UserDefaults(suiteName: "PassStoreTerminalAccessAgentTests-\(UUID().uuidString)")!
         let container = AppContainer(inMemory: true, defaults: defaults, pasteboard: PrivatePasteboard())
-        container.settings.terminalAccessEnabled = true
         let controller = container.terminalAccess
         controller.refresh()
         guard case .unavailable = controller.agentStatus else {
@@ -794,6 +794,10 @@ struct PassStoreAgentBundleTests {
         #expect(plist["ProcessType"] as? String == "Interactive")
         // Nothing else: no program arguments, environment or sockets the design did not ask for,
         // and no `KeepAlive` or `RunAtLoad` (either one would start the agent without a lookup,
+        // Without the confirmation the flag would not count at all (F7), and the status would be
+        // `.off` whether the agent is there or not.
+        try controller.consent.update { $0.confirmedFeatures.insert(.terminalAccess) }
+        container.settings.terminalAccessEnabled = true
         // against X5's launch on demand).
         #expect(Set(plist.keys) == [
             "Label", "BundleProgram", "AssociatedBundleIdentifiers", "MachServices", "LimitLoadToSessionType", "ProcessType",

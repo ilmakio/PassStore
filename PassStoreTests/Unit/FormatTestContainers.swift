@@ -17,7 +17,21 @@ enum FormatTestContainers {
         keyStore: VaultKeyStore = InMemoryVaultKeyStore(isBiometricHardwareAvailable: false),
         pasteboard: SecretPasteboard? = nil
     ) -> AppContainer {
-        let defaults = UserDefaults(suiteName: "FormatV2-\(label)-\(UUID().uuidString)")!
+        formatV2(
+            defaults: UserDefaults(suiteName: "FormatV2-\(label)-\(UUID().uuidString)")!,
+            keyStore: keyStore,
+            pasteboard: pasteboard
+        )
+    }
+
+    /// A new, unlocked format 2 vault whose settings live in `defaults` (the flag is turned on
+    /// there), for fixtures that read those defaults themselves.
+    static func formatV2(
+        defaults: UserDefaults,
+        password: String = password,
+        keyStore: VaultKeyStore = InMemoryVaultKeyStore(isBiometricHardwareAvailable: false),
+        pasteboard: SecretPasteboard? = nil
+    ) -> AppContainer {
         defaults.set(true, forKey: AppSettingsStore.vaultFormatV2Key)
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("passstore-format-v2-\(UUID().uuidString)", isDirectory: true)

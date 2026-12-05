@@ -29,8 +29,8 @@ struct TerminalAccessSettingsTests {
             self.defaults = defaults
             self.consent = consent
             self.authenticator = authenticator
-            container = AppContainer(inMemory: true, defaults: defaults, pasteboard: PrivatePasteboard())
-            container.sessionManager.createVaultSynchronously(password: "test-password-1")
+            // Format 2: the key list reads Key Pair items, which format 1 vaults gate off.
+            container = FormatTestContainers.formatV2(defaults: defaults, password: "test-password-1", pasteboard: PrivatePasteboard())
             controller = TerminalAccessController(
                 settings: container.settings,
                 sessionManager: container.sessionManager,
