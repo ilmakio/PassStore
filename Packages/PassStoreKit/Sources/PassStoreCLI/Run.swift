@@ -1,0 +1,256 @@
+import Darwin
+import Foundation
+import PassStoreIPC
+import Security
+
+/// The file `run` will exec, found before PassStore is asked, so the approval names it.
+public struct ResolvedExecutable: Hashable, Sendable {
+    /// Absolute. Shown in the approval and exec'd as is.
+    public var path: String
+    /// Identity at resolution time, compared again just before `execve`.
+    public var identity: FileIdentity
+}
+
+/// Enough of `stat` to notice that a file was replaced or rewritten.
+public struct FileIdentity: Hashable, Sendable {
+    public var device: Int32
+    public var inode: UInt64
+    public var size: Int64
+    public var modified: timespec
+
+    public static func == (lhs: FileIdentity, rhs: FileIdentity) -> Bool {
+        lhs.device == rhs.device && lhs.inode == rhs.inode && lhs.size == rhs.size
+            && lhs.modified.tv_sec == rhs.modified.tv_sec && lhs.modified.tv_nsec == rhs.modified.tv_nsec
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(device)
+        hasher.combine(inode)
+    }
+
+    /// Follows symbolic links, like `execve`.
+    public static func of(_ path: String) -> FileIdentity? {
+        var status = stat()
+        guard stat(path, &status) == 0 else { return nil }
+        return FileIdentity(device: status.st_dev, inode: status.st_ino, size: status.st_size, modified: status.st_mtimespec)
+    }
+}
+
+extension ExecutableIdentity {
+    /// The identity `run` reports of the file at `path` (whose `stat` is `identity`): the same
+    /// fields, the cdhash of a signed Mach-O, and whether it is a `#!` script.
+    public static func of(_ path: String, identity: FileIdentity) -> ExecutableIdentity {
+        ExecutableIdentity(
+            device: UInt64(UInt32(bitPattern: identity.device)),
+            inode: identity.inode,
+            size: identity.size,
+            modifiedSeconds: Int64(identity.modified.tv_sec),
+            modifiedNanoseconds: Int64(identity.modified.tv_nsec),
+            cdhash: cdhash(ofFileAt: path),
+            isScript: startsWithShebang(path)
+        )
+    }
+
+    static func cdhash(ofFileAt path: String) -> Data? {
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &code) == errSecSuccess, let code else { return nil }
+        var information: CFDictionary?
+        guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &information) == errSecSuccess,
+              let hash = (information as? [String: Any])?[kSecCodeInfoUnique as String] as? Data,
+              hash.count == 20 || hash.count == 32
+        else { return nil }
+        return hash
+    }
+
+    static func startsWithShebang(_ path: String) -> Bool {
+        let descriptor = open(path, O_RDONLY | O_CLOEXEC)
+        guard descriptor >= 0 else { return false }
+        defer { close(descriptor) }
+        var bytes: [UInt8] = [0, 0]
+        return read(descriptor, &bytes, 2) == 2 && bytes == [0x23, 0x21]
+    }
+}
+
+public enum ExecutableResolver {
+    /// Resolves `command` the way `execvp` would, against the inherited `PATH`, to an absolute
+    /// path of an executable regular file.
+    ///
+    /// - A name containing `/` is used as given (made absolute against `workingDirectory`).
+    /// - Otherwise each `PATH` entry is tried in order; an empty or relative entry is relative to
+    ///   `workingDirectory`. Without `PATH`, `/usr/bin:/bin` is searched.
+    public static func resolve(
+        _ command: String,
+        path searchPath: String?,
+        workingDirectory: String,
+        isExecutable: (String) -> Bool = isExecutableFile
+    ) throws(CLIFailure) -> String {
+        guard !command.isEmpty else { throw .usage("The command name is empty.", verb: "run") }
+        if command.contains("/") {
+            let absolute = absolutePath(command, relativeTo: workingDirectory)
+            guard isExecutable(absolute) else {
+                throw .usage("\(TerminalText.clean(command, limit: 200)): not an executable file.", verb: "run")
+            }
+            return absolute
+        }
+        let entries = (searchPath ?? "/usr/bin:/bin").split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        for entry in entries {
+            let directory = absolutePath(entry.isEmpty ? "." : entry, relativeTo: workingDirectory)
+            let candidate = (directory.hasSuffix("/") ? directory : directory + "/") + command
+            if isExecutable(candidate) { return standardize(candidate) }
+        }
+        throw .usage("\(TerminalText.clean(command, limit: 200)): command not found in PATH.", verb: "run")
+    }
+
+    public static func isExecutableFile(_ path: String) -> Bool {
+        var status = stat()
+        guard stat(path, &status) == 0, (status.st_mode & S_IFMT) == S_IFREG else { return false }
+        return access(path, X_OK) == 0
+    }
+
+    static func absolutePath(_ path: String, relativeTo directory: String) -> String {
+        standardize(path.hasPrefix("/") ? path : (directory.hasSuffix("/") ? directory : directory + "/") + path)
+    }
+
+    /// Removes `.` components and duplicate slashes; leaves `..` and symlinks alone (the path
+    /// shown must still lead to the same file).
+    static func standardize(_ path: String) -> String {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: true).filter { $0 != "." }
+        return "/" + parts.joined(separator: "/")
+    }
+}
+
+/// §4.3 and §4.6: the child's environment.
+public enum RunEnvironment {
+    /// The inherited environment with the vault's variables merged in, after
+    /// `RunVariablePolicy.check`.
+    ///
+    /// Vault values replace inherited ones, unless `noOverride`: then an inherited value stays.
+    /// Inherited entries keep their order; new names follow in the app's order.
+    public static func merge(
+        inherited: [String],
+        vault: [VariableValue],
+        invocation: RunInvocation
+    ) throws(CLIFailure) -> [String] {
+        try RunVariablePolicy.check(vault, for: invocation)
+        let noOverride = invocation.noOverride
+        let values = Dictionary(vault.map { ($0.name, $0.value) }, uniquingKeysWith: { first, _ in first })
+        var result: [String] = []
+        var present: Set<String> = []
+        for entry in inherited {
+            guard let equals = entry.firstIndex(of: "="), let value = values[String(entry[..<equals])] else {
+                result.append(entry)
+                continue
+            }
+            let name = String(entry[..<equals])
+            if noOverride {
+                result.append(entry)
+                present.insert(name)
+            } else if present.insert(name).inserted {
+                result.append(name + "=" + value)
+            }
+            // A later duplicate of a replaced name is dropped: some programs read the last one.
+        }
+        for variable in vault where !present.contains(variable.name) {
+            result.append(variable.name + "=" + variable.value)
+        }
+        return result
+    }
+
+    /// This process's environment, as raw `NAME=value` entries in order.
+    public static func current() -> [String] {
+        var entries: [String] = []
+        var pointer = environ
+        while let entry = pointer.pointee {
+            entries.append(String(cString: entry))
+            pointer += 1
+        }
+        return entries
+    }
+}
+
+/// Which variables `run` accepts from the app (§4.3, D12). The app enforces its own rules; the
+/// tool, which builds the command's environment, checks the answer again and runs nothing if
+/// it does not fit what was asked.
+///
+/// - Every name is a valid variable name, sent once, with a value an environment can hold.
+/// - Every `--var NAME` comes back. Without `.env` items selected, nothing else does.
+/// - A reserved name (`VariableName.isReserved`) is accepted only when the person named it
+///   with `--var NAME=REF` and added `--allow-reserved`. A name that would come from a `.env`
+///   item is never accepted when it is reserved, whatever the flags: what an item defines is
+///   not the person's choice of name.
+public enum RunVariablePolicy {
+    public static func check(_ vault: [VariableValue], for invocation: RunInvocation) throws(CLIFailure) {
+        let requested = invocation.explicitNames
+        var seen: Set<String> = []
+        for variable in vault {
+            guard VariableName.isValid(variable.name) else {
+                throw CLIFailure(.internalError, "PassStore sent an invalid variable name; nothing was run.")
+            }
+            guard seen.insert(variable.name).inserted else {
+                throw CLIFailure(.internalError, "PassStore sent \(variable.name) twice; nothing was run.")
+            }
+            guard !variable.value.utf8.contains(0) else {
+                throw CLIFailure(.internalError, "The value of \(variable.name) contains a NUL byte, which an environment cannot hold; nothing was run.")
+            }
+            if VariableName.isReserved(variable.name) {
+                guard requested.contains(variable.name) else {
+                    throw CLIFailure(
+                        .denied,
+                        "\(variable.name) would be set from a .env item, and it is a reserved name; nothing was run.",
+                        details: ["To set it anyway, name it yourself: --var \(variable.name)=REF --allow-reserved."],
+                        reason: .policy
+                    )
+                }
+                guard invocation.allowReserved else {
+                    throw CLIFailure(.denied, "\(variable.name) is a reserved name; add --allow-reserved to set it. Nothing was run.", reason: .policy)
+                }
+            }
+        }
+        let missing = requested.subtracting(seen)
+        guard missing.isEmpty else {
+            throw CLIFailure(.internalError, "PassStore did not send \(missing.sorted().joined(separator: ", ")), which --var asked for; nothing was run.")
+        }
+        if !invocation.selectsEnvItems {
+            let extra = seen.subtracting(requested)
+            guard extra.isEmpty else {
+                throw CLIFailure(.internalError, "PassStore sent \(extra.sorted().joined(separator: ", ")), which nothing asked for; nothing was run.")
+            }
+        }
+    }
+}
+
+public enum Exec {
+    /// A failure if the file at `executable.path` is no longer the one resolved before the
+    /// request (device, inode, size, modification time).
+    public static func changed(_ executable: ResolvedExecutable) -> CLIFailure? {
+        guard FileIdentity.of(executable.path) != executable.identity else { return nil }
+        return CLIFailure(.internalError, "\(TerminalText.clean(executable.path, limit: 200)) changed while waiting for the approval; it was not run.")
+    }
+
+    /// Replaces this process with `executable`. Returns only on failure.
+    ///
+    /// The file must still be the one resolved before the request (same device, inode, size
+    /// and modification time), so the approved path cannot be swapped while the approval
+    /// waits.
+    public static func replaceProcess(
+        with executable: ResolvedExecutable,
+        arguments: [String],
+        environment: [String]
+    ) -> CLIFailure {
+        if let changed = changed(executable) { return changed }
+        var argv = arguments.map { strdup($0) }
+        argv.append(nil)
+        var envp = environment.map { strdup($0) }
+        envp.append(nil)
+        execve(executable.path, argv, envp)
+        let error = errno
+        for pointer in envp {
+            if let pointer {
+                memset_s(pointer, strlen(pointer), 0, strlen(pointer))
+                free(pointer)
+            }
+        }
+        for pointer in argv { free(pointer) }
+        return CLIFailure(.internalError, "Could not run \(TerminalText.clean(executable.path, limit: 200)): \(String(cString: strerror(error))).")
+    }
+}

@@ -3,7 +3,7 @@
 #
 # Helpers (Contents/Helpers/<name>, expected signing identifier):
 #   PassStoreAgent  app.makio.PassStore.agent
-# (The `passstore` tool joins this list when it is embedded.)
+#   passstore       app.makio.PassStore.cli
 #
 # Build phase (no arguments; uses TARGET_BUILD_DIR and WRAPPER_NAME):
 #   Every build:
@@ -33,9 +33,10 @@
 #       every `passstore run` command inside PassStore's sandbox.
 #   Unsigned builds (CODE_SIGNING_ALLOWED=NO, as in CI) skip the signature checks and say so.
 #
-# App Store variant (build setting PASSSTORE_APP_STORE=YES, R7): the opposite. The agent, its
-# plist and the Contents/Library/LaunchAgents folder must be absent (strip-agent-for-app-store.sh
-# removed them), and on a signed build the app's entitlements must not name <bundle id>.agent.app.
+# App Store variant (build setting PASSSTORE_APP_STORE=YES, R7): the opposite. Every helper (the
+# agent and the tool), the agent's plist and the Contents/Library/LaunchAgents folder must be
+# absent (strip-agent-for-app-store.sh removed them), and on a signed build the app's
+# entitlements must not name <bundle id>.agent.app.
 #
 # Exported app (for the release owner, after export and before notarisation; never run by the
 # build):
@@ -54,6 +55,7 @@ set -euo pipefail
 
 HELPERS=(
   "PassStoreAgent:app.makio.PassStore.agent"
+  "passstore:app.makio.PassStore.cli"
 )
 AGENT_LABEL="app.makio.PassStore.agent"
 APP_IDENTIFIER="app.makio.PassStore"
@@ -144,9 +146,9 @@ if [[ $APP_STORE -eq 1 ]]; then
     if grep -q "\.agent\.app</string>" <<<"$app_entitlements"; then
       fail "the App Store variant's entitlements name PassStore Agent's service (.agent.app)"
     fi
-    echo "verify-embedded-helpers: App Store variant without PassStore Agent, its plist or its mach-lookup exception"
+    echo "verify-embedded-helpers: App Store variant without PassStore Agent, passstore, the agent's plist or its mach-lookup exception"
   else
-    echo "note: code signing disabled; App Store variant has no PassStore Agent or plist (entitlements not checked: unsigned build)"
+    echo "note: code signing disabled; App Store variant has no PassStore Agent, passstore or agent plist (entitlements not checked: unsigned build)"
   fi
   exit 0
 fi

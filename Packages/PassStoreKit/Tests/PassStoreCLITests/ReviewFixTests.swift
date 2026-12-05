@@ -1,0 +1,164 @@
+import Darwin
+import Foundation
+@testable import PassStoreCLI
+import PassStoreIPC
+import Testing
+
+@Suite("git for scan --staged", .serialized, .timeLimit(.minutes(1)))
+struct StagedGitTests {
+    @Test func gitRunsWithTheOverridesAndAReducedEnvironment() throws {
+        let root = try TemporaryDirectory()
+        defer { root.remove() }
+        let log = root.path + "/log"
+        let fake = try root.makeFile("git", contents: """
+        #!/bin/sh
+        for argument in "$@"; do printf '%s\\n' "$argument" >> '\(log)'; done
+        echo '--' >> '\(log)'
+        env | sort > '\(root.path)/env'
+        case "$*" in *rev-parse*) echo '\(root.path)';; esac
+        exit 0
+        """)
+        chmod(fake, 0o755)
+        let staged = StagedFiles(git: fake, workingDirectory: root.path, environment: [
+            "PATH": "/usr/bin:/bin", "HOME": root.path, "GIT_INDEX_FILE": "/repo/.git/index.lock",
+            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "/tmp/evil",
+            "GIT_EXTERNAL_DIFF": "/tmp/evil", "NODE_OPTIONS": "--require /tmp/evil.js",
+        ])
+        #expect(try staged.topLevel() == root.path)
+        #expect(try staged.entries(in: root.path).isEmpty)
+
+        let invocations = try String(contentsOfFile: log, encoding: .utf8).components(separatedBy: "--\n").filter { !$0.isEmpty }
+        #expect(invocations.count == 2)
+        for invocation in invocations {
+            let arguments = invocation.split(separator: "\n").map(String.init)
+            #expect(Array(arguments.prefix(StagedFiles.globalOptions.count)) == StagedFiles.globalOptions)
+        }
+        #expect(StagedFiles.globalOptions.contains("core.fsmonitor=false"))
+        #expect(StagedFiles.globalOptions.contains("core.hooksPath=/dev/null"))
+        #expect(StagedFiles.globalOptions.contains("--no-optional-locks"))
+
+        let environment = try String(contentsOfFile: root.path + "/env", encoding: .utf8)
+        #expect(environment.contains("GIT_INDEX_FILE=/repo/.git/index.lock"))
+        #expect(environment.contains("GIT_OPTIONAL_LOCKS=0"))
+        #expect(!environment.contains("GIT_CONFIG_"))
+        #expect(!environment.contains("GIT_EXTERNAL_DIFF"))
+        #expect(!environment.contains("NODE_OPTIONS"))
+    }
+
+    @Test func aHangingGitIsKilled() throws {
+        let root = try TemporaryDirectory()
+        defer { root.remove() }
+        let fake = try root.makeFile("git", contents: "#!/bin/sh\necho $$ > '\(root.path)/pid'\nexec /bin/sleep 60\n")
+        chmod(fake, 0o755)
+        var staged = StagedFiles(git: fake, workingDirectory: root.path, environment: ["PATH": "/usr/bin:/bin"])
+        staged.timeout = 2
+        let started = Date()
+        do {
+            _ = try staged.topLevel()
+            Issue.record("a hanging git was waited for")
+        } catch {
+            #expect(error.message.contains("did not finish within 2 seconds"))
+        }
+        // Far below the fake's 60 s, with room for a loaded machine.
+        #expect(Date().timeIntervalSince(started) < 30)
+        // On a loaded machine the shell may be killed before it wrote its pid: then it is gone too.
+        guard let text = try? String(contentsOfFile: root.path + "/pid", encoding: .utf8) else { return }
+        let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        #expect(pid > 0 && kill(pid, 0) == -1 && errno == ESRCH, "git is still running")
+    }
+}
+
+@Suite("Scan limits and output")
+struct ScanReviewTests {
+    @Test func theFileCountIsCapped() {
+        var skips = ScanSkips()
+        let candidates = (0...ScanLimits.maximumBlobCount).map { (path: "f\($0)", size: 0) }
+        let selected = ScanUpload.select(candidates, skips: &skips)
+        #expect(selected.count == ScanLimits.maximumBlobCount)
+        #expect(skips.tooMany == 1)
+        #expect(skips.warnings.contains { $0.contains("40000 files") })
+    }
+
+    @Test func pathsCountTowardTheTotalAsTheAppCountsThem() {
+        // What the tool selects, the app's accumulator accepts.
+        var skips = ScanSkips()
+        let longPath = String(repeating: "p", count: 3000)
+        let candidates = (0..<12_000).map { (path: "\(longPath)\($0)", size: 0) }
+        let selected = ScanUpload.select(candidates, skips: &skips)
+        #expect(!skips.overTotal.isEmpty)
+        var accumulator = ScanUploadAccumulator()
+        for path in selected {
+            #expect(throws: Never.self) { try accumulator.add(ScanChunk(path: path, data: Data(), last: true)) }
+        }
+    }
+
+    @Test func anonymousFindings() {
+        let nilID = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
+        let output = ScanOutput.render(ScanResult(findings: [
+            ScanFinding(path: "config/app.env", line: 3, itemID: nilID, itemTitle: "a secret stored in PassStore", fieldKey: "", fieldLabel: ""),
+            ScanFinding(path: "x\u{1B}[2J", line: 1, itemID: nilID, itemTitle: "", fieldKey: "", fieldLabel: ""),
+        ]))
+        #expect(output == "config/app.env:3: a secret stored in PassStore\nx\u{FFFD}[2J:1: a secret stored in PassStore\n")
+    }
+}
+
+/// The descriptor numbers `/dev/fd` lists in a child, from `ls /dev/fd` output.
+private func descriptorNumbers(_ listing: String) -> Set<Int> {
+    Set(listing.split(whereSeparator: \.isWhitespace).compactMap { Int($0) })
+}
+
+@Suite("Children inherit no descriptors", .serialized, .timeLimit(.minutes(1)))
+struct DescriptorInheritanceTests {
+    /// A socket pair left inheritable on purpose, standing in for anything this process has
+    /// open.
+    /// At descriptor 200 and above, so they cannot be mistaken for what the child opens.
+    static func leakedSockets() -> (Int32, Int32) {
+        var pair: [Int32] = [-1, -1]
+        socketpair(AF_UNIX, SOCK_STREAM, 0, &pair)
+        let a = fcntl(pair[0], F_DUPFD, 200)
+        let b = fcntl(pair[1], F_DUPFD, 200)
+        close(pair[0])
+        close(pair[1])
+        _ = fcntl(a, F_SETFD, 0)
+        _ = fcntl(b, F_SETFD, 0)
+        return (a, b)
+    }
+
+    /// What `ls /dev/fd` lists in a child that inherited nothing: its three streams and the two
+    /// descriptors ls itself opens to read the directory.
+    static let baseline: Set<Int> = [0, 1, 2, 3, 4]
+
+    @Test func aSpawnedChildSeesOnlyItsStandardStreams() throws {
+        let (a, b) = Self.leakedSockets()
+        defer { close(a); close(b) }
+        let child = try ChildProcess.spawn("/bin/ls", arguments: ["/dev/fd"], environment: [:], captureOutput: true)
+        let output = String(decoding: ChildProcess.readAll(try #require(child.output)), as: UTF8.self)
+        close(child.output!)
+        #expect(child.wait(timeout: 10).map(ChildProcess.exitCode) == 0)
+        let numbers = descriptorNumbers(output)
+        #expect(a >= 200 && b >= 200)
+        #expect(numbers.isSubset(of: Self.baseline), "\(numbers)")
+        #expect(!numbers.contains(Int(a)) && !numbers.contains(Int(b)))
+    }
+
+    @Test func gitSeesOnlyItsStandardStreams() throws {
+        let (a, b) = Self.leakedSockets()
+        defer { close(a); close(b) }
+        let root = try TemporaryDirectory()
+        defer { root.remove() }
+        let fake = try root.makeFile("git", contents: "#!/bin/sh\n/bin/ls /dev/fd > '\(root.path)/fds'\necho '\(root.path)'\n")
+        chmod(fake, 0o755)
+        #expect(try StagedFiles(git: fake, workingDirectory: root.path, environment: ["PATH": "/usr/bin:/bin"]).topLevel() == root.path)
+        let numbers = descriptorNumbers(try String(contentsOfFile: root.path + "/fds", encoding: .utf8))
+        #expect(numbers.isSubset(of: Self.baseline), "\(numbers)")
+        #expect(!numbers.contains(Int(a)) && !numbers.contains(Int(b)))
+    }
+}
+
+final class Locked<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value
+    init(_ value: Value) { stored = value }
+    var value: Value { lock.withLock { stored } }
+    func set(_ value: Value) { lock.withLock { stored = value } }
+}
