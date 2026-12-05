@@ -2160,9 +2160,9 @@ struct EnvironmentMatrixSheet: View {
 
 /// The Settings window's panes, as toolbar tabs.
 ///
-/// Shown by the `Settings` scene (see `SettingsWindowView`), which only builds this while the
-/// vault is open. It used to be a fixed-size sheet on the main window, with the tabs as a
-/// segmented control.
+/// Shown by the `Settings` scene (see `SettingsWindowView`) in every state; each tab shows its
+/// pane only while the vault is open (`SettingsPaneGate`). It used to be a fixed-size sheet on
+/// the main window, with the tabs as a segmented control.
 struct AppSettingsView: View {
     @Bindable var settings: AppSettingsStore
     @Bindable var viewModel: VaultViewModel
@@ -2170,14 +2170,19 @@ struct AppSettingsView: View {
     var body: some View {
         TabView(selection: $viewModel.settingsTab) {
             ForEach(SettingsTab.allCases) { tab in
-                pane(for: tab)
-                    .frame(
-                        minWidth: 520, idealWidth: 580, maxWidth: 1200,
-                        minHeight: 480, idealHeight: 720, maxHeight: 1400,
-                        alignment: .top
-                    )
-                    .tabItem { Label(tab.title, systemImage: tab.systemImage) }
-                    .tag(tab)
+                SettingsPaneGate(
+                    availability: viewModel.settingsAvailability,
+                    lockGeneration: viewModel.lockGeneration
+                ) {
+                    pane(for: tab)
+                }
+                .frame(
+                    minWidth: 520, idealWidth: 580, maxWidth: 1200,
+                    minHeight: 480, idealHeight: 720, maxHeight: 1400,
+                    alignment: .top
+                )
+                .tabItem { Label(tab.title, systemImage: tab.systemImage) }
+                .tag(tab)
             }
         }
         .accessibilityLabel("Settings category")
