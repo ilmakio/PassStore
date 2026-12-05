@@ -456,7 +456,13 @@ struct AgentLinkTests {
         link.start(toolEndpoint: try listener.endpoint())
         #expect(await eventuallyAcrossThreads({ link.status == .registered }, timeout: 60))
         #expect(await eventuallyAcrossThreads({ agent.service.isAppRegistered }, timeout: 60))
-        #expect(agent.clientsMade == 1)
+        // Once registered, the link keeps its client: no new one for many retry periods. On a
+        // loaded runner the first attempt may legitimately time out and be retried before the
+        // registration lands, so the count is taken at registration, not assumed to be 1.
+        let clientsAtRegistration = agent.clientsMade
+        try await Task.sleep(for: .seconds(1))
+        #expect(agent.clientsMade == clientsAtRegistration)
+        #expect(link.status == .registered)
 
         link.stop()
         #expect(link.status == .idle)
