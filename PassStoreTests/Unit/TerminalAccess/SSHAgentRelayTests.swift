@@ -32,7 +32,7 @@ struct SSHAgentRelayTests {
             let folder = try SSHTestFolder()
             self.folder = folder
             terminal = try TerminalAccessAgentTests.Fixture(sshDirectory: folder.socketDirectory, describer: describer)
-            keySettings = SSHAgentKeySettings(defaults: terminal.defaults)
+            keySettings = terminal.controller.sshKeySettings
         }
 
         /// Turns the SSH agent on (terminal access off) and waits until the app is attached.
@@ -55,7 +55,7 @@ struct SSHAgentRelayTests {
             KeyPairItemContent.apply(values, to: &draft)
             _ = try container.itemRepository.saveItem(draft)
             let publicKey = try SSHPublicKey(openSSHString: values.publicKey)
-            keySettings.setApproval(approval, forFingerprint: publicKey.fingerprint)
+            try keySettings.setApproval(approval, forFingerprint: publicKey.fingerprint)
             return publicKey
         }
 
@@ -77,7 +77,7 @@ struct SSHAgentRelayTests {
             )
             _ = try container.itemRepository.saveItem(draft)
             let publicKey = try SSHPublicKey(openSSHString: publicLine)
-            keySettings.setApproval(.everySignature, forFingerprint: publicKey.fingerprint)
+            try keySettings.setApproval(.everySignature, forFingerprint: publicKey.fingerprint)
             return publicKey
         }
 
