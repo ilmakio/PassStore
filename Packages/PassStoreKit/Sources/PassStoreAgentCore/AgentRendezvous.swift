@@ -14,7 +14,8 @@ import Foundation
 ///   the tools waiting together (X4). A launch older than `launchTimeout` no longer counts as
 ///   running: a request after it opens the app again, even while earlier tools still wait.
 ///   The agent opens only its own bundle; nothing in a message names what to open.
-/// - **Bounds.** At most `maximumWaiters` tools wait at once; one more is told `busy`.
+/// - **Bounds.** At most `maximumWaiters` tools wait at once; one more is told `busy`. The
+///   agent's SSH clients wait here too (`AgentService`), so they share this bound with tools.
 ///
 /// Generic over the endpoint and the tool's key so tests can use plain values.
 public struct AgentRendezvous<Endpoint, Tool: Hashable> {
@@ -96,9 +97,12 @@ public struct AgentRendezvous<Endpoint, Tool: Hashable> {
         if registration?.id == id { registration = nil }
     }
 
-    public mutating func toolRequested(_ tool: Tool, now: Date) -> [Action] {
+    /// - Parameter opensApp: `false` for `endpointIfRunning`: without a registration the tool
+    ///   is told `notRunning` at once, and nothing is opened or waited for.
+    public mutating func toolRequested(_ tool: Tool, now: Date, opensApp: Bool = true) -> [Action] {
         if let registration { return [.giveEndpoint(tool, registration.endpoint)] }
         guard !waiters.contains(where: { $0.tool == tool }) else { return [] }
+        guard opensApp else { return [.tellUnavailable(tool, .notRunning)] }
         guard waiters.count < configuration.maximumWaiters else { return [.tellUnavailable(tool, .busy)] }
         let deadline = now.addingTimeInterval(configuration.launchTimeout)
         waiters.append(Waiter(tool: tool, deadline: deadline))

@@ -13,6 +13,26 @@ struct AgentProtocolTests {
             == #"{"protocol":1,"type":"endpoint"}"#)
         #expect(try AgentCodec.decodeAppRequest(AgentCodec.encode(AgentAppRequest.register(build: "2.0-1"))) == .register(build: "2.0-1"))
         #expect(try AgentCodec.decodeToolRequest(AgentCodec.encode(AgentToolRequest.endpoint)) == .endpoint)
+        #expect(String(decoding: AgentCodec.encode(AgentToolRequest.endpointIfRunning), as: UTF8.self)
+            == #"{"launch":false,"protocol":1,"type":"endpoint"}"#)
+        #expect(try AgentCodec.decodeToolRequest(AgentCodec.encode(AgentToolRequest.endpointIfRunning)) == .endpointIfRunning)
+    }
+
+    /// `launch` is optional, a JSON boolean, and only ever `false` (absent means opening the app
+    /// is allowed): one request, one spelling.
+    @Test func launchIsAnOptionalFalse() {
+        #expect(throws: AgentMessageError.invalidField("launch")) {
+            try AgentCodec.decodeToolRequest(json(#"{"type":"endpoint","protocol":1,"launch":true}"#))
+        }
+        #expect(throws: AgentMessageError.invalidField("launch")) {
+            try AgentCodec.decodeToolRequest(json(#"{"type":"endpoint","protocol":1,"launch":0}"#))
+        }
+        #expect(throws: AgentMessageError.invalidField("launch")) {
+            try AgentCodec.decodeToolRequest(json(#"{"type":"endpoint","protocol":1,"launch":"false"}"#))
+        }
+        #expect(throws: AgentMessageError.invalidField("extra")) {
+            try AgentCodec.decodeToolRequest(json(#"{"type":"endpoint","protocol":1,"launch":false,"extra":1}"#))
+        }
     }
 
     @Test func repliesRoundTrip() throws {

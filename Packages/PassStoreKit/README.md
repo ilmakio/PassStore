@@ -1,9 +1,10 @@
 # PassStoreKit
 
-Code shared by PassStore.app and the future `passstore` command-line tool. It has no
+Code shared by PassStore.app, PassStore Agent and the `passstore` command-line tool. It has no
 persistence, keychain or app types, so the tool can link it without being able to read a vault.
-The app links all three libraries for its `cli.sock` server (`PassStore/App/IPC`,
-`PassStore/Data/Access`).
+The app links `PassStoreRefs`, `PassStoreIPC`, `PassStorePolicy` and `PassStoreAgentCore` for
+its terminal servers (`PassStore/App/IPC`, `PassStore/Data/Access`); the tool links
+`PassStoreCLI`, which depends on `PassStoreRefs`, `PassStoreIPC` and `PassStoreAgentCore` only.
 
 ```
 swift test --package-path Packages/PassStoreKit
@@ -20,6 +21,8 @@ No signing and no host app are needed.
 | `PassStorePolicy` | `PolicyEngine` (deny / ask / covered by a window), approval prompt model, approval queue, `AccessLogEntry` model. Pure and clock-injected; it never touches a vault and shows no UI. |
 | `SSHAgentCore` | SSH agent protocol core: wire codec, message framing, dispatcher, session binding and forwarding refusal, classification of signed data, Ed25519/ECDSA/RSA keys and signatures, `openssh-key-v1` import. No socket server and no vault access. |
 | `PassStoreAgentCore` | PassStore Agent (the LaunchAgent at `Contents/Helpers/PassStoreAgent`): its two Mach services, the rendezvous that hands the tool the app's endpoint, the app's link, the SSH socket and its relay to the app, the agent protocol, and where the agent finds its app. Holds no secret and links no vault code; the app links it for the protocol and its tests. |
+| `PassStoreCLI` | The `passstore` tool: argument parsing, help and completions (one verb table), the XPC client (`Transport.swift`: the app's endpoint from PassStore Agent, then protocol 3 directly with the app, both held to this tool's team), `get` output rules, `run` (PATH resolution, `RunVariablePolicy`, environment merge, the environment digest and file identity an approval window binds to, `execve`), `scan` uploads (git index or files), `install`/`uninstall`. Every child it starts goes through `ChildProcess` (`posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT`). |
+| `passstore` | The executable: `main.swift` calls `PassStoreTool.main()`. The Xcode target `PassStoreTool` builds the same thing into `PassStore.app/Contents/Helpers/passstore`. |
 
 ## Wire protocol (version 2)
 
@@ -144,12 +147,28 @@ cannot host a Mach service itself, and the owner of the SSH agent socket.
   later; the registered one is never displaced.
 - **`app.makio.PassStore.agent.cli`**: peers must be the tool (our team). One `endpoint`
   request, answered with the app's endpoint, or `appStarting` and later the endpoint or
-  `appUnavailable` (`timedOut`, `launchFailed`, `busy`, `terminalAccessOff`). The tool then talks to the app
-  directly and holds it to the app's requirement: the agent sees no request and no value.
+  `appUnavailable` (`timedOut`, `launchFailed`, `busy`, `terminalAccessOff`). With `"launch":
+  false` (`passstore status`, a pre-commit `scan --staged`) the agent never opens the app and
+  answers `appUnavailable(notRunning)` instead. A registered app without terminal access (the
+  SSH agent on, terminal access off) is answered `terminalAccessOff` at once, with or without
+  `launch`, and nothing is opened. The tool then talks to the app directly and holds it to the
+  app's requirement: the agent sees no request and no value.
+- **Shared waiting room.** SSH clients that arrive while the app is closed wait in the same
+  rendezvous as tools, under the same `maximumWaiters` (16) and launch deadline. While the app
+  is being opened for an SSH client, `passstore status` or `scan --staged` (`launch: false`)
+  still get `notRunning`, and if SSH clients fill the room a tool is told `busy`.
 - **App not running.** The agent opens the app it lives in (found from its own path at start,
   never from a message) in the background with `--background-request`, once for all the tools
   waiting together, and gives up after 10 s. A launch older than 10 s no longer counts: the
   next request opens the app again.
+- **`run` binds the approval to a file, not a guarantee.** The program's `stat`, `#!` check and
+  cdhash come from one open descriptor (cdhash through `/dev/fd/N`), and the path must still
+  name that file afterwards; the path is checked again just before `execve`. macOS has no
+  `fexecve`, so a writer of the file or its directory can still swap it between that last
+  check and `execve`. Like the environment it hands over, `run` is not a vault-grade boundary
+  (the `run` help says so).
+- **`scan --staged`** without `--strict` has one 25 s deadline for every git command and the
+  whole connection together.
 - **Signed builds only.** Both requirements come from the agent's own team signature; an
   unsigned agent serves nothing and exits.
 - **SSH socket** (`--ssh-agent`, the SSH job only): `~/.passstore` (0700, a real directory
@@ -170,6 +189,31 @@ cannot host a Mach service itself, and the owner of the SSH agent socket.
 - **Tests** run the agent's services on anonymous listeners in the test process
   (`AgentServiceTests`), and the SSH socket in a temporary folder (`SSHRelayTests`); nothing
   registers with launchd.
+
+## The `passstore` tool (`PassStoreCLI`)
+
+- **Finding the app.** One exchange with PassStore Agent's `….agent.cli`, holding the agent to
+  `identifier "app.makio.PassStore.agent"` and this tool's team. If that connection ends after
+  `appStarting` (an agent left running across an update steps aside when the new app
+  registers), the tool asks once more; launchd then starts the installed agent.
+- **Talking to the app.** A session on the endpoint, holding the app to `identifier
+  "app.makio.PassStore"` and this tool's team: the tool's `hello` (versions and its own audit
+  token), then nothing until the app's `hello` has arrived, then the request, events and one
+  result. A build mismatch inside the protocol range is only a warning; out of range is exit 7.
+- **`run` binds the approval to a file, not a guarantee.** The program's `stat`, `#!` check and
+  cdhash come from one open descriptor (cdhash through `/dev/fd/N`), and the path must still
+  name that file afterwards; the path is checked again just before `execve`. macOS has no
+  `fexecve`, so a writer of the file or its directory can still swap it between that last
+  check and `execve`. Like the environment it hands over, `run` is not a vault-grade boundary
+  (the `run` help says so).
+- **`scan --staged`** without `--strict` has one 25 s deadline for every git command and the
+  whole connection together.
+- **Signed builds only.** An unsigned or ad-hoc tool connects to nothing ("needs a signed
+  build"). No argument or environment variable changes whom it talks to or how it checks them.
+- **Tests** run the tool's code in the test process (`runInProcess`) against the real
+  `AgentService` on anonymous listeners and a fake app, with the test process pinned by cdhash;
+  `run` stops where it would `execve` and reports what it would have run. The built (unsigned)
+  `passstore` is run only for what needs no app (`--version`, help, completions, `install`).
 
 ## Policy
 
