@@ -555,15 +555,8 @@ struct KeyPairItemTests {
 
     private func makeVault(label: String = #function) -> (AppContainer, VaultViewModel, KeyPairTestPasteboard) {
         let pasteboard = KeyPairTestPasteboard()
-        let defaults = UserDefaults(suiteName: "KeyPairItemTests-\(label)-\(UUID().uuidString)")!
-        let container = AppContainer(
-            inMemory: true,
-            defaults: defaults,
-            keyStore: InMemoryVaultKeyStore(isBiometricHardwareAvailable: false),
-            encryptedVaultStore: InMemoryEncryptedVaultStore(),
-            pasteboard: pasteboard
-        )
-        container.sessionManager.createVaultSynchronously(password: Self.password)
+        // Key Pair items need a format 2 vault; `VaultFormatGateTests` covers format 1.
+        let container = FormatTestContainers.formatV2("KeyPairItemTests-\(label)", pasteboard: pasteboard)
         let viewModel = VaultViewModel(container: container)
         viewModel.reload()
         return (container, viewModel, pasteboard)

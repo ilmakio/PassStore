@@ -142,6 +142,16 @@ final class SharingViewModel {
 
     var hasIdentity: Bool { state?.identity != nil }
 
+    /// Whether this vault may use sharing: a format 1 vault may not, because PassStore 1.x would
+    /// drop the sharing key and contacts on its next save. What it already holds stays visible.
+    var isAvailable: Bool { vault.supports(.sharing) }
+
+    /// Why sharing is off, for Settings to say where the owner looks for it; nil when it is on.
+    var unavailableNotice: VaultFeatureUnavailableError? {
+        guard isUnlocked else { return nil }
+        return vault.capabilities.unavailableNotice(for: .sharing)
+    }
+
     var myFingerprint: String? {
         state?.identity?.publicIdentity.fingerprint.displayString
     }
@@ -169,7 +179,8 @@ final class SharingViewModel {
     /// This vault's identity, made and saved the first time anything needs it.
     @discardableResult
     func ensureIdentity() -> SharingIdentity? {
-        guard isUnlocked else { return nil }
+        // Never even an existing identity while sharing is off: everything that uses one is off.
+        guard isUnlocked, vault.supports(.sharing) else { return nil }
         if let identity = store.sharing?.identity { return identity }
         do {
             let identity = try service.makeIdentity()
@@ -182,14 +193,14 @@ final class SharingViewModel {
     }
 
     func copyMyPublicKey() {
-        guard let identity = ensureIdentity() else { return }
+        guard vault.requireFeature(.sharing), let identity = ensureIdentity() else { return }
         writeToPasteboard(service.publicKeyText(for: identity.publicIdentity))
         vault.lastActionMessage = "Copied your public sharing key."
     }
 
     /// The `.pspub` file: the public key text and a newline.
     func myPublicKeyFileData() -> Data? {
-        guard let identity = ensureIdentity() else { return nil }
+        guard vault.requireFeature(.sharing), let identity = ensureIdentity() else { return nil }
         return Data((service.publicKeyText(for: identity.publicIdentity) + "\n").utf8)
     }
 
@@ -348,7 +359,7 @@ final class SharingViewModel {
 
     /// Opens the share sheet for these items. Items in the trash are never shared.
     func beginShare(itemIDs: [UUID]) {
-        guard isUnlocked else { return }
+        guard isUnlocked, vault.requireFeature(.sharing) else { return }
         let ids = itemIDs.filter { id in vault.items.contains { $0.id == id } }
         guard !ids.isEmpty else { return }
         resetShareState()
@@ -463,7 +474,7 @@ final class SharingViewModel {
     // MARK: - Open a share
 
     func beginOpenSharedSecrets() {
-        guard isUnlocked else { return }
+        guard isUnlocked, vault.requireFeature(.sharing) else { return }
         resetOpenState()
         vault.activeSheet = .openSharedSecrets
     }
@@ -765,6 +776,8 @@ final class SharingViewModel {
     // MARK: - Writing
 
     private func updateSharing(_ mutate: (inout VaultSharingState) throws -> Void) throws {
+        // Every change to the sharing key and the contacts comes through here.
+        try vault.capabilities.require(.sharing)
         let store = self.store
         do {
             try store.performTransaction {

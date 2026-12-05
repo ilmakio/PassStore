@@ -238,10 +238,18 @@ final class TemplateRepository: TemplateRepositoryProtocol {
 final class SecretItemRepository: SecretItemRepositoryProtocol {
     private let store: VaultMemoryStore
     private let settings: AppSettingsStore?
+    /// What the open vault allows. The app passes its session's; a repository built on a bare
+    /// memory store, as tests do, has no session and so no restriction.
+    private let capabilities: () -> VaultCapabilities
 
-    init(store: VaultMemoryStore, settings: AppSettingsStore? = nil) {
+    init(
+        store: VaultMemoryStore,
+        settings: AppSettingsStore? = nil,
+        capabilities: @escaping () -> VaultCapabilities = { .unrestricted }
+    ) {
         self.store = store
         self.settings = settings
+        self.capabilities = capabilities
     }
 
     func fetchAll(includeArchived: Bool = false) throws -> [SecretItemEntity] {
@@ -337,9 +345,19 @@ final class SecretItemRepository: SecretItemRepositoryProtocol {
             guard !existing.hasUnsupportedContent else {
                 throw VaultCryptoError.unsupportedRecordIsReadOnly
             }
+            // Editing an item that already has a format 2 type is allowed; turning another item
+            // into one is creating one.
+            if existing.type != draft.type, let feature = draft.type.requiredFormatFeature {
+                try capabilities().require(feature)
+            }
             item = existing
             isNewItem = false
         } else {
+            // Every new item comes through here (new, duplicate, copy to another environment), so
+            // this is where a format 1 vault refuses a type PassStore 1.x would rewrite.
+            if let feature = draft.type.requiredFormatFeature {
+                try capabilities().require(feature)
+            }
             // Honour an explicit id when creating. It used to be discarded, so restoring an
             // item from a backup produced a brand-new id — which meant importing the same
             // backup twice duplicated everything, and nothing could be matched against what

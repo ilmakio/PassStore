@@ -810,6 +810,7 @@ private struct ItemEditorContent: View {
             templateGroup("Common", viewModel.featuredTemplates)
             templateGroup("Built-in", viewModel.standardBuiltInTemplates)
             templateGroup("Custom", viewModel.customTemplates)
+            unavailableTemplateGroups
         } label: {
             menuLabel(
                 systemImage: draft.type.systemImage,
@@ -821,7 +822,8 @@ private struct ItemEditorContent: View {
     }
 
     @ViewBuilder
-    private func templateGroup(_ title: String, _ templates: [SecretFieldTemplateEntity]) -> some View {
+    private func templateGroup(_ title: String, _ allTemplates: [SecretFieldTemplateEntity]) -> some View {
+        let templates = viewModel.offeredTemplates(allTemplates, for: draft)
         if !templates.isEmpty {
             Section(title) {
                 ForEach(templates, id: \.id) { template in
@@ -830,6 +832,20 @@ private struct ItemEditorContent: View {
                     } label: {
                         Label(template.name, systemImage: template.itemType.systemImage)
                     }
+                }
+            }
+        }
+    }
+
+    /// Templates of a feature this vault does not allow yet: listed, greyed out, under the reason.
+    private var unavailableTemplateGroups: some View {
+        ForEach(viewModel.unavailableTemplateGroups(for: draft)) { group in
+            Section(group.notice.title) {
+                ForEach(group.templates, id: \.id) { template in
+                    Button {} label: {
+                        Label(template.name, systemImage: template.itemType.systemImage)
+                    }
+                    .disabled(true)
                 }
             }
         }
@@ -3740,7 +3756,7 @@ private struct TemplateSettingsPane: View {
 
                     VaultField("Item type") {
                         Picker("", selection: $draft.itemType) {
-                            ForEach(SecretItemType.allCases) { type in
+                            ForEach(viewModel.selectableTemplateItemTypes(for: draft)) { type in
                                 Text(type.title).tag(type)
                             }
                         }
