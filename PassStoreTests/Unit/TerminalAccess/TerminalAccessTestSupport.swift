@@ -38,35 +38,6 @@ func isOnCooperativePool() -> Bool {
     String(cString: __dispatch_queue_get_label(nil)).hasSuffix(".cooperative")
 }
 
-/// Accepts and describes every requester, and records how many of those calls ran on Swift's
-/// cooperative pool. `record()` counts any other call the same way.
-final class PoolRecordingPeerChecks: IPCPeerVerifying, IPCPeerDescribing, @unchecked Sendable {
-    private let lock = NSLock()
-    private var calls = 0
-    private var callsOnPool = 0
-
-    var callCount: Int { lock.withLock { calls } }
-    var callsOnCooperativePool: Int { lock.withLock { callsOnPool } }
-
-    func verify(_ token: PeerAuditToken) -> PeerRequirementResult {
-        record()
-        return .satisfied
-    }
-
-    func describe(_ token: PeerAuditToken) -> PeerDescription {
-        record()
-        return PeerFixture.localTerminal()
-    }
-
-    func record() {
-        let onPool = isOnCooperativePool()
-        lock.withLock {
-            calls += 1
-            if onPool { callsOnPool += 1 }
-        }
-    }
-}
-
 /// Answers with `response`, or holds every request until it is released or cancelled.
 @MainActor
 final class ScriptedHandler: IPCRequestHandling {
