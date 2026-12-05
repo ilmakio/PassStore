@@ -14,6 +14,9 @@ nonisolated enum XPCTerminalRefusal: Hashable, Sendable {
     case tokenNotAccepted
     /// A later message came from another pid or user than the token accepted at `hello`.
     case requesterChanged
+    /// `maximumConnections` descriptions were still running, some of them for connections
+    /// that had already ended (a requester can hang up right after its `hello`).
+    case tooManyBeingDescribed
 }
 
 /// Serves the `passstore` tool over XPC (protocol 3) to the same `IPCRequestHandling` as the
@@ -36,7 +39,9 @@ nonisolated enum XPCTerminalRefusal: Hashable, Sendable {
 ///   `maximumConnectionsPerSession` from one terminal or app and `maximumConnectionsPerApplication`
 ///   from all the sessions of one app, and at most `maximumScanBytesInFlight` of scan uploads
 ///   held across all connections. A scan's policy checks that need no vault run before its
-///   upload is handed over; chunks arriving meanwhile are held within those bounds.
+///   upload is handed over; chunks arriving meanwhile are held within those bounds. At most
+///   `maximumConnections` requesters are being described at once, counting descriptions that
+///   outlive their connection: each holds a GCD thread (`BlockingWork`).
 /// - **Hang-up.** A connection that ends while its request is handled cancels it
 ///   (`IPCRequestHandling.cancel`); `connectionFinished` follows once the handler is done.
 ///
@@ -91,6 +96,8 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
     private var connectionsPerSession: [SessionAnchor: Int] = [:]
     private var connectionsPerApplication: [ApplicationProcess: Int] = [:]
     private var scanBytesInFlight = 0
+    /// Descriptions started and not yet back, whether or not their connection still exists.
+    private var describesInFlight = 0
     private var refusalReportSecond = 0
     private var refusalReportsThisSecond = 0
     private var pendingDroppedReports = 0
@@ -166,6 +173,9 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
     /// Connections currently served (admitted by the listener and not yet ended).
     var connectionCount: Int { queue.sync { connections.count } }
 
+    /// Descriptions running now, including those whose connection has ended.
+    var describesInFlightCount: Int { queue.sync { describesInFlight } }
+
     /// Scan upload bytes currently held, all connections together.
     var scanBytesHeld: Int { queue.sync { scanBytesInFlight } }
 
@@ -234,6 +244,14 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
             count(.tokenNotAccepted)
             return fail(connection, ErrorResponse(code: .unavailable, message: "PassStore could not confirm which process is asking."))
         }
+        // A description outlives its connection: a requester that hangs up right after its
+        // hello frees its listener slot, but the description goes on (and may wait for the main
+        // thread). Without this bound, hello-and-hang-up in a loop would pile up blocked GCD
+        // threads up to GCD's limit.
+        guard describesInFlight < configuration.maximumConnections else {
+            count(.tooManyBeingDescribed)
+            return fail(connection, ErrorResponse(code: .unavailable, message: "PassStore is busy. Try again in a moment."))
+        }
         connection.token = token
         connection.phase = .describing
         // The request is due `requestTimeout` after the hello, however long describing takes
@@ -244,9 +262,13 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
         // about running apps: off this queue, and off Swift's cooperative pool (`BlockingWork`).
         // The tool sends nothing more before the reply (`XPCMessageClient`'s send order).
         let describer = describer
+        describesInFlight += 1
         BlockingWork.start { [weak self, connection] in
             let peer = describer.describe(token)
-            self?.queue.async { self?.described(connection, as: peer, reply: reply) }
+            self?.queue.async {
+                self?.describesInFlight -= 1
+                self?.described(connection, as: peer, reply: reply)
+            }
         }
     }
 

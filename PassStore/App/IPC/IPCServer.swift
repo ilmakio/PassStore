@@ -205,6 +205,9 @@ nonisolated final class IPCServer: @unchecked Sendable {
         /// to make capture happen late, as when the app was paused (`SIGSTOP`) or busy while
         /// the connection waited in the listen queue — the timing an attacker can choose.
         var beforeCapture: (@Sendable (Int32) -> Void)?
+        /// Runs right after the hang-up watch of a handled request has stopped, on the thread
+        /// that waited for it. Nil in the app; tests use it to see where that wait ran.
+        var afterHangUpWatchStopped: (@Sendable () -> Void)?
         /// Time from `connect()` to a complete `hello`.
         /// The app speaks first, so a tool answers its challenge at once: a silent client is
         /// refused (and counted) after this.
@@ -615,7 +618,10 @@ nonisolated final class IPCServer: @unchecked Sendable {
         }
         let response = await handler.handle(request, context: context)
         // `stop()` waits for the watch's thread to end.
-        await BlockingWork.run { watch.stop() }
+        await BlockingWork.run { [configuration] in
+            watch.stop()
+            configuration.afterHangUpWatchStopped?()
+        }
         // 7. Nothing goes out unless the same process is still the one on the connection; then
         // the connection is shut down at once. A process that merely waits on a shared
         // descriptor (`poll`, `select`) cannot be detected and can still read this one answer:

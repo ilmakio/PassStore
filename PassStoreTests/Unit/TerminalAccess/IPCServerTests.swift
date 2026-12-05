@@ -372,7 +372,10 @@ struct IPCServerTests {
         defer { directory.remove() }
         let handler = ScriptedHandler()
         let checks = PoolRecordingPeerChecks()
-        let server = try makeServer(in: directory, handler: handler, verifier: checks, describer: checks)
+        let watchStops = PoolRecordingPeerChecks()
+        let server = try makeServer(in: directory, handler: handler, verifier: checks, describer: checks) {
+            $0.afterHangUpWatchStopped = { watchStops.record() }
+        }
         try server.start()
         defer { server.stop() }
 
@@ -383,6 +386,9 @@ struct IPCServerTests {
         // The check at capture, the description, and the checks before and after handling.
         #expect(checks.callCount >= 4)
         #expect(checks.callsOnCooperativePool == 0)
+        // The wait for the hang-up watch's thread.
+        #expect(watchStops.callCount == 1)
+        #expect(watchStops.callsOnCooperativePool == 0)
     }
 
     // MARK: Tear-down

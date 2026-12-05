@@ -163,7 +163,7 @@ func isOnCooperativePool() -> Bool {
 }
 
 /// Accepts and describes every requester, and records how many of those calls ran on Swift's
-/// cooperative pool.
+/// cooperative pool. `record()` counts any other call the same way.
 final class PoolRecordingPeerChecks: IPCPeerVerifying, IPCPeerDescribing, @unchecked Sendable {
     private let lock = NSLock()
     private var calls = 0
@@ -182,7 +182,7 @@ final class PoolRecordingPeerChecks: IPCPeerVerifying, IPCPeerDescribing, @unche
         return PeerFixture.localTerminal()
     }
 
-    private func record() {
+    func record() {
         let onPool = isOnCooperativePool()
         lock.withLock {
             calls += 1
