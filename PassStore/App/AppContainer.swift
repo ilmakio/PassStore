@@ -79,15 +79,21 @@ final class AppContainer {
             settings: settings,
             sessionManager: sessionManager,
             itemRepository: itemRepository,
-            clipboard: clipboard
+            clipboard: clipboard,
+            // Previews and tests never reach launchd.
+            agentEnvironment: inMemory ? nil : TerminalAgentEnvironment.live(defaults: defaults),
+            // What the owner confirmed in Settings; previews and tests keep it in memory.
+            consent: inMemory ? InMemoryTerminalAccessConsentStore() : KeychainTerminalAccessConsentStore()
         )
         self.terminalAccess = terminalAccess
+        // Erase Vault resets the settings: the terminal confirmations in the keychain go too.
+        settings.onResetToDefaults = { [weak terminalAccess] in terminalAccess?.forgetConsent() }
 
         sessionManager.onLock = { [clipboard, weak terminalAccess] in
             clipboard.resetSessionState()
             terminalAccess?.vaultDidLock()
         }
-        // Previews and tests never open a socket.
+        // Previews and tests never register PassStore Agent.
         if !inMemory {
             terminalAccess.activate()
         }

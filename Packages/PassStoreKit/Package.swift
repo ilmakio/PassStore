@@ -50,3 +50,32 @@ package.targets.append(contentsOf: [
         exclude: ["Golden"]
     ),
 ])
+
+// PassStore Agent: the LaunchAgent that serves the two Mach services of terminal access and
+// hands the tool the app's endpoint (rendezvous). It holds no secret and links no vault code;
+// the app links it too, for the protocol and so its tests can run the agent in-process.
+package.products.append(.library(name: "PassStoreAgentCore", targets: ["PassStoreAgentCore"]))
+package.targets.append(contentsOf: [
+    .target(name: "PassStoreAgentCore", dependencies: ["PassStoreIPC"]),
+    .testTarget(name: "PassStoreAgentCoreTests", dependencies: ["PassStoreAgentCore", "PassStoreIPC"]),
+])
+
+// The `passstore` command-line tool. Its logic is the `PassStoreCLI` library, so it can be unit
+// tested and linked by the Xcode target that embeds the tool in PassStore.app
+// (`Contents/Helpers/passstore`). It depends on `PassStoreRefs`, `PassStoreIPC` and
+// `PassStoreAgentCore` (the agent's rendezvous protocol) only: no policy, persistence or app
+// types, so the tool cannot read a vault.
+package.products.append(contentsOf: [
+    .library(name: "PassStoreCLI", targets: ["PassStoreCLI"]),
+    .executable(name: "passstore", targets: ["passstore"]),
+])
+package.targets.append(contentsOf: [
+    .target(name: "PassStoreCLI", dependencies: ["PassStoreRefs", "PassStoreIPC", "PassStoreAgentCore"]),
+    .executableTarget(name: "passstore", dependencies: ["PassStoreCLI"]),
+    .testTarget(
+        name: "PassStoreCLITests",
+        // `passstore` so that `swift test` builds the tool the process-level tests run.
+        dependencies: ["PassStoreCLI", "PassStoreIPC", "PassStoreRefs", "PassStoreAgentCore", "passstore"],
+        exclude: ["Golden"]
+    ),
+])

@@ -38,6 +38,11 @@ public enum RSAKeySize {
     public static let maximumBits = 8192
     static let minimumHostKeyBits = 1024
     static let maximumHostKeyBits = 16384
+    /// The largest public exponent accepted, in bits (e < 2^32). Every RSA key in use has
+    /// 65537 (or 3); a huge exponent only makes each verification a long modular
+    /// exponentiation, which a client could ask for in a loop with `session-bind` (security
+    /// review of #62, Low 2). OpenSSL caps it similarly.
+    public static let maximumExponentBits = 32
 }
 
 /// A signature algorithm, as named in SSH signature blobs.

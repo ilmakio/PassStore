@@ -107,6 +107,9 @@ enum Peers {
     /// ssh ← git ← zsh ← login ← Terminal.
     static let ssh = terminal(path: "/usr/bin/ssh")
 
+    /// ssh-keygen (git commit signing) ← git ← zsh ← login ← Terminal.
+    static let sshKeygen = terminal(path: "/usr/bin/ssh-keygen")
+
     static let ide = make(terminal: .none, ancestors: [
         ancestor(800, "/usr/bin/git", offset: 1),
         ancestor(520, "/Applications/Visual Studio Code.app/Contents/MacOS/Electron", offset: 6000),
@@ -137,8 +140,8 @@ enum Requests {
     static let scanPaths = AccessRequest.scanPaths
 
     static func runAccess(
-        arguments: [String] = ["npm", "start"],
-        executable: String = "/opt/homebrew/bin/npm",
+        arguments: [String] = ["api-server", "start"],
+        executable: String = "/opt/homebrew/bin/api-server",
         cwd: String = "/Users/example/code/api",
         variables: [RunVariable] = [
             RunVariable(name: "STRIPE_KEY", source: ItemFieldReference(itemID: itemA), origin: .envItem),
@@ -156,12 +159,13 @@ enum Requests {
     /// A compiled program (not a script), as the tool reports it.
     static let programFile = ExecutableIdentity(
         device: 16_777_230, inode: 4_242_424, size: 1_048_576, modifiedSeconds: 1_790_000_000, modifiedNanoseconds: 0,
-        cdhash: Data(repeating: 0xAB, count: 20), isScript: false
+        changedSeconds: 1_790_000_000, changedNanoseconds: 0, mode: 0o100755, owner: 501, flags: 0,
+        cdhash: Data(repeating: 0xAB, count: 20), isScript: false, writableByUser: true
     )
 
     static func run(
-        arguments: [String] = ["npm", "start"],
-        executable: String = "/opt/homebrew/bin/npm",
+        arguments: [String] = ["api-server", "start"],
+        executable: String = "/opt/homebrew/bin/api-server",
         cwd: String = "/Users/example/code/api",
         variables: [RunVariable]? = nil,
         allowReserved: Bool = false

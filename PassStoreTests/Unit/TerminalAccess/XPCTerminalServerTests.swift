@@ -310,7 +310,7 @@ struct XPCTerminalServerTests {
 
     // MARK: Protocol
 
-    @Test func aSocketProtocolToolIsToldItIsOutOfDate() async throws {
+    @Test func aToolOfTheRetiredSocketProtocolIsToldItIsOutOfDate() async throws {
         let server = try makeServer(handler: ScriptedHandler())
         defer { server.stop() }
         let client = try XPCTestClient(server)
@@ -639,7 +639,57 @@ struct XPCTerminalServerTests {
         #expect(server.connectionCount == 0)
     }
 
-    @Test func connectionIDsNeverMeetTheSocketServers() async throws {
+    /// A later message from another pid (a child that inherited the connection) ends it and is
+    /// reported to the handler as a broken binding, with what was asked, before the connection
+    /// is finished. The request held meanwhile gets no answer.
+    @Test func aMessageFromAnotherProcessDuringTheRequestIsReported() async throws {
+        let handler = ScriptedHandler()
+        handler.holdsRequests = true
+        let impostor = SenderSwitch()
+        let server = try makeServer(handler: handler) { $0.senderRewriteForTesting = impostor.rewrite }
+        defer { server.stop() }
+        let client = try XPCTestClient(server)
+        try client.hello()
+        #expect(await client.waitForMessages(1))
+        try client.send(.status(StatusRequest()))
+        #expect(await eventuallyAcrossThreads { handler.heldCount == 1 })
+        let id = try #require(handler.contexts.first?.connection)
+
+        impostor.isOn = true
+        try client.send(.status(StatusRequest()))
+
+        #expect(await client.waitForClose())
+        #expect(await eventuallyAcrossThreads { handler.finished == [id] })
+        #expect(server.refusals == [.requesterChanged: 1])
+        #expect(handler.brokenBindings.map(\.connection) == [id])
+        #expect(handler.brokenBindings.first?.inspected != nil)
+        #expect(handler.brokenBindings.first?.verb == .status)
+        #expect(handler.cancelled.isEmpty, "the report cancels; no second cancel")
+        #expect(client.messages.last == .event(Event(kind: .awaitingApproval)))
+    }
+
+    /// The same before the request: reported without a verb, then finished.
+    @Test func aMessageFromAnotherProcessBeforeTheRequestIsReported() async throws {
+        let handler = ScriptedHandler()
+        let impostor = SenderSwitch()
+        let server = try makeServer(handler: handler) { $0.senderRewriteForTesting = impostor.rewrite }
+        defer { server.stop() }
+        let client = try XPCTestClient(server)
+        try client.hello()
+        #expect(await client.waitForMessages(1))
+
+        impostor.isOn = true
+        try client.send(.status(StatusRequest()))
+
+        #expect(await client.waitForClose())
+        #expect(await eventuallyAcrossThreads { handler.finished.count == 1 })
+        #expect(server.refusals == [.requesterChanged: 1])
+        #expect(handler.brokenBindings.map(\.connection) == handler.finished)
+        #expect(handler.brokenBindings.first?.verb == nil)
+        #expect(handler.requests.isEmpty)
+    }
+
+    @Test func connectionIDsNeverMeetTheSSHRelaysTickets() async throws {
         let handler = ScriptedHandler()
         let server = try makeServer(handler: handler)
         defer { server.stop() }
@@ -674,6 +724,21 @@ extension XPCTerminalServerTests {
             usleep(1000)
         }
         return condition()
+    }
+}
+
+/// Once on, makes every message look as if another process of the same user had sent it.
+nonisolated final class SenderSwitch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var on = false
+
+    var isOn: Bool {
+        get { lock.withLock { on } }
+        set { lock.withLock { on = newValue } }
+    }
+
+    var rewrite: @Sendable (MessageSender) -> MessageSender {
+        { [self] sender in isOn ? MessageSender(pid: sender.pid &+ 1, euid: sender.euid) : sender }
     }
 }
 
@@ -763,7 +828,7 @@ nonisolated final class XPCTestClient: @unchecked Sendable {
         Task.detached { [weak self] in
             for await event in events {
                 switch event {
-                case let .message(payload):
+                case let .message(payload, _):
                     guard let message = try? MessageCodec.decodeServerMessage(payload) else { continue }
                     self?.lock.withLock { self?.received.append(message) }
                 case let .closed(closure):
@@ -781,7 +846,7 @@ nonisolated final class XPCTestClient: @unchecked Sendable {
     }
 
     /// A `hello` with this process's own token unless another is given.
-    func hello(proto: Int = ProtocolVersion.xpcCurrent, token: Data? = nil) throws {
+    func hello(proto: Int = ProtocolVersion.current, token: Data? = nil) throws {
         let token = try token ?? PeerAuditToken.current().data
         try send(.hello(ClientHello(proto: proto, cliVersion: "2.0.0", cliBuild: "1", auditToken: token)))
     }
@@ -816,12 +881,13 @@ struct XPCTerminalAccessIntegrationTests {
         let service: VaultAccessServiceTests.Fixture
         let server: XPCTerminalServer
 
-        init() throws {
+        init(configure: (inout XPCTerminalServer.Configuration) -> Void = { _ in }) throws {
             service = try VaultAccessServiceTests.Fixture()
             var configuration = XPCTerminalServer.Configuration(
                 app: BuildIdentity(version: "2.0.0", build: "1"), peerRequirement: try XPCTerminalServerTests.ownPin()
             )
             configuration.tolerateStalledTestRunner()
+            configure(&configuration)
             server = XPCTerminalServer(configuration: configuration, describer: FixedDescriber(), handler: service.service)
             server.start()
         }
@@ -838,11 +904,13 @@ struct XPCTerminalAccessIntegrationTests {
         }
     }
 
+    static let get = ClientMessage.get(ValueRequest(reference: WireReference(workspace: "api", environment: "Prod", item: "Stripe", field: "apiKey")))
+
     @Test func aValueIsServedAfterApproval() async throws {
         let fixture = try Fixture()
         fixture.service.presenter.autoAnswer = .allowOnce
         let client = try await fixture.client()
-        try client.send(TerminalAccessIntegrationTests.get)
+        try client.send(Self.get)
         #expect(await client.waitForClose())
         #expect(client.messages.dropFirst().first == .event(Event(kind: .awaitingApproval)))
         #expect(client.messages.last == .value(ValueResult(itemID: fixture.service.stripeID, fieldKey: "apiKey", value: VaultAccessServiceTests.apiKey)))
@@ -853,7 +921,7 @@ struct XPCTerminalAccessIntegrationTests {
     @Test func aToolThatHangsUpWithdrawsItsPrompt() async throws {
         let fixture = try Fixture()
         let client = try await fixture.client()
-        try client.send(TerminalAccessIntegrationTests.get)
+        try client.send(Self.get)
         #expect(await client.waitForMessages(2))
         #expect(fixture.service.presenter.currentApproval != nil)
 
@@ -863,6 +931,30 @@ struct XPCTerminalAccessIntegrationTests {
         #expect(await eventuallyAcrossThreads { fixture.service.auditLog.timeline.last?.outcome == .cancelled })
         #expect(!fixture.service.auditLog.timeline.contains { $0.reason == VaultAccessService.peerChangedReason })
         #expect(fixture.service.service.approvals.pendingApprovalCount == 0)
+        #expect(await eventuallyAcrossThreads { fixture.server.connectionCount == 0 })
+    }
+
+    /// Another process speaks on the connection while the prompt is up: the prompt goes away,
+    /// nothing is served, and the attempt is logged as an impersonation and counted.
+    @Test func aMessageFromAnotherProcessIsLoggedAsAnImpersonation() async throws {
+        let impostor = SenderSwitch()
+        let fixture = try Fixture { $0.senderRewriteForTesting = impostor.rewrite }
+        let client = try await fixture.client()
+        try client.send(Self.get)
+        #expect(await client.waitForMessages(2))
+        #expect(fixture.service.presenter.currentApproval != nil)
+
+        impostor.isOn = true
+        try client.send(.status(StatusRequest()))
+
+        #expect(await client.waitForClose())
+        #expect(await eventuallyAcrossThreads { fixture.service.presenter.current == nil })
+        #expect(await eventuallyAcrossThreads {
+            fixture.service.auditLog.timeline.contains { $0.reason == VaultAccessService.peerChangedReason && $0.verb == .get }
+        })
+        #expect(!client.messages.contains { if case .value = $0 { true } else { false } })
+        #expect(fixture.service.service.approvals.pendingApprovalCount == 0)
+        #expect(fixture.server.refusals == [.requesterChanged: 1])
         #expect(await eventuallyAcrossThreads { fixture.server.connectionCount == 0 })
     }
 
@@ -878,6 +970,39 @@ struct XPCTerminalAccessIntegrationTests {
             return
         }
         #expect(error.code == .lockedTimeout)
+        #expect(await eventuallyAcrossThreads { fixture.server.scanBytesHeld == 0 })
+    }
+
+    /// Approved, then the screen locks before the value goes out: the tool gets no value.
+    @Test func anEventAfterApprovalCancelsTheRequest() async throws {
+        let fixture = try Fixture()
+        let service = fixture.service
+        service.presenter.autoAnswer = .allowOnce
+        var fired = false
+        service.presenter.onPresent = { [weak service] content in
+            guard content == nil, !fired, let service, service.authenticator.calls.count == 1 else { return }
+            fired = true
+            fixture.server.closeAllConnections()
+            service.service.handle(.screenLocked)
+        }
+        let client = try await fixture.client()
+        try client.send(Self.get)
+        #expect(await client.waitForClose())
+        #expect(fired)
+        #expect(!client.messages.contains { if case .value = $0 { true } else { false } })
+    }
+
+    @Test func aScanReportsLinesWithoutNamingTheSecret() async throws {
+        let fixture = try Fixture()
+        fixture.service.presenter.autoAnswer = .allowOnce
+        let client = try await fixture.client()
+        try client.send(.scanBegin(ScanBegin(mode: .staged, repositoryPath: "/Users/example/code/api")))
+        try client.send(.scanChunk(ScanChunk(path: "a.env", data: Data("A=1\nKEY=\(VaultAccessServiceTests.apiKey)\n".utf8), last: true)))
+        try client.send(.scanEnd(ScanEnd()))
+        #expect(await client.waitForClose())
+        #expect(client.messages.last == .scan(ScanResult(findings: [
+            ScanFinding(path: "a.env", line: 2, itemID: VaultAccessService.unknownItem, itemTitle: "a secret stored in PassStore", fieldKey: "", fieldLabel: "")
+        ])))
         #expect(await eventuallyAcrossThreads { fixture.server.scanBytesHeld == 0 })
     }
 }

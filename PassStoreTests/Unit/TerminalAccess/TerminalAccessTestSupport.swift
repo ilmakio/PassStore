@@ -5,131 +5,7 @@ import PassStoreIPC
 import PassStorePolicy
 @testable import PassStore
 
-// MARK: - Sockets
-
-/// A fresh directory under `/tmp` (short, because of `sun_path`), removed with everything in it.
-final class TemporarySocketDirectory {
-    let path: String
-
-    init() throws {
-        var template = Array("/tmp/pst.XXXXXX".utf8CString)
-        guard let created = mkdtemp(&template) else { throw POSIXError(.EIO) }
-        path = String(cString: created)
-    }
-
-    /// `<dir>/sock/cli.sock`, the layout the app uses inside its container.
-    var socketPath: UnixSocketPath {
-        get throws { try SocketLocation.path(inContainerData: path, socketName: SocketLocation.cliSocketName) }
-    }
-
-    func remove() {
-        try? FileManager.default.removeItem(atPath: path)
-    }
-}
-
-/// The tool's side of `cli.sock`, speaking the real frames. Blocking socket calls run on a
-/// private queue so a test on the main actor never blocks the server's handler.
-final class TestIPCClient: @unchecked Sendable {
-    let descriptor: Int32
-    private let queue = DispatchQueue(label: "test.ipc.client")
-    private var decoder = FrameDecoder()
-    private var frames: [[UInt8]] = []
-
-    init(path: UnixSocketPath) throws {
-        descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard descriptor >= 0 else { throw POSIXError(.EIO) }
-        var on: Int32 = 1
-        setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
-        var (address, length) = path.sockaddr()
-        let connected = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(descriptor, $0, length) }
-        }
-        guard connected == 0 else {
-            Darwin.close(descriptor)
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-    }
-
-    deinit { Darwin.close(descriptor) }
-
-    /// The connection's challenge, once read (`readChallenge`, `hello`).
-    private(set) var challenge: Data?
-
-    /// Sends `message`, echoing the challenge once it has been read (protocol 2).
-    func send(_ message: ClientMessage) throws {
-        let frame = try challenge.map { try MessageCodec.frame(message, challenge: $0) } ?? MessageCodec.frame(message)
-        try sendRaw(frame)
-    }
-
-    /// Sends `message` with `challenge` as given (or none): for clients that get it wrong.
-    func send(_ message: ClientMessage, challenge: Data?) throws {
-        try sendRaw(challenge.map { try MessageCodec.frame(message, challenge: $0) } ?? MessageCodec.frame(message))
-    }
-
-    func sendRaw(_ frame: [UInt8]) throws {
-        let written = frame.withUnsafeBytes { write(descriptor, $0.baseAddress, $0.count) }
-        guard written == frame.count else { throw POSIXError(.EPIPE) }
-    }
-
-    /// Waits for the app's first frame, its challenge. Blocks the calling thread (bounded).
-    @discardableResult
-    func readChallenge(timeout: TimeInterval = 10) throws -> Data {
-        let received = queue.sync { receiveBlocking(timeout: timeout) }
-        guard case let .message(.challenge(challenge)) = received else { throw POSIXError(.EPROTO) }
-        self.challenge = challenge.nonce
-        return challenge.nonce
-    }
-
-    /// Protocol 2: read the challenge, then send the hello echoing it.
-    func hello(proto: Int = ProtocolVersion.current) throws {
-        try readChallenge()
-        try send(.hello(ClientHello(proto: proto, cliVersion: "2.0.0", cliBuild: "1")))
-    }
-
-    enum Received: Equatable {
-        case message(ServerMessage)
-        case closed
-        case timedOut
-    }
-
-    /// The next message, `.closed` once the server has closed the connection, or `.timedOut`.
-    func receive(timeout: TimeInterval = 10) async -> Received {
-        await withCheckedContinuation { continuation in
-            queue.async { continuation.resume(returning: self.receiveBlocking(timeout: timeout)) }
-        }
-    }
-
-    private func receiveBlocking(timeout: TimeInterval) -> Received {
-        let deadline = Date().addingTimeInterval(timeout)
-        var buffer = [UInt8](repeating: 0, count: 65_536)
-        while frames.isEmpty {
-            let remaining = Int32(max(0, deadline.timeIntervalSinceNow * 1000))
-            var poller = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
-            guard poll(&poller, 1, remaining) > 0 else { return .timedOut }
-            let count = buffer.withUnsafeMutableBytes { read(descriptor, $0.baseAddress, $0.count) }
-            guard count > 0 else { return .closed }
-            guard let complete = try? decoder.push(buffer[0..<count]) else { return .closed }
-            frames += complete
-        }
-        guard let message = try? MessageCodec.decodeServerMessage(frames.removeFirst()) else { return .closed }
-        return .message(message)
-    }
-
-    /// Every message until the server closes the connection.
-    func receiveAll(timeout: TimeInterval = 10) async -> [ServerMessage] {
-        var messages: [ServerMessage] = []
-        while case let .message(message) = await receive(timeout: timeout) {
-            messages.append(message)
-        }
-        return messages
-    }
-}
-
 // MARK: - Fakes for the server
-
-struct AcceptingVerifier: IPCPeerVerifying {
-    func verify(_ token: PeerAuditToken) -> PeerRequirementResult { .satisfied }
-}
 
 struct FixedDescriber: IPCPeerDescribing {
     var peer: PeerDescription = PeerFixture.localTerminal()
@@ -160,35 +36,6 @@ final class NewPtyPerConnectionDescriber: IPCPeerDescribing, @unchecked Sendable
 /// stopped whole CI runs until the job was cancelled (`BlockingWork`).
 func isOnCooperativePool() -> Bool {
     String(cString: __dispatch_queue_get_label(nil)).hasSuffix(".cooperative")
-}
-
-/// Accepts and describes every requester, and records how many of those calls ran on Swift's
-/// cooperative pool. `record()` counts any other call the same way.
-final class PoolRecordingPeerChecks: IPCPeerVerifying, IPCPeerDescribing, @unchecked Sendable {
-    private let lock = NSLock()
-    private var calls = 0
-    private var callsOnPool = 0
-
-    var callCount: Int { lock.withLock { calls } }
-    var callsOnCooperativePool: Int { lock.withLock { callsOnPool } }
-
-    func verify(_ token: PeerAuditToken) -> PeerRequirementResult {
-        record()
-        return .satisfied
-    }
-
-    func describe(_ token: PeerAuditToken) -> PeerDescription {
-        record()
-        return PeerFixture.localTerminal()
-    }
-
-    func record() {
-        let onPool = isOnCooperativePool()
-        lock.withLock {
-            calls += 1
-            if onPool { callsOnPool += 1 }
-        }
-    }
 }
 
 /// Answers with `response`, or holds every request until it is released or cancelled.
@@ -243,6 +90,8 @@ final class ScriptedHandler: IPCRequestHandling {
 
     func peerBindingBroken(_ connection: IPCConnectionID, inspected: PeerDescription?, current: PeerDescription?, verb: AccessVerb?) {
         brokenBindings.append((connection, inspected, current, verb))
+        // Like `VaultAccessService`: whatever the connection asked is cancelled.
+        held.removeValue(forKey: connection)?.resume()
     }
 
     func releaseAll() {
@@ -532,88 +381,5 @@ enum PeerFixture {
             ancestor(600, "/usr/libexec/sshd-session", offset: 20),
             ancestor(1, "/sbin/launchd", offset: 100_000)
         ])
-    }
-}
-
-// MARK: - Impostors (real processes)
-
-/// A `perl` client for the fork-and-exec scenarios, speaking protocol 2: `$ARGV[0]` is the
-/// socket path, `$ARGV[1]`/`$ARGV[2]` the hello and the request as JSON payloads (the script
-/// adds the challenge it read and the length prefix), `$ARGV[3]` a file it writes what it
-/// received to. Killed when released.
-final class PerlClient {
-    let process = Process()
-
-    init(script: String, socket: UnixSocketPath, messages: [ClientMessage], output: String = "/dev/null") throws {
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-        let payloads = try messages.map { String(decoding: try MessageCodec.encode($0), as: UTF8.self) }
-        process.arguments = ["-MIO::Socket::UNIX", "-e", Self.prelude + script, socket.path] + payloads + [output]
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-    }
-
-    deinit {
-        kill(process.processIdentifier, SIGKILL)
-        process.waitUntilExit()
-    }
-
-    /// Reads one frame's payload; frames a JSON payload with the challenge added.
-    static let prelude = """
-        sub readframe { my ($s) = @_; my $h = ''; while (length($h) < 4) { my $n = sysread($s, my $b, 4 - length($h)); return undef unless $n; $h .= $b; }
-          my $len = unpack('N', $h); my $p = ''; while (length($p) < $len) { my $n = sysread($s, my $b, $len - length($p)); return undef unless $n; $p .= $b; } return $p; }
-        sub nonce { my ($p) = @_; return ($p =~ /"nonce":"([^"]+)"/) ? $1 : ''; }
-        sub framed { my ($json, $nonce) = @_; $json =~ s/^[{]/{"challenge":"$nonce",/ if length($nonce); return pack('N', length($json)) . $json; }
-        sub drain { my ($s, $file) = @_; my $all = ''; while (sysread($s, my $chunk, 65536)) { $all .= $chunk; } open(my $out, '>', $file); print $out $all; close($out); }
-
-        """
-
-    /// Connect, fork, `exec /bin/sleep` (Apple-signed: the "genuine" program) in the parent;
-    /// the child waits for that `exec`, reads the challenge and sends the hello and request.
-    static let forkThenExecParent = """
-        my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; $s->autoflush(1);
-        my $parent = $$;
-        if (fork()) { select(undef, undef, undef, 0.3); exec('/bin/sleep', '30'); }
-        for (1..500) { last if `/bin/ps -o comm= -p $parent` =~ /sleep/; select(undef, undef, undef, 0.01); }
-        # Wait for the challenge with select(), which does not make the child the peer the
-        # kernel reports (a read would): the app's capture sees the exec'd parent.
-        my $rin = ''; vec($rin, fileno($s), 1) = 1; select(my $rout = $rin, undef, undef, 30);
-        my $n = nonce(readframe($s));
-        print $s framed($ARGV[1], $n);
-        print $s framed($ARGV[2], $n);
-        drain($s, $ARGV[3]);
-        """
-
-    /// The parent reads the challenge, sends the hello and reads the reply; a forked child
-    /// sends the request and records what it gets.
-    static let helloFromParentRequestFromChild = """
-        my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; $s->autoflush(1);
-        my $n = nonce(readframe($s));
-        print $s framed($ARGV[1], $n);
-        readframe($s);
-        if (fork()) { select(undef, undef, undef, 30); exit 0; }
-        print $s framed($ARGV[2], $n);
-        drain($s, $ARGV[3]);
-        """
-
-    /// N1, the reviewer's attack: write the hello and the request at once (no challenge can be
-    /// known yet), keep the socket open across `exec` in a forked child, `exec /bin/sleep` in
-    /// the parent; the child waits, then reads whatever comes back.
-    static let writeThenExecParent = """
-        $^F = 255;
-        my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; $s->autoflush(1);
-        print $s framed($ARGV[1], '');
-        print $s framed($ARGV[2], '');
-        if (fork()) { exec('/bin/sleep', '30'); }
-        select(undef, undef, undef, 0.5);
-        drain($s, $ARGV[3]);
-        """
-}
-
-/// Accepts any Apple-signed peer (`perl`, `sleep`, `nc`), through the real code-signing check.
-struct AppleSignedVerifier: IPCPeerVerifying {
-    func verify(_ token: PeerAuditToken) -> PeerRequirementResult {
-        CodeSigning.check(token, satisfiesRequirementText: "anchor apple")
     }
 }

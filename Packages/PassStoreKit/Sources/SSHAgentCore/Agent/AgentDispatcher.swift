@@ -13,6 +13,12 @@ public protocol AgentKeySource: Sendable {
     /// while the vault unlocks) and may return an empty list.
     func identities(for connection: AgentConnectionID) async -> [AgentIdentity]
 
+    /// The identities a sign request on this connection may name. Asked before every
+    /// signature, so it must not count as a listing: a client listing in a loop would
+    /// otherwise use up what the signature needs (security review of #62, M1). The approver
+    /// still decides the signature itself. Defaults to `identities(for:)`.
+    func signingIdentities(for connection: AgentConnectionID) async -> [AgentIdentity]
+
     /// The private key of `identity`, decoded for one signature. Called only after the
     /// approver returned `.allow`; the dispatcher drops the key right after signing.
     func privateKey(for identity: AgentIdentity, connection: AgentConnectionID) async throws -> SSHPrivateKey
@@ -20,6 +26,12 @@ public protocol AgentKeySource: Sendable {
 
 /// Decides whether a signature may be made. Implemented by the app (policy, prompt, user
 /// presence). Nothing is signed unless this returns `.allow` for that exact request.
+public extension AgentKeySource {
+    func signingIdentities(for connection: AgentConnectionID) async -> [AgentIdentity] {
+        await identities(for: connection)
+    }
+}
+
 public protocol AgentSignApprover: Sendable {
     func decide(_ request: SignApprovalRequest) async -> SignApprovalDecision
 }
@@ -157,9 +169,10 @@ public struct AgentDispatcher: Sendable {
     }
 
     /// Supported, de-duplicated identities in the source's order.
-    private func signableIdentities(for connection: AgentConnectionID) async -> [AgentIdentity] {
+    private func signableIdentities(for connection: AgentConnectionID, forSigning: Bool = false) async -> [AgentIdentity] {
         var seen = Set<[UInt8]>()
-        return await keys.identities(for: connection).filter { identity in
+        let identities = forSigning ? await keys.signingIdentities(for: connection) : await keys.identities(for: connection)
+        return identities.filter { identity in
             identity.publicKey.isSupportedForSigning && seen.insert(identity.publicKey.blob).inserted
         }
     }
@@ -177,7 +190,7 @@ public struct AgentDispatcher: Sendable {
         guard let key = try? SSHPublicKey(blob: request.keyBlob) else { return refuse(.unknownKey) }
         // Every signable identity, not only the capped list: a client may name a key directly
         // (`IdentitiesOnly` with a `.pub` file).
-        guard let identity = await signableIdentities(for: connection).first(where: { $0.publicKey == key }) else {
+        guard let identity = await signableIdentities(for: connection, forSigning: true).first(where: { $0.publicKey == key }) else {
             return refuse(.unknownKey)
         }
         guard let algorithm = SSHSignatureAlgorithm(keyType: key.type, flags: request.flags) else {

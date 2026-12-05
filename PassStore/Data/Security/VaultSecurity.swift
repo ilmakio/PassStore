@@ -113,10 +113,17 @@ final class AppSettingsStore {
         }
     }
 
-    /// Labs: serve the `passstore` command-line tool on `cli.sock`. Off by default; with it off
-    /// the socket does not exist. Not part of a backup: it opens a door on this Mac only.
+    /// Labs: serve the `passstore` command-line tool (through PassStore Agent). Off by default;
+    /// with it off nothing listens. Not part of a backup: it opens a door on this Mac only.
     var terminalAccessEnabled: Bool {
         didSet { defaults.set(terminalAccessEnabled, forKey: Keys.terminalAccessEnabled) }
+    }
+
+    /// Labs: the SSH agent (`~/.passstore/agent.sock`, served by PassStore Agent and answered
+    /// here). Off by default; with it off the socket does not exist. Which keys it offers is a
+    /// separate, per-key choice (`SSHAgentKeySettings`). Not part of a backup.
+    var sshAgentEnabled: Bool {
+        didSet { defaults.set(sshAgentEnabled, forKey: Keys.sshAgentEnabled) }
     }
 
     /// Labs, for development until vault format 2 is complete (design §11, PR 9 turns it on):
@@ -127,10 +134,20 @@ final class AppSettingsStore {
     var writesVaultFormatV2: Bool { defaults.bool(forKey: Self.vaultFormatV2Key) }
     nonisolated static let vaultFormatV2Key = "labs.vaultFormatV2"
 
-    /// Terminal access approvals may fall back to the Mac's login password when Touch ID or an
-    /// Apple Watch cannot be used (a desktop Mac without a Touch ID keyboard, a closed lid).
-    var terminalAccessAllowsPasswordFallback: Bool {
-        didSet { defaults.set(terminalAccessAllowsPasswordFallback, forKey: Keys.terminalAccessAllowsPasswordFallback) }
+    /// Runs at the end of `resetToDefaults` (Erase Vault): what the owner confirmed for
+    /// terminal access and the SSH agent lives in the keychain, not here, and goes too.
+    @ObservationIgnored var onResetToDefaults: (() -> Void)?
+
+    /// Terminal settings earlier builds kept in defaults, read once and removed: the password
+    /// fallback (now `TerminalAccessConsent.allowsPasswordFallback`) and the per-key SSH
+    /// choices (`sshAgent.keys`, now in the consent too, and never carried over: any program
+    /// could have written them). Returns the old password fallback, if one was set.
+    @discardableResult
+    func takeLegacyTerminalSettings() -> Bool? {
+        let fallback = defaults.object(forKey: LegacyKeys.terminalAccessAllowsPasswordFallback) as? Bool
+        defaults.removeObject(forKey: LegacyKeys.terminalAccessAllowsPasswordFallback)
+        defaults.removeObject(forKey: LegacyKeys.sshAgentKeys)
+        return fallback
     }
 
     /// The chord PassStore ships with.
@@ -216,6 +233,11 @@ final class AppSettingsStore {
         didSet { defaults.set(backupReminderThresholdDays, forKey: Keys.backupReminderThresholdDays) }
     }
 
+    nonisolated enum LegacyKeys {
+        static let terminalAccessAllowsPasswordFallback = "settings.terminalAccess.allowsPasswordFallback"
+        static let sshAgentKeys = "sshAgent.keys"
+    }
+
     private enum Keys {
         static let autoLockInterval = "settings.autoLockInterval"
         static let clipboardClearInterval = "settings.clipboardClearInterval"
@@ -244,7 +266,7 @@ final class AppSettingsStore {
         static let lastListDestination = "settings.list.lastDestination"
         static let lastSelectedItemID = "settings.list.lastSelectedItemID"
         static let terminalAccessEnabled = "labs.terminalAccess"
-        static let terminalAccessAllowsPasswordFallback = "settings.terminalAccess.allowsPasswordFallback"
+        static let sshAgentEnabled = "labs.sshAgent"
         static let lastBackupExportedAt = "settings.backup.lastExportedAt"
         static let backupRemindersEnabled = "settings.backup.remindersEnabled"
         static let backupReminderThresholdDays = "settings.backup.reminderThresholdDays"
@@ -277,7 +299,7 @@ final class AppSettingsStore {
             lastListDestination,
             lastSelectedItemID,
             terminalAccessEnabled,
-            terminalAccessAllowsPasswordFallback,
+            sshAgentEnabled,
             lastBackupExportedAt,
             backupRemindersEnabled,
             backupReminderThresholdDays
@@ -337,7 +359,7 @@ final class AppSettingsStore {
         self.lastSelectedItemID = defaults.string(forKey: Keys.lastSelectedItemID)
             .flatMap(UUID.init(uuidString:))
         self.terminalAccessEnabled = defaults.bool(forKey: Keys.terminalAccessEnabled)
-        self.terminalAccessAllowsPasswordFallback = defaults.object(forKey: Keys.terminalAccessAllowsPasswordFallback) as? Bool ?? true
+        self.sshAgentEnabled = defaults.bool(forKey: Keys.sshAgentEnabled)
         self.lastBackupExportedAt = defaults.object(forKey: Keys.lastBackupExportedAt) as? Date
         self.backupRemindersEnabled = defaults.object(forKey: Keys.backupRemindersEnabled) as? Bool ?? true
         self.backupReminderThresholdDays = Self.sanitizedBackupReminderDays(
@@ -554,7 +576,7 @@ final class AppSettingsStore {
         lastListDestinationToken = nil
         lastSelectedItemID = nil
         terminalAccessEnabled = false
-        terminalAccessAllowsPasswordFallback = true
+        sshAgentEnabled = false
         lastBackupExportedAt = nil
         backupRemindersEnabled = true
         backupReminderThresholdDays = Self.defaultBackupReminderDays
@@ -562,6 +584,8 @@ final class AppSettingsStore {
         for key in Keys.all {
             defaults.removeObject(forKey: key)
         }
+        takeLegacyTerminalSettings()
+        onResetToDefaults?()
     }
 }
 

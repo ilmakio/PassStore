@@ -12,6 +12,12 @@ final class PassStoreAppDelegate: NSObject, NSApplicationDelegate {
     /// clipboard before the process goes away.
     static var terminationHandler: (() -> Void)?
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Before AppKit handles the opening Apple event, which may mark this launch as PassStore
+        // Agent's background request (no main window).
+        BackgroundLaunch.shared.observeOpenEvent()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
 #if !PASSSTORE_APP_STORE
         let process = ProcessInfo.processInfo

@@ -12,15 +12,17 @@ nonisolated enum XPCTerminalRefusal: Hashable, Sendable {
     /// The `hello` carried no audit token, or one that does not name the sender XPC reported
     /// for that message, or a process that no longer runs that image.
     case tokenNotAccepted
-    /// A later message came from another pid or user than the token accepted at `hello`.
+    /// A later message came from another pid or user than the token accepted at `hello`. Once
+    /// the requester was described, this is also reported to the handler
+    /// (`IPCRequestHandling.peerBindingBroken`), which logs it and counts it as a denial.
     case requesterChanged
     /// `maximumConnections` descriptions were still running, some of them for connections
     /// that had already ended (a requester can hang up right after its `hello`).
     case tooManyBeingDescribed
 }
 
-/// Serves the `passstore` tool over XPC (protocol 3) to the same `IPCRequestHandling` as the
-/// socket server, minus its challenge and peer binding, which XPC makes unnecessary.
+/// Serves the `passstore` tool over XPC (protocol 3) to an `IPCRequestHandling`
+/// (`VaultAccessService`).
 ///
 /// - **Who may connect.** An anonymous `XPCMessageListener` holds every peer to
 ///   `Configuration.peerRequirement` on every message and to the app's user. Connections it
@@ -72,6 +74,9 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
         /// Scan upload bytes (as `ScanLimits` accounts them) held at once, all connections
         /// together.
         var maximumScanBytesInFlight = 64 * 1024 * 1024
+        /// Rewrites the sender XPC reported for each message. Tests only: one test process
+        /// cannot send from another pid over the same connection.
+        var senderRewriteForTesting: (@Sendable (MessageSender) -> MessageSender)?
     }
 
     let configuration: Configuration
@@ -196,7 +201,8 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
 
     private func receive(_ event: XPCMessageListener.Event) {
         switch event {
-        case let .message(peer, payload, sender):
+        case let .message(peer, payload, reportedSender, _):
+            let sender = configuration.senderRewriteForTesting?(reportedSender) ?? reportedSender
             let key = ObjectIdentifier(peer)
             if let connection = connections[key] {
                 receive(payload, from: sender, on: connection)
@@ -231,7 +237,7 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
             return fail(connection, ErrorResponse(code: .malformedRequest, message: "Expected a hello message."))
         }
         let reply: ServerHello
-        switch Handshake.respond(to: hello, app: configuration.app, supported: ProtocolVersion.xpcSupported) {
+        switch Handshake.respond(to: hello, app: configuration.app) {
         case let .reject(rejection, error):
             send(.hello(rejection), on: connection)
             return fail(connection, error)
@@ -276,7 +282,7 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
         guard connection.phase == .describing else { return }
         // Hold the requester to its session's and its app's share of the connections (a new
         // pty is a new session, not a new app) before it is answered. The requester is
-        // authenticated here, so this refusal is reported like the socket server's.
+        // authenticated here, so this refusal is reported to the handler.
         // Only a full session of its own counts against the requester: the app's share can be
         // taken by other sessions (finding S2).
         let session = OriginClassifier.classify(peer).sessionAnchor
@@ -312,6 +318,8 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
         guard connection.phase != .closed else { return }
         if let token = connection.token, !SelfReportedToken.isSameRequester(sender, as: token, expectedUID: configuration.expectedUID) {
             count(.requesterChanged)
+            // Reported with the connection's end: before `connectionFinished`, in the same task.
+            if connection.peer != nil { connection.bindingBroken = true }
             return end(connection)
         }
         switch connection.phase {
@@ -349,6 +357,7 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
         case let .scanBegin(begin):
             guard let handler, let context = makeContext(for: connection) else { return end(connection) }
             connection.phase = .preflighting
+            connection.verb = Self.verb(for: .scan(begin, []))
             connection.isHandlerBusy = true
             connection.upload = Upload(begin: begin)
             Task { @MainActor [weak self, weak handler] in
@@ -423,6 +432,7 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
         guard let handler, let context = makeContext(for: connection) else { return end(connection) }
         connection.timerGeneration &+= 1
         connection.phase = .handling
+        connection.verb = Self.verb(for: request)
         connection.isHandlerBusy = true
         Task { @MainActor [weak self, handler] in
             let response = await handler.handle(request, context: context)
@@ -455,7 +465,7 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
             isConnected: { [connection] in connection.isOpen },
             // XPC delivers an answer only to the process holding the connection; this also
             // catches a requester that exited or `exec`'d before XPC reported the hang-up.
-            // Never `.broken`: there is no impostor to count here.
+            // A message from another process is caught as it arrives (`requesterChanged`).
             checkPeerBinding: { [connection] in
                 guard connection.isOpen, isLive(token) else { return .peerGone }
                 return .intact
@@ -483,9 +493,17 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
 
     // MARK: Ending
 
+    /// The encoded payload can hold a value: it is zeroed once XPC has copied it. Best effort:
+    /// the copy inside the XPC message is freed by XPC, not zeroed.
     @discardableResult
     private func send(_ message: ServerMessage, on connection: Connection) -> Bool {
-        guard connection.phase != .closed, let bytes = try? MessageCodec.encode(message) else { return false }
+        guard connection.phase != .closed, var bytes = try? MessageCodec.encode(message) else { return false }
+        defer {
+            bytes.withUnsafeMutableBytes { buffer in
+                guard let base = buffer.baseAddress else { return }
+                memset_s(base, buffer.count, 0, buffer.count)
+            }
+        }
         do {
             try connection.xpcPeer.send(bytes)
             return true
@@ -529,7 +547,12 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
         if connection.isHandlerBusy {
             guard wasHandling, connection.handlerKnows else { return }
             let id = connection.id
-            Task { @MainActor [weak handler] in handler?.cancel(id) }
+            if let report = takeBindingReport(connection) {
+                // `peerBindingBroken` cancels the pending request itself.
+                Task { @MainActor [weak handler] in report(handler) }
+            } else {
+                Task { @MainActor [weak handler] in handler?.cancel(id) }
+            }
         } else {
             notifyFinished(connection)
         }
@@ -537,9 +560,34 @@ nonisolated final class XPCTerminalServer: @unchecked Sendable {
 
     private func notifyFinished(_ connection: Connection) {
         guard connection.handlerKnows else { return }
+        let report = takeBindingReport(connection)
         connection.handlerKnows = false
         let id = connection.id
-        Task { @MainActor [weak handler] in handler?.connectionFinished(id) }
+        Task { @MainActor [weak handler] in
+            report?(handler)
+            handler?.connectionFinished(id)
+        }
+    }
+
+    /// The `peerBindingBroken` call for a connection ended by `requesterChanged`, once.
+    /// The process now on the connection is known by pid only, so it is not described.
+    private func takeBindingReport(_ connection: Connection) -> (@MainActor ((any IPCRequestHandling)?) -> Void)? {
+        guard connection.bindingBroken, connection.handlerKnows else { return nil }
+        connection.bindingBroken = false
+        let id = connection.id, inspected = connection.peer, verb = connection.verb
+        return { handler in handler?.peerBindingBroken(id, inspected: inspected, current: nil, verb: verb) }
+    }
+
+    /// What a request asks, as the access log names it.
+    private static func verb(for request: IPCRequest) -> AccessVerb {
+        switch request {
+        case .status: .status
+        case .list: .list
+        case .get: .get
+        case .copy: .copy
+        case .run: .run
+        case let .scan(begin, _): begin.mode == .staged ? .scanStaged : .scanPaths
+        }
     }
 
     private func count(_ refusal: XPCTerminalRefusal) {
@@ -600,7 +648,8 @@ extension XPCTerminalServer {
     /// One admitted connection. Touched only on the server's queue, except `isOpen`.
     nonisolated final class Connection: @unchecked Sendable {
         let xpcPeer: XPCPeer
-        /// Apart from the socket server's ids, so the two can never name the same connection.
+        /// Bit 63 set, apart from the SSH relay's tickets (bit 62), so the two can never name the
+        /// same connection.
         let id: IPCConnectionID
         var phase: Phase = .awaitingHello {
             didSet { if phase == .closed { open.withLock { $0 = false } } }
@@ -616,6 +665,10 @@ extension XPCTerminalServer {
         var isHandlerBusy = false
         /// The handler was given a context for this connection and expects `connectionFinished`.
         var handlerKnows = false
+        /// What the request asks, once it has arrived.
+        var verb: AccessVerb?
+        /// Ended by `requesterChanged` after the requester was described; not yet reported.
+        var bindingBroken = false
         private let open = Mutex(true)
 
         init(peer: XPCPeer, number: UInt64) {

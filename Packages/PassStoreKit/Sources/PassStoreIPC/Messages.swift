@@ -218,29 +218,23 @@ public struct ClientHello: Codable, Hashable, Sendable {
     public var proto: Int
     public var cliVersion: String
     public var cliBuild: String
-    /// Fresh random bytes the app must echo in its `hello` (`ServerHello.nonce`). Optional and
-    /// additive: an app that does not know the field ignores it. A reply that does not echo it
-    /// was not written in answer to this connection's `hello` (for example, written in advance
-    /// by a listener that then `exec`'d a signed program), and the tool refuses it.
-    public var nonce: Data?
     /// Protocol 3 (XPC): the tool's own audit token (`PeerAuditToken.data`, 32 bytes), read
     /// with `task_info(TASK_AUDIT_TOKEN)`. XPC does not hand the app the sender's token (that
     /// getter is SPI), so the tool reports it; the app accepts it only if its pid is the one XPC
     /// reports for this message and its euid is the app's user. Required in protocol 3.
     public var auditToken: Data?
 
-    public init(proto: Int = ProtocolVersion.current, cliVersion: String, cliBuild: String, nonce: Data? = nil, auditToken: Data? = nil) {
+    public init(proto: Int = ProtocolVersion.current, cliVersion: String, cliBuild: String, auditToken: Data? = nil) {
         self.proto = proto
         self.cliVersion = cliVersion
         self.cliBuild = cliBuild
-        self.nonce = nonce
         self.auditToken = auditToken
     }
 
     /// A protocol 3 `hello` carrying this process's own audit token. It holds nothing secret:
     /// the tool sends it before the app has proven itself.
     public static func xpc(cliVersion: String, cliBuild: String) throws(PeerTokenError) -> ClientHello {
-        ClientHello(proto: ProtocolVersion.xpcCurrent, cliVersion: cliVersion, cliBuild: cliBuild, auditToken: try PeerAuditToken.current().data)
+        ClientHello(proto: ProtocolVersion.current, cliVersion: cliVersion, cliBuild: cliBuild, auditToken: try PeerAuditToken.current().data)
     }
 }
 
@@ -329,9 +323,13 @@ public struct RunRequest: Codable, Hashable, Sendable {
 }
 
 /// The identity of the program file `run` will exec: which file (device, inode), and which
-/// contents as far as the file system and the code signature can tell (size, modification
-/// time, cdhash). An approval window binds to it, so a program edited or replaced on disk is
-/// asked about again.
+/// contents as far as the file system and the code signature can tell (size, modification and
+/// change times, mode, owner, flags, cdhash). An approval window binds to it, so a program
+/// edited or replaced on disk is asked about again.
+///
+/// The fields added by the security review of #62 (M3) are optional so that a request from an
+/// older tool still decodes; such a request is never covered by a window
+/// (`canBeCoveredByWindow`).
 public struct ExecutableIdentity: Codable, Hashable, Sendable {
     /// `st_dev`.
     public var device: UInt64
@@ -342,20 +340,64 @@ public struct ExecutableIdentity: Codable, Hashable, Sendable {
     /// `st_mtimespec`.
     public var modifiedSeconds: Int64
     public var modifiedNanoseconds: Int64
-    /// The code directory hash of a signed Mach-O (`kSecCodeInfoUnique`); absent otherwise.
+    /// `st_ctimespec`: unlike the modification time, user space cannot set it back.
+    public var changedSeconds: Int64?
+    public var changedNanoseconds: Int64?
+    /// `st_mode`, `st_uid`, `st_flags`.
+    public var mode: UInt32?
+    public var owner: UInt32?
+    public var flags: UInt32?
+    /// The code directory hash of a Mach-O whose signature validates (`kSecCodeInfoUnique`
+    /// after `SecStaticCodeCheckValidity`); absent for an unsigned or invalid file.
     public var cdhash: Data?
     /// The file starts with `#!`: it is a script, run by an interpreter whose code (and the
     /// code it loads) the identity above does not cover.
     public var isScript: Bool
+    /// The person running the tool can write the file or a folder on its path, so could change
+    /// it between the tool's last check and `execve`. `nil`: not reported (an older tool).
+    public var writableByUser: Bool?
 
-    public init(device: UInt64, inode: UInt64, size: Int64, modifiedSeconds: Int64, modifiedNanoseconds: Int64, cdhash: Data? = nil, isScript: Bool) {
+    public init(
+        device: UInt64,
+        inode: UInt64,
+        size: Int64,
+        modifiedSeconds: Int64,
+        modifiedNanoseconds: Int64,
+        changedSeconds: Int64? = nil,
+        changedNanoseconds: Int64? = nil,
+        mode: UInt32? = nil,
+        owner: UInt32? = nil,
+        flags: UInt32? = nil,
+        cdhash: Data? = nil,
+        isScript: Bool,
+        writableByUser: Bool? = nil
+    ) {
         self.device = device
         self.inode = inode
         self.size = size
         self.modifiedSeconds = modifiedSeconds
         self.modifiedNanoseconds = modifiedNanoseconds
+        self.changedSeconds = changedSeconds
+        self.changedNanoseconds = changedNanoseconds
+        self.mode = mode
+        self.owner = owner
+        self.flags = flags
         self.cdhash = cdhash
         self.isScript = isScript
+        self.writableByUser = writableByUser
+    }
+
+    /// Whether an approval window may bind to this file (security review of #62, M3). The tool
+    /// checks the file just before `execve`, but someone who can write the file or a folder on
+    /// its path can still swap it after that check (and can stop the tool there for as long as
+    /// they like). So a window needs either a validly signed Mach-O, whose cdhash then has to
+    /// match on every request, or a file this user cannot change at all, such as a system
+    /// tool. Scripts never qualify. Homebrew's own binaries are signed (at least ad hoc, which
+    /// Apple silicon requires), so they keep their windows although their folders are
+    /// writable.
+    public var canBeCoveredByWindow: Bool {
+        guard !isScript, changedSeconds != nil else { return false }
+        return cdhash != nil || writableByUser == false
     }
 }
 
@@ -406,54 +448,6 @@ public enum ClientMessage: Hashable, Sendable {
 
 // MARK: - App → client
 
-/// Protocol 2: the first frame on every connection, sent by the app before it reads anything.
-///
-/// ## Why the app speaks first
-///
-/// The app identifies the tool by the peer's audit token (`PeerBinding`). The kernel reports
-/// whichever process used the socket last, in the image it runs now, and credits bytes written
-/// before an `exec` to the new image. If the tool spoke first, an impostor could connect, write
-/// the hello and the request, then `exec` a genuinely signed program (keeping the descriptor
-/// open in a forked child) before the app looked: the app would see the signed program, and
-/// the child would read the answer.
-///
-/// With a challenge, nothing useful can be written before the app has looked: every frame must
-/// carry a nonce that does not exist until the app has captured the peer's token, and a
-/// connection with bytes already waiting at that moment is refused. Learning the nonce means
-/// reading it from the socket, which makes the reader the process the kernel reports; that
-/// reader must then be the very image the app captured, or the re-verification after `hello`
-/// fails.
-///
-/// What remains: a process that shares the descriptor and waits in `select()` does not change
-/// what the kernel reports (waiting in `poll` or `kqueue` does), and can read an answer once
-/// it arrives. Only the tool's own descriptor hygiene prevents that.
-public struct ServerChallenge: Codable, Hashable, Sendable {
-    /// Random bytes from the system's CSPRNG, base64 on the wire.
-    public var nonce: Data
-
-    public init(nonce: Data) {
-        self.nonce = nonce
-    }
-
-    /// Bytes in a fresh nonce: 256 bits.
-    public static let nonceLength = 32
-
-    /// A fresh challenge, or nil if the system could not provide random bytes.
-    public static func random() -> ServerChallenge? {
-        var bytes = [UInt8](repeating: 0, count: nonceLength)
-        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { return nil }
-        return ServerChallenge(nonce: Data(bytes))
-    }
-
-    /// Compares in time independent of where the bytes differ.
-    public func matches(_ echoed: Data?) -> Bool {
-        guard let echoed, echoed.count == nonce.count else { return false }
-        var difference: UInt8 = 0
-        for (a, b) in zip(nonce, echoed) { difference |= a ^ b }
-        return difference == 0
-    }
-}
-
 /// The app's answer to `ClientHello`. Frozen like `ClientHello`.
 public struct ServerHello: Codable, Hashable, Sendable {
     /// The version the rest of the connection uses: the tool's own when it is in range,
@@ -463,19 +457,16 @@ public struct ServerHello: Codable, Hashable, Sendable {
     public var appBuild: String
     public var minProto: Int
     public var maxProto: Int
-    /// Optional features this app serves within the negotiated version. Empty in version 1.
+    /// Optional features this app serves within the negotiated version. None so far.
     public var capabilities: [String]
-    /// `ClientHello.nonce`, echoed. Absent when the tool sent none.
-    public var nonce: Data?
 
-    public init(proto: Int, appVersion: String, appBuild: String, minProto: Int, maxProto: Int, capabilities: [String] = [], nonce: Data? = nil) {
+    public init(proto: Int, appVersion: String, appBuild: String, minProto: Int, maxProto: Int, capabilities: [String] = []) {
         self.proto = proto
         self.appVersion = appVersion
         self.appBuild = appBuild
         self.minProto = minProto
         self.maxProto = maxProto
         self.capabilities = capabilities
-        self.nonce = nonce
     }
 
     public init(from decoder: Decoder) throws {
@@ -486,7 +477,6 @@ public struct ServerHello: Codable, Hashable, Sendable {
         minProto = try container.decode(Int.self, forKey: .minProto)
         maxProto = try container.decode(Int.self, forKey: .maxProto)
         capabilities = try container.decodeIfPresent([String].self, forKey: .capabilities) ?? []
-        nonce = try container.decodeIfPresent(Data.self, forKey: .nonce)
     }
 }
 
@@ -598,8 +588,6 @@ public struct ErrorResponse: Codable, Hashable, Sendable {
 
 /// Every message the app sends to the tool.
 public enum ServerMessage: Hashable, Sendable {
-    /// Protocol 2: always the first frame (see `ServerChallenge`).
-    case challenge(ServerChallenge)
     case hello(ServerHello)
     case event(Event)
     case status(StatusResult)

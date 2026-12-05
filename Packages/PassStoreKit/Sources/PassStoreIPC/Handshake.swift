@@ -2,33 +2,19 @@ import Foundation
 
 /// Protocol versions between the tool and the app.
 ///
-/// - 1: `cli.sock`; the tool spoke first (`hello`, then the request).
-/// - 2: `cli.sock`; the app speaks first. Right after `accept` it sends `challenge` (a fresh
-///   random nonce); the tool must not write before it has read it, and its `hello` and every
-///   message after carry that nonce in a top-level `challenge` field. See `ServerChallenge`.
-/// - 3: XPC. Each payload is the same JSON, carried in an `XPCEnvelope`; XPC checks the
-///   sender's code requirement on every message, so there is no challenge and no hello nonce.
-///   The tool speaks first, but only its `hello` (versions and its own audit token,
-///   `ClientHello.auditToken`) until the app's `hello` has arrived, which proves the app
-///   (`XPCMessageClient`'s send order). The app accepts the self-reported token only if it
-///   names the process XPC reports for that very message (pid) and runs as the app's user.
+/// - 1 and 2: a UNIX socket in the app's container, retired. No build serves them, and a tool
+///   that speaks one is told it is out of date.
+/// - 3: XPC. Each payload is JSON (`MessageCodec`), carried in an `XPCEnvelope`; XPC checks the
+///   sender's code requirement on every message. The tool speaks first, but only its `hello`
+///   (versions and its own audit token, `ClientHello.auditToken`) until the app's `hello` has
+///   arrived, which proves the app (`XPCMessageClient`'s send order). The app accepts the
+///   self-reported token only if it names the process XPC reports for that very message (pid)
+///   and runs as the app's user.
 public enum ProtocolVersion {
-    /// The version this build of the tool speaks on `cli.sock`.
-    public static let current = 2
-    /// The versions this build of the app serves on `cli.sock`.
-    public static let supported: ClosedRange<Int> = 2...2
-    /// The version this build of the tool speaks over XPC.
-    public static let xpcCurrent = 3
-    /// The versions this build of the app serves over XPC.
-    public static let xpcSupported: ClosedRange<Int> = 3...3
-}
-
-/// Optional features the app advertises in its `hello` (`ServerHello.capabilities`).
-public enum ServerCapability {
-    /// The app echoes `ClientHello.nonce` in `ServerHello.nonce`, so the tool can tell that the
-    /// reply was written in answer to its own `hello` (not prepared in advance by a listener
-    /// that then `exec`'d a signed program). The tool may require it.
-    public static let helloNonce = "helloNonce"
+    /// The version this build of the tool speaks.
+    public static let current = 3
+    /// The versions this build of the app serves.
+    public static let supported: ClosedRange<Int> = 3...3
 }
 
 /// A build's version strings, as shown to the user.
@@ -119,8 +105,7 @@ public enum Handshake {
             appBuild: app.build,
             minProto: supported.lowerBound,
             maxProto: supported.upperBound,
-            capabilities: accepted ? capabilities.sorted() : [],
-            nonce: hello.nonce
+            capabilities: accepted ? capabilities.sorted() : []
         )
         guard !accepted else { return .accept(reply) }
         let mismatch: VersionMismatch = hello.proto > supported.upperBound

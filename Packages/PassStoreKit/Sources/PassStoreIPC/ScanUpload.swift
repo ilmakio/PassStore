@@ -2,7 +2,7 @@ import Foundation
 
 /// Bounds on what `scan` sends.
 public enum ScanLimits {
-    /// Decoded bytes per `scanChunk`. Base64 grows it by a third, which leaves a 1 MiB frame
+    /// Decoded bytes per `scanChunk`. Base64 grows it by a third, which leaves a 1 MiB message
     /// ample room for the path and the JSON around it.
     public static let maximumChunkLength = 512 * 1024
     /// Blobs larger than this are skipped by the tool and refused by the app, as in the app's

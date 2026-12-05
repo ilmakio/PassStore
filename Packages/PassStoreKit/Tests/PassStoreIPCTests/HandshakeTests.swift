@@ -124,7 +124,7 @@ struct HandshakeTests {
             Issue.record("this build must accept its own tool")
             return
         }
-        #expect(Handshake.evaluate(reply, for: clientHello) == .compatible(proto: 2, capabilities: [], warning: nil))
+        #expect(Handshake.evaluate(reply, for: clientHello) == .compatible(proto: ProtocolVersion.current, capabilities: [], warning: nil))
     }
 }
 
@@ -167,9 +167,10 @@ struct SelfReportedTokenTests {
         #expect(PeerAuditToken(data: own.data) == own)
         #expect(PeerAuditToken(data: Data(count: 33)) == nil)
         let hello = try ClientHello.xpc(cliVersion: "2.0", cliBuild: "1")
-        #expect(hello.proto == ProtocolVersion.xpcCurrent)
+        #expect(hello.proto == ProtocolVersion.current)
         #expect(hello.auditToken == own.data)
-        #expect(ProtocolVersion.xpcSupported.contains(hello.proto))
-        #expect(!ProtocolVersion.supported.contains(hello.proto))
+        #expect(ProtocolVersion.supported.contains(hello.proto))
+        // The retired socket protocols are not served.
+        #expect(!ProtocolVersion.supported.contains(2))
     }
 }

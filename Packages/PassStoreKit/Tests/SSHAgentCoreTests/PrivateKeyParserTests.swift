@@ -118,6 +118,34 @@ struct PrivateKeyParserTests {
         #expect(throws: Never.self) { try OpenSSHPrivateKeyParser.parse(armored: crlf) }
     }
 
+    /// Listing keys reads only the header: the public key and whether the key is encrypted.
+    /// The private section is not decoded, so a broken one does not stop the header.
+    @Test func theHeaderIsReadWithoutThePrivateSection() throws {
+        let plain = try parts("ed25519")
+        let expected = try TestKeys.key("ed25519").publicKey()
+        let header = try OpenSSHPrivateKeyParser.header(armored: plain.armored)
+        #expect(header.publicKey == expected)
+        #expect(!header.isEncrypted)
+
+        var broken = plain
+        broken.check2 &+= 1
+        expectRejection(.checkIntegerMismatch, broken.binary)
+        #expect(try OpenSSHPrivateKeyParser.header(binary: broken.binary).publicKey == expected)
+
+        let generated = try TestKeys.key("ed25519-encrypted")
+        let encrypted = try OpenSSHPrivateKeyParser.header(armored: try generated.privateKeyText())
+        #expect(encrypted.isEncrypted)
+        #expect(encrypted.publicKey == (try generated.publicKey()))
+
+        // The header rules are `parse`'s.
+        var mixed = plain
+        mixed.kdf = "bcrypt"
+        #expect(throws: SSHKeyImportError.inconsistentEncryptionHeader) { try OpenSSHPrivateKeyParser.header(binary: mixed.binary) }
+        var two = plain
+        two.count = 2
+        #expect(throws: SSHKeyImportError.unsupportedKeyCount(2)) { try OpenSSHPrivateKeyParser.header(binary: two.binary) }
+    }
+
     /// Encrypted keys stop at the typed seam: cipher, KDF and its parameters, the public key.
     @Test func encryptedKeyGivesTheTypedSeam() throws {
         let generated = try TestKeys.key("ed25519-encrypted")

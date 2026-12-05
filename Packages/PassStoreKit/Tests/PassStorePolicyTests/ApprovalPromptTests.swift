@@ -14,7 +14,7 @@ struct ApprovalPromptTests {
     @Test func run() throws {
         let variables = (1...12).map { RunVariable(name: "VAR_\($0)", source: ItemFieldReference(itemID: itemA), origin: .envItem) }
         let value = try prompt(Requests.run(variables: variables))
-        #expect(value.headline == "Allow npm start (/opt/homebrew/bin/npm) to receive 12 variables from api · Prod?")
+        #expect(value.headline == "Allow api-server start (/opt/homebrew/bin/api-server) to receive 12 variables from api · Prod?")
         #expect(value.requester.requesterLine == "passstore ← zsh ← login ← Terminal · ttys3 · ~/code/api")
         #expect(value.requester.identityLine == "Signed by developer team ABCDE12345 as app.makio.PassStore.cli.")
         #expect(value.notes == [.environmentReadableBySameUser])
@@ -25,14 +25,14 @@ struct ApprovalPromptTests {
     }
 
     @Test func argumentsAreQuotedAndCleaned() throws {
-        let value = try prompt(Requests.run(arguments: ["npm", "run", "a b", "it's", "x\u{202E}gnp.exe", ""], variables: [
+        let value = try prompt(Requests.run(arguments: ["api-server", "run", "a b", "it's", "x\u{202E}gnp.exe", ""], variables: [
             RunVariable(name: "A", source: ItemFieldReference(itemID: itemA), origin: .envItem),
         ]))
-        #expect(value.headline == "Allow npm run 'a b' 'it'\\''s' 'x\u{FFFD}gnp.exe' '' (/opt/homebrew/bin/npm) to receive 1 variable from api · Prod?")
+        #expect(value.headline == "Allow api-server run 'a b' 'it'\\''s' 'x\u{FFFD}gnp.exe' '' (/opt/homebrew/bin/api-server) to receive 1 variable from api · Prod?")
     }
 
     @Test func longCommandLinesAreShortened() throws {
-        let value = try prompt(Requests.run(arguments: ["npm"] + Array(repeating: "argument", count: 100)))
+        let value = try prompt(Requests.run(arguments: ["api-server"] + Array(repeating: "argument", count: 100)))
         let command = value.headline.dropFirst("Allow ".count).prefix { $0 != "(" }
         #expect(command.count <= 161)
         #expect(command.hasSuffix("… "))
