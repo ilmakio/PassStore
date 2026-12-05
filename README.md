@@ -112,9 +112,54 @@ your Key Pair and Server / SSH items. Private keys never leave PassStore.
    export SSH_AUTH_SOCK="$HOME/.passstore/agent.sock"
    ```
 
+4. Check it: `ssh-add -l` lists the keys PassStore offers. Add each public key (the item's
+   **Copy Public Key**) to the server or to GitHub, then try `ssh -T git@github.com`.
+
 PassStore never edits your SSH configuration. The agent works while PassStore is closed: the
 first request opens it in the background. Forwarded connections (`ssh -A`) are refused, and
-adding keys with `ssh-add` is not supported: keys are managed in PassStore.
+adding keys with `ssh-add` is not supported: keys are managed in PassStore. If you stop using
+the agent, remove the `IdentityAgent` lines so `ssh` goes back to your key files.
+
+## Moving `.env` files into PassStore
+
+1. Import them in the app: **File › New Workspace from Folder…** creates a workspace for a
+   project and imports the `.env` files it finds, linked to their files. For an existing
+   workspace use **Find .env Files…** in the sidebar, and for one file **File › Import .env
+   File…** (⇧⌘O).
+2. Check the import: `passstore list --workspace <name> --env <env>` shows the same keys, and
+   `passstore scan .env` finds its values in the vault.
+3. Start the project with `passstore run --workspace <name> --env <env> -- <command>` instead of
+   letting it read the file.
+
+Importing never deletes the original file. Keep it as a backup, or rename it (for example to
+`.env.backup`, ignored by git) so the project stops loading it.
+
+## Using PassStore with AI coding agents
+
+Coding agents such as Claude Code or Codex can use the same command, and every request still
+waits for your approval on the Mac. Rules worth putting in a project's agent instructions:
+
+- Start commands that need secrets with `passstore run`; never write values to files, logs or
+  the chat.
+- Never use `get --reveal` or `copy`: the value must not appear in the agent's output.
+- Use `passstore list` to see titles and field names, and `passstore scan --staged` before a
+  commit.
+- `ssh` and `git` already go through the SSH agent once `~/.ssh/config` points at it.
+
+The `passstore` command is read-only: an agent cannot add or change items. Agents that run
+commands in their own sandbox cannot reach PassStore (it talks over XPC and a Unix socket), so
+those commands have to run outside that sandbox.
+
+## Troubleshooting terminal access and SSH
+
+| What you see | What to do |
+| --- | --- |
+| Settings › Terminal says *Needs your approval* or *Could not register PassStore Agent* | Allow PassStore in System Settings › General › Login Items & Extensions, and keep the app in Applications. |
+| A `passstore` command just waits | It is waiting for your approval on the Mac. |
+| *PassStore is locked: unlock it to continue…* | Unlock PassStore; the command goes on by itself. |
+| *PassStore is not running.* | Turn on Terminal access in Settings › Terminal, then open PassStore once. |
+| `ssh-add -l` says *The agent has no identities* | No key is offered yet: choose how it is offered in Settings › Terminal. |
+| `passstore: command not found` | Run the `install` command from Settings › Terminal again, or use the full path `/Applications/PassStore.app/Contents/Helpers/passstore`. |
 
 See [SECURITY.md](SECURITY.md#terminal-access-and-ssh-agent) for how both features are built and
 what they protect against.

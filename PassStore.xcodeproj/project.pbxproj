@@ -710,7 +710,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 16;
+				CURRENT_PROJECT_VERSION = 17;
 				DEVELOPMENT_TEAM = AUNK4Y4APT;
 				"DEVELOPMENT_TEAM[sdk=macosx*]" = AUNK4Y4APT;
 				ENABLE_APP_SANDBOX = YES;
@@ -739,7 +739,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.4.0;
+				MARKETING_VERSION = 2.0.0;
 				OTHER_CODE_SIGN_FLAGS = "";
 				PASSSTORE_APP_STORE = NO;
 				PASSSTORE_ENTITLEMENTS_NO = PassStore/PassStore.entitlements;
@@ -771,7 +771,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 16;
+				CURRENT_PROJECT_VERSION = 17;
 				DEVELOPMENT_TEAM = AUNK4Y4APT;
 				"DEVELOPMENT_TEAM[sdk=macosx*]" = AUNK4Y4APT;
 				ENABLE_APP_SANDBOX = YES;
@@ -800,7 +800,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.4.0;
+				MARKETING_VERSION = 2.0.0;
 				OTHER_CODE_SIGN_FLAGS = "";
 				PASSSTORE_APP_STORE = NO;
 				PASSSTORE_ENTITLEMENTS_NO = PassStore/PassStore.entitlements;
