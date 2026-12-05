@@ -54,7 +54,7 @@ struct VaultFormatGateTests {
     /// straight through a repository with no session, so no restriction.
     @discardableResult
     private func legacyKeyPairItem(in fixture: Fixture) throws -> SecretItemEntity {
-        let unrestricted = SecretItemRepository(store: fixture.container.memoryStore)
+        let unrestricted = SecretItemRepository(store: fixture.container.memoryStore) { .unrestricted }
         let item = try unrestricted.saveItem(keyPairDraft(fixture.vault, title: "Old deploy key"))
         fixture.vault.reload()
         return item
@@ -104,12 +104,18 @@ struct VaultFormatGateTests {
     @Test func theExplanationNamesTheUpgradeAndWhatPassStore1WouldLose() throws {
         let format1 = VaultCapabilities(format: .format1, access: .readWrite)
         let sharing = try #require(format1.unavailableNotice(for: .sharing))
-        #expect(sharing.title == "Upgrade the Vault to Use Sharing")
-        #expect(sharing.localizedDescription.contains("upgraded to the PassStore 2 format"))
+        // Describes the state: there is nothing to upgrade with yet.
+        #expect(sharing.title == "Sharing Needs the New Vault Format")
+        #expect(sharing.localizedDescription.hasPrefix("Sharing is available once this vault is upgraded to the PassStore 2 format."))
         #expect(sharing.localizedDescription.contains("delete your sharing key and contacts"))
+        #expect(sharing.reason == "Sharing is available once this vault is upgraded to the PassStore 2 format.")
         let keyPairs = try #require(format1.unavailableNotice(for: .keyPairs))
-        #expect(keyPairs.title == "Upgrade the Vault to Use Key Pairs")
+        #expect(keyPairs.title == "Key Pairs Need the New Vault Format")
+        #expect(keyPairs.localizedDescription.hasPrefix("Key Pairs are available once"))
         #expect(keyPairs.localizedDescription.contains("Generic Secrets"))
+        for notice in [sharing, keyPairs] {
+            #expect(!notice.title.contains("Upgrade") && !notice.localizedDescription.contains("Upgrade"))
+        }
     }
 
     @Test func theSessionReportsTheFormatOfTheOpenVault() {
@@ -187,7 +193,7 @@ struct VaultFormatGateTests {
         #expect(fixture.vault.canGenerateKeyPair)
         fixture.vault.beginKeyPairGeneration()
         #expect(fixture.vault.activeSheet == nil)
-        #expect(fixture.vault.alertTitle == "Upgrade the Vault to Use Key Pairs")
+        #expect(fixture.vault.alertTitle == "Key Pairs Need the New Vault Format")
 
         let format2 = formatV2()
         format2.vault.beginKeyPairGeneration()
@@ -223,7 +229,7 @@ struct VaultFormatGateTests {
         #expect(offered.count == fixture.vault.templates.count - 1)
         let groups = fixture.vault.unavailableTemplateGroups(for: newDraft)
         #expect(groups.map(\.notice.feature) == [.keyPairs])
-        #expect(groups.first?.notice.title == "Upgrade the Vault to Use Key Pairs")
+        #expect(groups.first?.notice.title == "Key Pairs Need the New Vault Format")
         #expect(groups.first?.templates.map(\.id) == [keyPairTemplate.id])
 
         // An item that already is a Key Pair keeps the choice.
@@ -246,7 +252,7 @@ struct VaultFormatGateTests {
         #expect(offered.count == SecretItemType.allCases.count - 1)
 
         // A saved Key Pair template, from before the gate, keeps its type.
-        let saved = try fixture.container.templateRepository.saveTemplate(
+        let saved = try TemplateRepository(store: fixture.container.memoryStore) { .unrestricted }.saveTemplate(
             TemplateDraft(id: nil, name: "Old keys", itemType: .keyPair, fieldDefinitions: [])
         )
         fixture.vault.reload()
@@ -257,12 +263,47 @@ struct VaultFormatGateTests {
         #expect(format2.vault.selectableTemplateItemTypes(for: newTemplate) == SecretItemType.allCases)
     }
 
+    @Test func aFormat1VaultRefusesANewKeyPairTemplateWhicheverWayItIsMade() throws {
+        let fixture = formatV1()
+        let repository = fixture.container.templateRepository
+
+        // New.
+        #expect(throws: VaultFeatureUnavailableError.self) {
+            try repository.saveTemplate(TemplateDraft(id: nil, name: "Mine", itemType: .keyPair, fieldDefinitions: []))
+        }
+        // A duplicate of the built-in Key Pair template, as Settings → Templates makes one. The
+        // alert gives the gate's reason, not a failed save.
+        let builtIn = try #require(fixture.vault.defaultTemplate(for: .keyPair))
+        var duplicate = fixture.vault.draftForTemplate(builtIn)
+        duplicate.id = nil
+        duplicate.name = "\(builtIn.name) Copy"
+        #expect(fixture.vault.saveTemplate(duplicate) == nil)
+        #expect(fixture.vault.alertTitle == "Key Pairs Need the New Vault Format")
+        // A type change.
+        let generic = try repository.saveTemplate(TemplateDraft(id: nil, name: "Plain", itemType: .generic, fieldDefinitions: []))
+        #expect(throws: VaultFeatureUnavailableError.self) {
+            try repository.saveTemplate(TemplateDraft(id: generic.id, name: "Plain", itemType: .keyPair, fieldDefinitions: []))
+        }
+        #expect(fixture.container.memoryStore.customTemplates.map(\.itemType) == [.generic])
+
+        // A Key Pair template from before the gate stays editable.
+        let legacy = try TemplateRepository(store: fixture.container.memoryStore) { .unrestricted }.saveTemplate(
+            TemplateDraft(id: nil, name: "Old keys", itemType: .keyPair, fieldDefinitions: [])
+        )
+        let renamed = try repository.saveTemplate(TemplateDraft(id: legacy.id, name: "Old keys, renamed", itemType: .keyPair, fieldDefinitions: []))
+        #expect(renamed.itemType == .keyPair)
+
+        // Format 2 allows all of it.
+        let format2 = formatV2()
+        _ = try format2.container.templateRepository.saveTemplate(TemplateDraft(id: nil, name: "Mine", itemType: .keyPair, fieldDefinitions: []))
+    }
+
     // MARK: - Sharing
 
     @Test func aFormat1VaultNeverCreatesASharingKey() {
         let fixture = formatV1()
         #expect(!fixture.sharing.isAvailable)
-        #expect(fixture.sharing.unavailableNotice?.title == "Upgrade the Vault to Use Sharing")
+        #expect(fixture.sharing.unavailableNotice?.title == "Sharing Needs the New Vault Format")
 
         // What Settings calls when the key sheet appears: quietly nothing, not an error.
         #expect(fixture.sharing.ensureIdentity() == nil)
@@ -270,10 +311,10 @@ struct VaultFormatGateTests {
         #expect(fixture.container.memoryStore.sharing == nil)
 
         fixture.sharing.copyMyPublicKey()
-        #expect(fixture.vault.alertTitle == "Upgrade the Vault to Use Sharing")
+        #expect(fixture.vault.alertTitle == "Sharing Needs the New Vault Format")
         fixture.vault.alertTitle = nil
         #expect(fixture.sharing.myPublicKeyFileData() == nil)
-        #expect(fixture.vault.alertTitle == "Upgrade the Vault to Use Sharing")
+        #expect(fixture.vault.alertTitle == "Sharing Needs the New Vault Format")
         #expect(fixture.container.memoryStore.sharing == nil)
     }
 
@@ -286,12 +327,12 @@ struct VaultFormatGateTests {
 
         fixture.sharing.beginShare(itemIDs: [item.id])
         #expect(fixture.vault.activeSheet == nil)
-        #expect(fixture.vault.alertTitle == "Upgrade the Vault to Use Sharing")
+        #expect(fixture.vault.alertTitle == "Sharing Needs the New Vault Format")
 
         fixture.vault.alertTitle = nil
         fixture.sharing.beginOpenSharedSecrets()
         #expect(fixture.vault.activeSheet == nil)
-        #expect(fixture.vault.alertTitle == "Upgrade the Vault to Use Sharing")
+        #expect(fixture.vault.alertTitle == "Sharing Needs the New Vault Format")
         #expect(fixture.container.memoryStore.sharing == nil)
     }
 
@@ -313,13 +354,76 @@ struct VaultFormatGateTests {
         #expect(fixture.sharing.myFingerprint == identity.publicIdentity.fingerprint.displayString)
         #expect(fixture.sharing.contacts.map(\.id) == [contact.id])
 
-        // Not used, and not changed.
+        // Not used, and nothing added or trusted.
         #expect(fixture.sharing.ensureIdentity() == nil)
         fixture.sharing.setVerified(true, contactID: contact.id)
-        fixture.sharing.removeContact(contact.id)
         #expect(!fixture.sharing.resetIdentity())
+        let newKey = try SecretSharingService().makeIdentity().publicIdentity.text
+        #expect(!fixture.sharing.replaceKey(ofContact: contact.id, with: newKey))
         #expect(fixture.container.memoryStore.sharing?.contacts.map(\.isVerified) == [false])
+        #expect(fixture.container.memoryStore.sharing?.contacts.map(\.publicKeyText) == [contact.publicKeyText])
         #expect(fixture.container.memoryStore.sharing?.identity?.publicIdentity == identity.publicIdentity)
+    }
+
+    /// Taking data away loses nothing PassStore 1.x would keep, so a format 1 vault may do it.
+    @Test func aFormat1VaultMayRemoveContactsAndTheirVerification() throws {
+        let fixture = formatV1()
+        let service = SecretSharingService()
+        let kept = SharingContact(name: "Kept Contact", publicKey: try service.makeIdentity().publicIdentity, isVerified: true)
+        let removed = SharingContact(name: "Removed Contact", publicKey: try service.makeIdentity().publicIdentity)
+        fixture.container.memoryStore.sharing = VaultSharingState(identity: try service.makeIdentity(), contacts: [kept, removed])
+        try fixture.container.memoryStore.persist()
+        fixture.vault.reload()
+        #expect(fixture.sharing.canRemoveSharingData)
+
+        fixture.sharing.setVerified(false, contactID: kept.id)
+        fixture.sharing.removeContact(removed.id)
+        #expect(fixture.vault.alertTitle == nil)
+        #expect(fixture.container.memoryStore.sharing?.contacts.map(\.id) == [kept.id])
+        #expect(fixture.container.memoryStore.sharing?.contacts.map(\.isVerified) == [false])
+        #expect(fixture.sharing.contacts.map(\.id) == [kept.id])
+    }
+
+    @Test func aReadOnlySessionRemovesNoContact() throws {
+        let container = FormatTestContainers.formatV1("Gate-ReadOnlyRemoval")
+        let service = SecretSharingService()
+        let contact = SharingContact(name: "Invented Contact", publicKey: try service.makeIdentity().publicIdentity, isVerified: true)
+        container.memoryStore.sharing = VaultSharingState(identity: try service.makeIdentity(), contacts: [contact])
+        try container.memoryStore.persist()
+        container.sessionManager.lock()
+        #expect(container.sessionManager.unlockWithPasswordSynchronously(
+            FormatTestContainers.password,
+            access: .readOnly(featureName: "a future feature", minimumAppVersion: "9.0")
+        ))
+        let fixture = fixture(container)
+        #expect(!fixture.sharing.canRemoveSharingData)
+
+        fixture.sharing.setVerified(false, contactID: contact.id)
+        fixture.sharing.removeContact(contact.id)
+        #expect(fixture.container.memoryStore.sharing?.contacts.map(\.isVerified) == [true])
+        #expect(fixture.vault.alertMessage?.contains("update PassStore to make changes") == true)
+    }
+
+    @Test func resettingTheSharingKeyOnAFormat1VaultExplainsBeforeMakingKeys() throws {
+        let fixture = formatV1()
+        let (identity, _) = try legacySharingState(in: fixture)
+        #expect(!fixture.sharing.resetIdentity())
+        // The gate's reason, not a failed save of keys made for nothing.
+        #expect(fixture.vault.alertTitle == "Sharing Needs the New Vault Format")
+        #expect(fixture.container.memoryStore.sharing?.identity?.publicIdentity == identity.publicIdentity)
+    }
+
+    @Test func theSharingNoteWarnsAboutLosingOnlyWhatTheVaultHolds() throws {
+        let empty = formatV1()
+        #expect(empty.sharing.unavailableNoteText == "Sharing is available once this vault is upgraded to the PassStore 2 format.")
+
+        let holding = formatV1()
+        try legacySharingState(in: holding)
+        let text = try #require(holding.sharing.unavailableNoteText)
+        #expect(text.contains("delete your sharing key and contacts"))
+
+        let format2 = formatV2()
+        #expect(format2.sharing.unavailableNoteText == nil)
     }
 
     @Test func sharingWorksBetweenTwoFormat2Vaults() throws {

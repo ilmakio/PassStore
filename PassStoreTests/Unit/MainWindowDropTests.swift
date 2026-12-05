@@ -244,7 +244,7 @@ struct MainWindowDropTests {
         #expect(outcome == .refused)
         #expect(fixture.viewModel.activeSheet == nil)
         #expect(fixture.viewModel.sharing.stagedShareName == nil)
-        #expect(fixture.viewModel.alertTitle == "Upgrade the Vault to Use Sharing")
+        #expect(fixture.viewModel.alertTitle == "Sharing Needs the New Vault Format")
     }
 
     @Test func nothingIsAcceptedWhileLockedDuringSetupOrBehindASheet() async throws {

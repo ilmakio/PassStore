@@ -1004,7 +1004,7 @@ struct HardeningRegressionTests {
     @Test func failedTransactionRestoresTheOriginalMemorySnapshot() throws {
         let store = VaultMemoryStore()
         store.activate(snapshot: .empty) { throw HardeningTestFailure.expected }
-        let repository = SecretItemRepository(store: store)
+        let repository = SecretItemRepository(store: store) { .unrestricted }
 
         var failed = false
         do {

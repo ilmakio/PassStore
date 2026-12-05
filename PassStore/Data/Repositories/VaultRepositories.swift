@@ -123,9 +123,13 @@ final class WorkspaceRepository: WorkspaceRepositoryProtocol {
 @MainActor
 final class TemplateRepository: TemplateRepositoryProtocol {
     private let store: VaultMemoryStore
+    /// What the open vault allows. A custom template of a format 2 type would let the item editor
+    /// create items the vault does not allow, so it is held back like those items.
+    private let capabilities: () -> VaultCapabilities
 
-    init(store: VaultMemoryStore) {
+    init(store: VaultMemoryStore, capabilities: @escaping () -> VaultCapabilities) {
         self.store = store
+        self.capabilities = capabilities
     }
 
     func fetchAll() throws -> [SecretFieldTemplateEntity] {
@@ -146,6 +150,11 @@ final class TemplateRepository: TemplateRepositoryProtocol {
         let existingCustom = draft.id.flatMap { id in store.customTemplates.first(where: { $0.id == id }) }
         if existingCustom?.hasUnsupportedContent == true {
             throw VaultCryptoError.unsupportedRecordIsReadOnly
+        }
+        // A saved template keeps the type it has; a new one (a duplicate of a built-in too) or a
+        // change of type is making one.
+        if existingCustom?.itemType != draft.itemType, let feature = draft.itemType.requiredFormatFeature {
+            try capabilities().require(feature)
         }
         let requestedID = draft.id ?? UUID()
         let templateID = existingCustom == nil
@@ -238,14 +247,14 @@ final class TemplateRepository: TemplateRepositoryProtocol {
 final class SecretItemRepository: SecretItemRepositoryProtocol {
     private let store: VaultMemoryStore
     private let settings: AppSettingsStore?
-    /// What the open vault allows. The app passes its session's; a repository built on a bare
-    /// memory store, as tests do, has no session and so no restriction.
+    /// What the open vault allows. The app passes its session's; every caller says which, so no
+    /// repository runs unrestricted by accident.
     private let capabilities: () -> VaultCapabilities
 
     init(
         store: VaultMemoryStore,
         settings: AppSettingsStore? = nil,
-        capabilities: @escaping () -> VaultCapabilities = { .unrestricted }
+        capabilities: @escaping () -> VaultCapabilities
     ) {
         self.store = store
         self.settings = settings
@@ -353,8 +362,11 @@ final class SecretItemRepository: SecretItemRepositoryProtocol {
             item = existing
             isNewItem = false
         } else {
-            // Every new item comes through here (new, duplicate, copy to another environment), so
-            // this is where a format 1 vault refuses a type PassStore 1.x would rewrite.
+            // Every item the owner creates comes through here (new, duplicate, copy to another
+            // environment), so this is where a format 1 vault refuses a type PassStore 1.x would
+            // rewrite. Restoring a backup and opening a share write whole snapshots instead and
+            // apply the same rule in their own plans (`VaultViewModel.applyStagedImport`,
+            // `SharingViewModel.importOpenedShare`).
             if let feature = draft.type.requiredFormatFeature {
                 try capabilities().require(feature)
             }

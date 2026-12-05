@@ -27,6 +27,15 @@ nonisolated enum VaultFormatFeature: String, CaseIterable, Sendable {
         }
     }
 
+    /// "Key Pairs are", "Sharing is": the title reads as plural or singular.
+    private var isPlural: Bool { self == .keyPairs }
+
+    /// The verb that agrees with `title`: "is" or "are".
+    var titleIs: String { isPlural ? "are" : "is" }
+
+    /// The verb that agrees with `title`: "Needs" or "Need".
+    var titleNeeds: String { isPlural ? "Need" : "Needs" }
+
     /// What PassStore 1.x would do to this feature's data on its next save of a format 1 vault.
     var olderVersionLoss: String {
         switch self {
@@ -116,10 +125,11 @@ nonisolated struct VaultFeatureUnavailableError: LocalizedError, Equatable, Send
         self.availability = availability
     }
 
-    /// Short enough for an alert title or a note's first line.
+    /// Short enough for an alert title or a note's first line. It describes the state; it does not
+    /// ask for an upgrade, because there is no way to upgrade yet (vault format v2 PR 8).
     var title: String {
         switch availability {
-        case .needsFormatUpgrade: "Upgrade the Vault to Use \(feature.title)"
+        case .needsFormatUpgrade: "\(feature.title) \(feature.titleNeeds) the New Vault Format"
         case .readOnly: "This Vault Is Read-Only"
         case .locked, .available: "Unlock the Vault"
         }
@@ -128,12 +138,22 @@ nonisolated struct VaultFeatureUnavailableError: LocalizedError, Equatable, Send
     var errorDescription: String? {
         switch availability {
         case .needsFormatUpgrade:
-            "\(feature.title) is available once this vault is upgraded to the PassStore 2 format. "
-                + "Until then PassStore 1.x can still open it, and would \(feature.olderVersionLoss) the next time it saved."
+            reason + " Until then PassStore 1.x can still open it, and would \(feature.olderVersionLoss) the next time it saved."
         case let .readOnly(featureName, minimumAppVersion):
             "This vault uses \(featureName) from PassStore \(minimumAppVersion). You can view it; update PassStore to make changes."
         case .locked, .available:
             "Unlock the vault first."
+        }
+    }
+
+    /// The first sentence of `errorDescription` alone, without what PassStore 1.x would lose: for
+    /// a vault that holds none of that data, where the warning would describe nothing.
+    var reason: String {
+        switch availability {
+        case .needsFormatUpgrade:
+            "\(feature.title) \(feature.titleIs) available once this vault is upgraded to the PassStore 2 format."
+        case .readOnly, .locked, .available:
+            errorDescription ?? title
         }
     }
 }

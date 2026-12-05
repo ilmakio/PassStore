@@ -14,8 +14,8 @@ struct SharingUnavailableNote: View {
     let sharing: SharingViewModel
 
     var body: some View {
-        if let notice = sharing.unavailableNotice {
-            VaultNote(text: notice.errorDescription ?? notice.title, tone: .warning)
+        if let text = sharing.unavailableNoteText {
+            VaultNote(text: text, tone: .warning)
                 .accessibilityIdentifier("sharing-unavailable-note")
         }
     }
@@ -253,7 +253,9 @@ struct SharingContactsSheet: View {
                 if contact.isVerified {
                     Button("Mark as Not Verified") { sharing.setVerified(false, contactID: contact.id) }
                 } else {
+                    // Trusting a key is using sharing; taking trust away or removing is not.
                     Button("Mark as Verified") { sharing.setVerified(true, contactID: contact.id) }
+                        .disabled(!sharing.isAvailable)
                 }
                 Divider()
                 Button("Remove…", role: .destructive) { contactPendingRemoval = contact }
@@ -262,7 +264,7 @@ struct SharingContactsSheet: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .disabled(!sharing.isAvailable)
+            .disabled(!sharing.canRemoveSharingData)
             .accessibilityLabel("Actions for \(contact.name)")
         }
         .accessibilityElement(children: .contain)

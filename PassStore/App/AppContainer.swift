@@ -74,7 +74,7 @@ final class AppContainer {
         let featureGate = VaultFeatureGate(sessionManager: sessionManager)
         self.featureGate = featureGate
         self.itemRepository = SecretItemRepository(store: memoryStore, settings: settings) { featureGate.capabilities }
-        self.templateRepository = TemplateRepository(store: memoryStore)
+        self.templateRepository = TemplateRepository(store: memoryStore) { featureGate.capabilities }
         let terminalAccess = TerminalAccessController(
             settings: settings,
             sessionManager: sessionManager,

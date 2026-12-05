@@ -4256,6 +4256,12 @@ struct ImportPreviewSheet: View {
             if preview.isLegacyFormat {
                 VaultNote(text: "This is a PassStore 1.0 export. It carries items only, so it can only be merged — your workspaces, templates and settings are left alone.")
             }
+
+            // What a format 1 vault takes differently, said before anything is written.
+            if let notice = preview.formatAdjustment.notice(for: mode) {
+                VaultNote(text: notice, tone: .warning)
+                    .accessibilityIdentifier("import-format-notice")
+            }
         }
     }
 

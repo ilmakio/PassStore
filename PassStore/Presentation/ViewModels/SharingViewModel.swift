@@ -152,6 +152,21 @@ final class SharingViewModel {
         return vault.capabilities.unavailableNotice(for: .sharing)
     }
 
+    /// What Settings says when sharing is off. The warning that PassStore 1.x would delete the
+    /// sharing key and contacts only appears when the vault holds either.
+    var unavailableNoteText: String? {
+        guard let notice = unavailableNotice else { return nil }
+        let holdsSharingData = hasIdentity || !contacts.isEmpty
+        return holdsSharingData ? (notice.errorDescription ?? notice.title) : notice.reason
+    }
+
+    /// Whether contacts may be removed or marked not verified. Taking something away is allowed
+    /// even while sharing is off: PassStore 1.x would drop that data anyway, so a format 1 vault
+    /// loses nothing. Only a session that may write at all can do it.
+    var canRemoveSharingData: Bool {
+        isUnlocked && vault.capabilities.access == .readWrite
+    }
+
     var myFingerprint: String? {
         state?.identity?.publicIdentity.fingerprint.displayString
     }
@@ -208,7 +223,9 @@ final class SharingViewModel {
     /// every contact needs the new public key. Contacts themselves are kept.
     @discardableResult
     func resetIdentity() -> Bool {
-        guard isUnlocked else { return false }
+        // Checked before the keys are made: generating them is the slow part, and pointless when
+        // the write would be refused.
+        guard isUnlocked, vault.requireFeature(.sharing) else { return false }
         do {
             let identity = try service.makeIdentity()
             try updateSharing { $0.identity = identity }
@@ -298,12 +315,14 @@ final class SharingViewModel {
 
     func setVerified(_ isVerified: Bool, contactID: UUID) {
         guard isUnlocked, store.sharing?.contacts.contains(where: { $0.id == contactID }) == true else { return }
-        do {
-            try updateSharing { state in
-                for index in state.contacts.indices where state.contacts[index].id == contactID {
-                    state.contacts[index].isVerified = isVerified
-                }
+        let mutate: (inout VaultSharingState) -> Void = { state in
+            for index in state.contacts.indices where state.contacts[index].id == contactID {
+                state.contacts[index].isVerified = isVerified
             }
+        }
+        do {
+            // Marking a contact not verified takes trust away, which a format 1 vault may do.
+            if isVerified { try updateSharing(mutate) } else { try removeSharingData(mutate) }
         } catch {
             vault.presentFailure("Couldn’t Update Contact", message: error.localizedDescription)
         }
@@ -312,7 +331,7 @@ final class SharingViewModel {
     func removeContact(_ contactID: UUID) {
         guard isUnlocked else { return }
         do {
-            try updateSharing { $0.contacts.removeAll { $0.id == contactID } }
+            try removeSharingData { $0.contacts.removeAll { $0.id == contactID } }
             if shareRecipientID == contactID { shareRecipientID = nil }
         } catch {
             vault.presentFailure("Couldn’t Remove Contact", message: error.localizedDescription)
@@ -597,6 +616,10 @@ final class SharingViewModel {
         guard isUnlocked, let opened = openedShare else { return false }
         let sender = senderStatus(of: opened.sender)
         let plan = makePlan(for: opened, sender: sender)
+        // Asked here, not left to the sharing key: this writes the snapshot directly, past the
+        // item repository's check, and a share can carry Key Pair items and templates.
+        guard vault.requireFeature(.sharing),
+              !plan.needsKeyPairs || vault.requireFeature(.keyPairs) else { return false }
         // Remember who sent what, so a later in-place update can be held to the same sender.
         // Anonymous shares record nothing: there is nobody to hold them to.
         var sharingState = store.sharing ?? VaultSharingState()
@@ -775,9 +798,24 @@ final class SharingViewModel {
 
     // MARK: - Writing
 
+    /// Every change to the sharing key and the contacts that adds or trusts something comes
+    /// through here, so it needs sharing.
     private func updateSharing(_ mutate: (inout VaultSharingState) throws -> Void) throws {
-        // Every change to the sharing key and the contacts comes through here.
         try vault.capabilities.require(.sharing)
+        try writeSharing(mutate)
+    }
+
+    /// Removing a contact or its verification: allowed while sharing is off, as long as the
+    /// session may write (`canRemoveSharingData`).
+    private func removeSharingData(_ mutate: (inout VaultSharingState) throws -> Void) throws {
+        guard canRemoveSharingData else {
+            try vault.capabilities.require(.sharing)
+            return
+        }
+        try writeSharing(mutate)
+    }
+
+    private func writeSharing(_ mutate: (inout VaultSharingState) throws -> Void) throws {
         let store = self.store
         do {
             try store.performTransaction {
