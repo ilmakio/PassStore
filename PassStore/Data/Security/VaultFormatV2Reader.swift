@@ -181,7 +181,16 @@ nonisolated struct VaultFormatV2SeenRecord: Codable, Equatable, Sendable {
         var payloadSalt: Data
     }
 
-    init(accepting header: VaultFormatV2.Header, at date: Date, previous: VaultFormatV2SeenRecord? = nil) {
+    /// `parentEpoch`: the epoch of the write `header` names as its parent, when it is not
+    /// `header`'s own (the first write under a new key, design §4). When the caller does not know
+    /// it, the first write of an epoch (it names a `previousKeyID`) is taken to replace the
+    /// version this Mac accepted before, if that one is of an earlier epoch.
+    init(
+        accepting header: VaultFormatV2.Header,
+        at date: Date,
+        previous: VaultFormatV2SeenRecord? = nil,
+        parentEpoch: UInt32? = nil
+    ) {
         epoch = header.keyEpoch
         keyID = header.keyID
         generation = header.generation
@@ -193,8 +202,9 @@ nonisolated struct VaultFormatV2SeenRecord: Codable, Equatable, Sendable {
         var recent = (previous?.recent ?? []).filter { $0 != identity }
         recent.append(identity)
         self.recent = Array(recent.suffix(Self.recentLimit))
+        let previousEpoch = header.previousKeyID == nil ? nil : previous.map(\.epoch).flatMap { $0 < header.keyEpoch ? $0 : nil }
         parentWrite = header.parentWrite.map {
-            Identity(epoch: header.keyEpoch, generation: $0.generation, payloadSalt: $0.payloadSalt)
+            Identity(epoch: parentEpoch ?? previousEpoch ?? header.keyEpoch, generation: $0.generation, payloadSalt: $0.payloadSalt)
         }
     }
 

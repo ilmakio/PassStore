@@ -145,12 +145,15 @@ enum VaultForeignChange: Equatable, Sendable {
         case .fileMissing:
             "It was moved, deleted, or a sync service has not put it back yet. Saving it again writes your version back into the folder; locking discards the changes you have made since unlocking."
         case .keyChangedElsewhere:
-            "Its master password or its password settings were changed on another Mac, or another vault was put in its place, so PassStore will not save over it. Lock, then unlock with the current master password. Locking discards the changes you have made since unlocking."
+            "Its master password or its password settings were changed on another Mac, or another vault was put in its place, so PassStore will not save over it. Enter its current master password to decide which version to keep, or save your changes as a backup file. Locking discards the changes you have made since unlocking."
         }
     }
 
     /// The alert's buttons, in order. Only the P2 case names a default: Return must not lock and
-    /// discard unsaved changes. The other two keep the alert they always had.
+    /// discard unsaved changes. The other two keep the alert they always had. P2's ways out
+    /// (design §4): the current password, after which the P1 choice follows; a `.pstore` backup,
+    /// which needs no vault key, then Lock; or Lock, after a confirmation
+    /// (`VaultLockWithoutSavingConfirmation`).
     var actions: [VaultAlertAction] {
         switch self {
         case .changedElsewhere:
@@ -168,10 +171,25 @@ enum VaultForeignChange: Equatable, Sendable {
         case .keyChangedElsewhere:
             [
                 VaultAlertAction(.decideLater, "Decide Later", role: .cancel, isDefault: true),
-                VaultAlertAction(.lock, "Lock", role: .destructive),
+                VaultAlertAction(.enterNewPassword, "Enter New Password…"),
+                VaultAlertAction(.saveBackupThenLock, "Save My Changes as a Backup…"),
+                VaultAlertAction(.confirmLock, "Lock…", role: .destructive),
             ]
         }
     }
+}
+
+/// P2's "Lock…" (design §4): locking discards the changes made since unlocking, which can no
+/// longer be saved into the folder, so it is asked first, with the backup as the way to keep them.
+/// Return cancels.
+enum VaultLockWithoutSavingConfirmation {
+    static let title = "Lock without saving your changes?"
+    static let message = "The changes you made since unlocking can no longer be saved into the vault folder. To keep them, save them as a backup file first; locking now discards them."
+    static let actions: [VaultAlertAction] = [
+        VaultAlertAction(.cancel, "Cancel", role: .cancel, isDefault: true),
+        VaultAlertAction(.saveBackupThenLock, "Save My Changes as a Backup…"),
+        VaultAlertAction(.lock, "Lock Without Saving", role: .destructive),
+    ]
 }
 
 /// One button of the vault alerts (`VaultForeignChange`, `VaultVersionDecision`), so which one
@@ -179,6 +197,7 @@ enum VaultForeignChange: Equatable, Sendable {
 struct VaultAlertAction: Equatable, Sendable {
     enum Kind: Equatable, Sendable {
         case keepMyVersion, useOtherVersion, saveAgain, lock, decideLater
+        case enterNewPassword, saveBackupThenLock, confirmLock, cancel
         case useThisVersion, decline
     }
 
@@ -209,8 +228,9 @@ struct VaultVersionDecision: Equatable, Sendable {
         /// P3: an older write under the same key. `seenHere` when this Mac has opened exactly
         /// this version before.
         case olderVersion(seenHere: Bool)
-        /// P3, strong wording: a copy from before the vault's key was changed. Using it needs a
-        /// key rotation, which this build cannot make, so it can only be declined.
+        /// P3, strong wording: a copy from before the vault's key was changed. Using it rotates the
+        /// key at once, under a new password the owner chooses then (design §5.2; the password
+        /// just typed may be a replaced one), so it can be used only after a password unlock.
         case olderKey
     }
 
@@ -226,13 +246,17 @@ struct VaultVersionDecision: Equatable, Sendable {
     /// Found while unlocking (declining keeps the vault locked), or when the owner chose "Use the
     /// Other Version" (declining keeps the session as it is).
     let isAtUnlock: Bool
+    /// For `.olderKey`: a key rotation under a new password can make it the current vault
+    /// (`VaultSessionManager.useOfferedVaultVersion(newPassword:)`).
+    let rotates: Bool
 
     init(
         freshness: VaultFormatV2Freshness,
         header: VaultFormatV2.Header,
         record: VaultFormatV2SeenRecord?,
         writerID: Data,
-        isAtUnlock: Bool
+        isAtUnlock: Bool,
+        rotates: Bool = false
     ) {
         switch freshness {
         case .accept, .differentVersion: kind = .differentVersion
@@ -249,15 +273,17 @@ struct VaultVersionDecision: Equatable, Sendable {
         )
         possiblePowerLoss = record.map { $0.writerID == writerID && $0.parentWrite == identity } ?? false
         self.isAtUnlock = isAtUnlock
+        self.rotates = rotates && kind == .olderKey
     }
 
-    var canUseIt: Bool { kind != .olderKey }
+    var canUseIt: Bool { kind != .olderKey || rotates }
 
     /// Lock (at unlock) or Cancel first, and the default (§5.2 P3): Return never takes a version
     /// the owner has not looked at.
     var actions: [VaultAlertAction] {
         var actions = [VaultAlertAction(.decline, isAtUnlock ? "Lock" : "Cancel", role: .cancel, isDefault: true)]
-        if canUseIt { actions.append(VaultAlertAction(.useThisVersion, "Use This Version", role: .destructive)) }
+        // A copy from before a key change asks for the new password next.
+        if canUseIt { actions.append(VaultAlertAction(.useThisVersion, rotates ? "Use This Version…" : "Use This Version", role: .destructive)) }
         return actions
     }
 
@@ -281,10 +307,10 @@ struct VaultVersionDecision: Equatable, Sendable {
             parts = ["This copy was saved on \(saved) (\(origin)).\(lastOpened) \(why)"]
             if seenHere { parts.append("This Mac has opened this exact version before.") }
         case .olderKey:
-            parts = [
-                "This copy was saved on \(saved) (\(origin)), before the vault's master password was changed.\(lastOpened) \(why)",
-                "PassStore cannot use it. Put the current vault file back in the folder, then unlock again."
-            ]
+            parts = ["This copy was saved on \(saved) (\(origin)), before the vault's master password was changed.\(lastOpened) \(why)"]
+            parts.append(rotates
+                ? "Using it gives the vault a new key and a new master password, which you choose next: the password you just entered was the vault's when this copy was saved, may have been replaced since, and may be known to whoever put this copy back. The copy that replaced this one can then no longer be saved over it. Changes made in that copy are not in this one."
+                : "To use it, unlock with its master password. Otherwise put the current vault file back in the folder, then unlock again.")
         }
         if possiblePowerLoss {
             parts.append("It is the version this Mac's last save replaced, so that save may have been lost when the Mac shut down unexpectedly.")

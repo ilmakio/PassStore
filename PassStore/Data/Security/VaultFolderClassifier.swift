@@ -55,6 +55,18 @@ nonisolated enum VaultArtifacts {
         name.hasPrefix(".vault.") && name.hasSuffix(".tmp")
     }
 
+    /// Exactly the name `prepareTemporaryFile` gives a write of a format 2 file (`vault.v2`, its
+    /// rollback copy or the staged one): `.<name>.<UUID>.tmp`. The only temporary files a format
+    /// 2 session removes by itself.
+    static func isFormatV2TemporaryFile(_ name: String) -> Bool {
+        guard name.hasPrefix("."), name.hasSuffix(".tmp") else { return false }
+        let inner = name.dropFirst().dropLast(4)
+        guard let dot = inner.lastIndex(of: "."), UUID(uuidString: String(inner[inner.index(after: dot)...])) != nil else {
+            return false
+        }
+        return [formatV2, formatV2Rollback, formatV2RollbackPending].contains(String(inner[..<dot]))
+    }
+
     /// A vault file of either format, not counting temporary files.
     static func isArtifact(_ name: String) -> Bool {
         fixedNames.contains(name) || isSetAsideCopy(name)
@@ -100,6 +112,26 @@ protocol FormatV2VaultSource: AnyObject {
     /// written over. When `expected` is `.absent` the rename is exclusive as well. Throws
     /// `vaultChangedElsewhere` and writes nothing when the package changed.
     func writeFormatV2Stub(_ bytes: Data, replacing expected: VaultFolderPackageState) throws
+
+    // The rollback copy (design §2.1, §4). Same container, rollback magic, no password slot.
+
+    /// When `vault.v2.rollback` was taken (its header's `savedAt`, unauthenticated), for display
+    /// only. Nil when there is none, or it does not parse.
+    func formatV2RollbackDate() -> Date?
+    /// Writes `vault.v2.rollback`, or the copy staged during a rotation (`pending`).
+    func writeFormatV2Rollback(_ bytes: Data, pending: Bool) throws
+    /// R5: the staged copy replaces `vault.v2.rollback`, then the folder is flushed.
+    func promotePendingFormatV2Rollback() throws
+    /// A full flush of the folder. True once everything renamed or removed in it before is
+    /// durable, and on a volume that cannot flush a folder at all, where nothing more certain is
+    /// coming (as for `writeDurably`); false only when the flush failed. What may only follow a
+    /// commit (R5, R7, removing a restored copy) waits for true.
+    func synchronizeFormatV2Folder() -> Bool
+    func removeFormatV2Rollback(pending: Bool) throws
+    /// After `vault.v2` with `header` (authenticated) was opened by a session that writes: what
+    /// an interrupted rotation or write left behind (§4 recovery, R7). Needs no key, so it can
+    /// run again after any crash with the same result. Best effort.
+    func tidyFormatV2Folder(openedWith header: VaultFormatV2.Header)
 }
 
 nonisolated struct VaultFolderInspection: Sendable {
@@ -318,6 +350,46 @@ nonisolated struct VaultFolderClassifier {
         return try VaultFormatV2.Container.parse(data)
     }
 
+    /// `vault.v2.rollback` (or the staged copy), read with the same cap and parsed: structurally
+    /// valid, not authenticated. Nil only when there is no entry by that name; a file that is not
+    /// a rollback copy is an error.
+    func readRollbackContainer(pending: Bool) throws -> VaultFormatV2.Container? {
+        let url = directory.appendingPathComponent(Self.rollbackName(pending: pending), isDirectory: false)
+        guard try fileSystem.entryStatus(at: url) != nil else { return nil }
+        let container = try VaultFormatV2.Container.parse(
+            try fileSystem.readData(at: url, upToCount: VaultFormatV2.maximumFileLength + 1)
+        )
+        guard container.kind == .rollback else { throw VaultFormatV2Error.wrongFileKind }
+        return container
+    }
+
+    /// The unauthenticated preamble of a rollback copy, from its first bytes only, or nil.
+    func probeRollbackPreamble(pending: Bool) -> VaultFormatV2.Preamble? {
+        let url = directory.appendingPathComponent(Self.rollbackName(pending: pending), isDirectory: false)
+        guard let data = try? fileSystem.readData(at: url, upToCount: Self.headerProbeLength) else { return nil }
+        return Self.header(fromPrefix: data, kind: .rollback)?.preamble
+    }
+
+    /// The header of a rollback copy as far as its first bytes go: unauthenticated, for display
+    /// only (when it was taken). Nil when there is none or it does not parse.
+    func probeRollbackHeader(pending: Bool) -> VaultFormatV2.Header? {
+        let url = directory.appendingPathComponent(Self.rollbackName(pending: pending), isDirectory: false)
+        guard let data = try? fileSystem.readData(at: url, upToCount: Self.headerProbeLength) else { return nil }
+        return try? Self.header(fromPrefix: data, kind: .rollback)?.decodeHeaderBeforeAuthentication()
+    }
+
+    /// The unauthenticated preamble of any format 2 file in the folder by that name, a vault file
+    /// or a rollback copy (a temporary one included), from its first bytes only, or nil.
+    func probePreamble(ofFileNamed name: String) -> VaultFormatV2.Preamble? {
+        let url = directory.appendingPathComponent(name, isDirectory: false)
+        guard let data = try? fileSystem.readData(at: url, upToCount: Self.headerProbeLength) else { return nil }
+        return (Self.header(fromPrefix: data, kind: .vault) ?? Self.header(fromPrefix: data, kind: .rollback))?.preamble
+    }
+
+    static func rollbackName(pending: Bool) -> String {
+        pending ? VaultArtifacts.formatV2RollbackPending : VaultArtifacts.formatV2Rollback
+    }
+
     // MARK: Private
 
     /// The folder's entries. A folder that can be searched but not listed (execute permission
@@ -394,7 +466,12 @@ nonisolated struct VaultFolderClassifier {
     /// The same, keeping the parsed header: its `headerBytes` are the file's, exactly. The
     /// ciphertext and tag of the result are not the file's and must not be used.
     static func vaultHeader(fromPrefix data: Data) -> VaultFormatV2.Container? {
-        guard VaultFormatV2.kind(of: data) == .vault, data.count >= VaultFormatV2.prefixLength else { return nil }
+        header(fromPrefix: data, kind: .vault)
+    }
+
+    /// The same for a file of `kind`.
+    static func header(fromPrefix data: Data, kind: VaultFormatV2.FileKind) -> VaultFormatV2.Container? {
+        guard VaultFormatV2.kind(of: data) == kind, data.count >= VaultFormatV2.prefixLength else { return nil }
         let bytes = [UInt8](data.prefix(VaultFormatV2.prefixLength))
         let headerLength = Int(bytes[12]) << 24 | Int(bytes[13]) << 16 | Int(bytes[14]) << 8 | Int(bytes[15])
         guard VaultFormatV2.headerLengthRange.contains(headerLength) else { return nil }

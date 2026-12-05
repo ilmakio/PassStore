@@ -32,6 +32,16 @@ import Foundation
 /// some point complete, any subset of the next group, nothing later. This is the documented
 /// meaning of `F_BARRIERFSYNC`/`F_FULLFSYNC`; it does not model torn writes inside one file, or a
 /// journal-less file system damaging a directory mid-update.
+///
+/// **Volume properties** that a snapshot carries to every file system built from it, restarted
+/// ones included (`Snapshot.withoutDirectoryFlushes()`, `.withLiveClock()`):
+///
+/// - a volume that cannot flush a directory at all (some SMB and AFP shares):
+///   `synchronizeDirectory` returns false, as the real one does there, and makes nothing durable;
+/// - the clock files are stamped with: by default a fixed day in 1970, so every temporary file
+///   is long past the housekeeping age; with the live clock, the moment the file system was built
+///   plus one second per step, so a crash leaves fresh temporary files, and `Snapshot.aged(by:)`
+///   moves them past that age.
 final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
 
     // MARK: - Steps
@@ -159,6 +169,10 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
                 break
             }
         }
+
+        mutating func age(by interval: TimeInterval) {
+            for id in inodes.keys { inodes[id]!.modified.addTimeInterval(-interval) }
+        }
     }
 
     fileprivate enum Operation: Equatable {
@@ -169,16 +183,53 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
         case remove(String)
         case setPermissions(String, mode_t)
         case barrier
+
+        func aged(by interval: TimeInterval) -> Operation {
+            switch self {
+            case let .createFile(path, id, permissions, modified):
+                .createFile(path, id, permissions, modified.addingTimeInterval(-interval))
+            case let .contents(id, data, modified):
+                .contents(id, data, modified.addingTimeInterval(-interval))
+            default:
+                self
+            }
+        }
     }
 
     /// A frozen copy of the whole file system, from which any number of runs can start.
     struct Snapshot: Sendable {
-        fileprivate let live: Volume
+        fileprivate var live: Volume
         /// What is certainly on the medium.
-        fileprivate let durable: Volume
+        fileprivate var durable: Volume
         /// Issued since then, not yet certainly on the medium.
-        fileprivate let pending: [Operation]
+        fileprivate var pending: [Operation]
         fileprivate let nextInode: Int
+        fileprivate var flushesDirectories = true
+        fileprivate var usesLiveClock = false
+
+        /// The same volume, as one that cannot flush a directory.
+        func withoutDirectoryFlushes() -> Snapshot {
+            var copy = self
+            copy.flushesDirectories = false
+            return copy
+        }
+
+        /// The same volume, stamping files with the time it is opened at (see "Volume properties").
+        func withLiveClock() -> Snapshot {
+            var copy = self
+            copy.usesLiveClock = true
+            return copy
+        }
+
+        /// The same volume with every file's date moved `interval` into the past, as if that long
+        /// had gone by.
+        func aged(by interval: TimeInterval) -> Snapshot {
+            var copy = self
+            copy.live.age(by: interval)
+            copy.durable.age(by: interval)
+            copy.pending = pending.map { $0.aged(by: interval) }
+            return copy
+        }
     }
 
     private let lock = NSRecursiveLock()
@@ -190,6 +241,9 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
     private var statusFailures: [String: Int32] = [:]
     private var crashed = false
     private var inHook = false
+    private let flushesDirectories: Bool
+    private let usesLiveClock: Bool
+    private let clockStart: Date
     let interruption: Interruption?
     /// Called before each step, outside any other call to it: lets a test act as another writer
     /// at an exact point of an operation. Its own steps are recorded as usual.
@@ -203,12 +257,22 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
         durable = snapshot?.durable ?? Volume()
         pending = snapshot?.pending ?? []
         nextInode = snapshot?.nextInode ?? 1
+        flushesDirectories = snapshot?.flushesDirectories ?? true
+        usesLiveClock = snapshot?.usesLiveClock ?? false
+        clockStart = usesLiveClock ? Date() : Date(timeIntervalSince1970: 1_000_000)
         self.interruption = interruption
     }
 
     /// The live state, with what is and is not yet durable.
     var snapshot: Snapshot {
-        lock.withLock { Snapshot(live: live, durable: durable, pending: pending, nextInode: nextInode) }
+        lock.withLock { makeSnapshot(live: live, durable: durable, pending: pending) }
+    }
+
+    private func makeSnapshot(live: Volume, durable: Volume, pending: [Operation]) -> Snapshot {
+        Snapshot(
+            live: live, durable: durable, pending: pending, nextInode: nextInode,
+            flushesDirectories: flushesDirectories, usesLiveClock: usesLiveClock
+        )
     }
 
     /// What a relaunched process can find. After a power loss: every state the medium can be in
@@ -240,7 +304,7 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
                 for operation in group { complete.apply(operation) }
             }
             if !volumes.contains(complete) { volumes.append(complete) }
-            return volumes.map { Snapshot(live: $0, durable: $0, pending: [], nextInode: nextInode) }
+            return volumes.map { makeSnapshot(live: $0, durable: $0, pending: []) }
         }
     }
 
@@ -456,6 +520,10 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
             let key = Self.key(url)
             try step(.synchronizeDirectory, key, flushesDirectory: true)
             guard live.directories[key] != nil else { throw Self.posix(ENOENT) }
+            guard flushesDirectories else {
+                finish()
+                return false
+            }
             switch level {
             case .barrier:
                 pending.append(.barrier)
@@ -480,8 +548,9 @@ final class SimulatedVaultFileSystem: VaultFileSystem, @unchecked Sendable {
 
     // MARK: - Internals
 
-    /// A deterministic clock: one second per step.
-    private var clock: Date { Date(timeIntervalSince1970: TimeInterval(1_000_000 + stepsTaken.count)) }
+    /// One second per step, from a fixed day in 1970 or, with the live clock, from when this file
+    /// system was built.
+    private var clock: Date { clockStart.addingTimeInterval(TimeInterval(stepsTaken.count)) }
 
     private func requireAlive() throws {
         if crashed { throw Fault.processGone }
