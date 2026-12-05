@@ -114,6 +114,45 @@ nonisolated struct VaultFormatV2PreparedRotation: Sendable {
         } catch {
             throw VaultFormatV2Reader.sessionError(error)
         }
+        return try carrying(rollback, from: vault, to: rotation)
+    }
+
+    /// The rotation that makes a copy from before a key change current (§5.2), under a password
+    /// the owner chooses now. `vault` is the copy's, proven by the password unlock in progress.
+    ///
+    /// That copy's own password was current when the copy was saved and may have been replaced
+    /// since: whoever put the copy back may know it. So a `newPassword` that opens the copy is
+    /// refused (`retiredPasswordReused`), and nothing is kept under it.
+    static func prepare(
+        replacing vault: VaultFormatV2.UnlockedVault,
+        newPassword: String,
+        newEpoch: UInt32,
+        policy: VaultFormatV2.KDFPolicy,
+        rollback: Result<VaultFormatV2.Container?, Error>
+    ) throws -> VaultFormatV2PreparedRotation {
+        let rotation: VaultFormatV2.KeyRotation
+        do {
+            do {
+                try VaultFormatV2.verifyPassword(newPassword, for: vault, policy: policy)
+                throw VaultCryptoError.retiredPasswordReused
+            } catch VaultFormatV2Error.incorrectPassword {
+                // Not the copy's password: what is wanted.
+            }
+            rotation = try VaultFormatV2.rotate(proven: vault, newPassword: newPassword, newEpoch: newEpoch, policy: policy)
+        } catch let error as VaultCryptoError {
+            throw error
+        } catch {
+            throw VaultFormatV2Reader.sessionError(error)
+        }
+        return try carrying(rollback, from: vault, to: rotation)
+    }
+
+    /// R1's rollback copy: re-sealed under the new key, or dropped when it does not open.
+    private static func carrying(
+        _ rollback: Result<VaultFormatV2.Container?, Error>,
+        from vault: VaultFormatV2.UnlockedVault,
+        to rotation: VaultFormatV2.KeyRotation
+    ) throws -> VaultFormatV2PreparedRotation {
         switch rollback {
         case .success(nil):
             return VaultFormatV2PreparedRotation(rotation: rotation, rollback: nil, dropsRollback: false)

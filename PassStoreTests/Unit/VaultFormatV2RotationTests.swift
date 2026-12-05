@@ -54,7 +54,8 @@ struct VaultFormatV2RotationTests {
         installID: UUID = V2Fixtures.writerB,
         biometrics: Bool = false,
         policy: V2.KDFPolicy = V2Fixtures.policy,
-        fileSystem: VaultFileSystem = PosixVaultFileSystem()
+        fileSystem: VaultFileSystem = PosixVaultFileSystem(),
+        formatV2Keys: FlakyFormatV2KeyStore? = nil
     ) -> Session {
         let defaults = defaults ?? {
             let defaults = UserDefaults(suiteName: "VaultFormatV2RotationTests-\(UUID().uuidString)")!
@@ -73,7 +74,8 @@ struct VaultFormatV2RotationTests {
             keyStore: keys,
             memoryStore: memoryStore,
             installIdentifier: installID.uuidString,
-            formatV2Policy: policy
+            formatV2Policy: policy,
+            formatV2KeyStore: formatV2Keys
         )
         return Session(
             manager: manager,
@@ -84,6 +86,14 @@ struct VaultFormatV2RotationTests {
             items: SecretItemRepository(store: memoryStore, settings: settings),
             defaults: defaults
         )
+    }
+
+    /// A wrong password delays the next attempt (part 7 review, F4); a test that tries the right
+    /// one at once forgets the failure instead of waiting.
+    private static func forgetFailedAttempts(_ session: Session) {
+        session.defaults.removeObject(forKey: "security.failedPasswordAttempts")
+        session.defaults.removeObject(forKey: "security.lastFailedAttemptAt")
+        session.manager.reloadLockoutStateForTests()
     }
 
     private static func save(_ title: String, in session: Session) throws {
@@ -238,6 +248,7 @@ struct VaultFormatV2RotationTests {
             try await session.manager.rotateVaultKey(password: "not-the-password")
         }
         #expect(try Self.onDisk(directory).header.keyID == oldVault.key.keyID)
+        Self.forgetFailedAttempts(session)
 
         try await session.manager.rotateVaultKey(password: V2Fixtures.password)
         let rotated = try Self.onDisk(directory)
@@ -311,6 +322,7 @@ struct VaultFormatV2RotationTests {
             try await mac.manager.adoptFormatV2KeyChangedElsewhere(password: V2Fixtures.password)
         }
         #expect(mac.manager.foreignChange == .keyChangedElsewhere)
+        Self.forgetFailedAttempts(mac)
 
         try await mac.manager.adoptFormatV2KeyChangedElsewhere(password: Self.newPassword)
         // The question every other version written elsewhere raises (P1), nothing written yet.
@@ -368,7 +380,7 @@ struct VaultFormatV2RotationTests {
 
     // MARK: - A copy from before a key change (§5.2)
 
-    @Test func aCopyFromBeforeAKeyChangeIsUsedByRotatingAgain() async throws {
+    @Test func aCopyFromBeforeAKeyChangeIsUsedByRotatingAgainUnderANewPassword() async throws {
         let directory = try Self.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let session = Self.makeSession(directory: directory, biometrics: true)
@@ -386,15 +398,25 @@ struct VaultFormatV2RotationTests {
         let decision = try #require(session.manager.pendingVersionDecision)
         #expect(decision.kind == .olderKey)
         #expect(decision.canUseIt)
+        #expect(decision.rotates)
         #expect(decision.actions.first?.isDefault == true)
+        #expect(decision.actions.last?.title == "Use This Version…")
+        // It needs a new password: without one nothing happens.
         session.manager.useOfferedVaultVersion()
+        #expect(session.manager.lockState == .locked)
+        #expect(session.manager.offeredVersionNeedsNewPassword)
+        let chosen = "chosen-after-a-restore"
+        try await session.manager.useOfferedVaultVersion(newPassword: chosen)
         #expect(session.manager.lockState == .unlocked)
         #expect(Self.titles(session) == ["Old"])
-        let used = try Self.onDisk(directory)
+        let used = try Self.onDisk(directory, password: chosen)
+        #expect(!Self.opens(directory, with: V2Fixtures.password))
         #expect(used.titles == ["Old"])
         #expect(used.header.keyEpoch == 3)
         #expect(used.header.previousKeyID == oldHeader.keyID)
+        #expect(session.memoryStore.masterPasswordHistory.first?.kind == .changed)
         #expect(session.localState.seenRecord(for: oldHeader.vaultID)?.epoch == 3)
+        #expect(session.localState.keyChangeJournal == nil)
         // The write it replaced is the older copy, under its own epoch: a power cut that brings
         // that copy back is offered as one.
         #expect(session.localState.seenRecord(for: oldHeader.vaultID)?.parentWrite == VaultFormatV2SeenRecord.Identity(
@@ -403,7 +425,59 @@ struct VaultFormatV2RotationTests {
         #expect(session.localState.offersTouchID(vaultID: oldHeader.vaultID, keyID: used.header.keyID))
         // The older key is never written with again.
         try Self.save("Later", in: session)
-        #expect(try Self.onDisk(directory).header.keyEpoch == 3)
+        #expect(try Self.onDisk(directory, password: chosen).header.keyEpoch == 3)
+    }
+
+    /// Part 7 review, N1: someone who knows a password the owner replaced, and can write the
+    /// folder, puts back a copy from when it was current. The owner types that old password, sees
+    /// the older copy and uses it: the vault must not end up under the old password again.
+    @Test func usingACopyFromBeforeAPasswordChangeRefusesTheReplacedPassword() async throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (first, second, third) = (V2Fixtures.password, "second-master-password", "third-master-password")
+        let session = Self.makeSession(directory: directory)
+        session.manager.createVaultSynchronously(password: first)
+        try Self.save("Old", in: session)
+        let epochOne = try Self.read("vault.v2", in: directory)
+        try await session.manager.changeMasterPassword(current: first, to: second)
+        try await session.manager.changeMasterPassword(current: second, to: third)
+        session.manager.lock()
+
+        try Self.write(epochOne, "vault.v2", in: directory)
+        #expect(!session.manager.unlockWithPasswordSynchronously(first))
+        #expect(session.manager.pendingVersionDecision?.kind == .olderKey)
+        await #expect(throws: VaultCryptoError.retiredPasswordReused) {
+            try await session.manager.useOfferedVaultVersion(newPassword: first)
+        }
+        // Nothing moved, and the copy still waits for another password.
+        #expect(try Self.read("vault.v2", in: directory) == epochOne)
+        #expect(session.manager.offeredVersionNeedsNewPassword)
+        #expect(session.manager.lockState == .locked)
+        #expect(VaultCryptoError.retiredPasswordReused.localizedDescription == "This is a password you replaced. Choose a new one.")
+
+        try await session.manager.useOfferedVaultVersion(newPassword: "fourth-master-password")
+        #expect(session.manager.lockState == .unlocked)
+        #expect(!Self.opens(directory, with: first))
+        #expect(Self.opens(directory, with: "fourth-master-password"))
+        #expect(try Self.onDisk(directory, password: "fourth-master-password").header.keyEpoch == 4)
+    }
+
+    @Test func decliningTheNewPasswordLeavesTheCopyAndTheVaultLocked() async throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = Self.makeSession(directory: directory)
+        session.manager.createVaultSynchronously(password: V2Fixtures.password)
+        let before = try Self.read("vault.v2", in: directory)
+        try await session.manager.rotateVaultKey(password: V2Fixtures.password)
+        session.manager.lock()
+        try Self.write(before, "vault.v2", in: directory)
+
+        #expect(!session.manager.unlockWithPasswordSynchronously(V2Fixtures.password))
+        #expect(session.manager.offeredVersionNeedsNewPassword)
+        session.manager.declineOfferedVaultVersion()
+        #expect(!session.manager.offeredVersionNeedsNewPassword)
+        #expect(session.manager.lockState == .locked)
+        #expect(try Self.read("vault.v2", in: directory) == before)
     }
 
     // MARK: - KDF floor (§8)
@@ -583,7 +657,8 @@ struct VaultFormatV2RotationTests {
         // Before answering, the owner keeps their version after all.
         try session.manager.overwriteForeignChange()
         let kept = try Self.onDisk(directory).header
-        session.manager.useOfferedVaultVersion()
+        // The caller looks again (`reloadFromDiskInBackground`); here it finds this session's own.
+        #expect(!session.manager.useOfferedVaultVersion())
         #expect(session.manager.pendingVersionDecision == nil)
         // The folder's version is the one held now, so the next save is not a false conflict.
         try Self.save("After", in: session)
@@ -634,5 +709,163 @@ struct VaultFormatV2RotationTests {
         let end = fileSystem.counts
         #expect(end.main == start.main)
         #expect(end.other == start.other + 2)
+    }
+
+    // MARK: - Part 7 review
+
+    /// N5: "Use the Other Version" that finds the folder changed again reads it off the main
+    /// actor, through the caller, not with a blocking read whose errors went nowhere.
+    @Test func useTheOtherVersionAfterAnotherChangeDoesNotReadTheVaultOnTheMainActor() async throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileSystem = ThreadRecordingFileSystem()
+        let session = Self.makeSession(directory: directory, fileSystem: fileSystem)
+        session.manager.createVaultSynchronously(password: V2Fixtures.password)
+        let older = try Self.read("vault.v2", in: directory)
+        try Self.save("Newer", in: session)
+        try Self.write(older, "vault.v2", in: directory)
+        #expect(throws: VaultCryptoError.vaultChangedElsewhere) { try Self.save("Mine", in: session) }
+        try await session.manager.reloadFromDiskInBackground()
+        #expect(session.manager.pendingVersionDecision?.kind == .olderVersion(seenHere: true))
+        try await session.manager.overwriteForeignChangeInBackground()
+
+        let start = fileSystem.counts
+        #expect(!session.manager.useOfferedVaultVersion())
+        #expect(fileSystem.counts.main == start.main)
+        // What the caller then does: off the main actor, and a failure is thrown, not dropped.
+        try Self.write(Data("not a vault".utf8), "vault.v2", in: directory)
+        await #expect(throws: VaultCryptoError.self) { try await session.manager.reloadFromDiskInBackground() }
+        #expect(fileSystem.counts.main == start.main)
+    }
+
+    /// N2: the copy's date is when it was taken (its header), not when its file was last written:
+    /// a rotation re-seals it.
+    @Test func theRollbackCopyDateIsWhenItWasTakenEvenAfterARotation() async throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = Self.makeSession(directory: directory)
+        try Self.vaultAfterAnImport(session)
+        let taken = try Self.container("vault.v2.rollback", in: directory).decodeHeaderBeforeAuthentication().savedAt
+        let fileDate = Date(timeIntervalSince1970: 1_000_000_000)
+        try FileManager.default.setAttributes([.modificationDate: fileDate], ofItemAtPath: Self.url("vault.v2.rollback", in: directory).path)
+        #expect(session.manager.rollbackCopyDate() == taken)
+
+        try await session.manager.rotateVaultKey(password: V2Fixtures.password)
+        #expect(try Self.container("vault.v2.rollback", in: directory).preamble.keyID == (try Self.onDisk(directory).header.keyID))
+        #expect(session.manager.rollbackCopyDate() == taken)
+    }
+
+    /// N4: an import's undo copy written while a rotation is between its Argon2id runs and its
+    /// commit would be replaced by the copy the rotation re-sealed before: refused instead.
+    @Test func noRollbackCopyIsWrittenWhileARotationRuns() async throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = Self.makeSession(directory: directory)
+        try Self.vaultAfterAnImport(session)
+
+        let rotation = Task { try await session.manager.rotateVaultKey(password: V2Fixtures.password) }
+        while !session.manager.isBusy { await Task.yield() }
+        #expect(throws: VaultCryptoError.securityOperationInProgress) { try session.manager.writeRollbackCopy() }
+        try await rotation.value
+
+        // The copy from before the import made it to the new key, and still undoes it.
+        #expect(try Self.container("vault.v2.rollback", in: directory).preamble.keyID == (try Self.onDisk(directory).header.keyID))
+        try session.manager.restoreRollbackCopy()
+        #expect(try Self.onDisk(directory).titles == ["Before"])
+    }
+
+    /// F1: R6 replaces the Touch ID item by deleting it first. When the Keychain refuses both,
+    /// the item may still hold the retired key: the owner is told, and the next unlock removes it.
+    @Test func aTouchIDItemThatCouldNotBeReplacedIsReportedAndRemovedLater() async throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let keys = FlakyFormatV2KeyStore()
+        let session = Self.makeSession(directory: directory, biometrics: true, formatV2Keys: keys)
+        session.manager.createVaultSynchronously(password: V2Fixtures.password)
+        let vaultID = try Self.onDisk(directory).header.vaultID
+        #expect(keys.item(for: vaultID) != nil)
+
+        keys.fail(saves: true, deletes: true)
+        try await session.manager.changeMasterPassword(current: V2Fixtures.password, to: Self.newPassword)
+        #expect(session.manager.lastErrorMessage?.contains("may still hold the vault's previous key") == true)
+        #expect(!session.settings.biometricsEnabled)
+        #expect(session.localState.touchIDFlag(for: vaultID) == nil)
+        #expect(keys.item(for: vaultID) != nil)
+
+        // Once the Keychain works again, the next unlock removes the item, Touch ID being off.
+        keys.fail(saves: false, deletes: false)
+        session.manager.lock()
+        #expect(session.manager.unlockWithPasswordSynchronously(Self.newPassword))
+        #expect(keys.item(for: vaultID) == nil)
+    }
+
+    /// F2: a fresh temporary file under a retired key goes at the next unlock, not ten minutes
+    /// later; one under the current key may be a write in progress and stays.
+    @Test func theUnlockRemovesAFreshTemporaryFileUnderARetiredKeyAtOnce() async throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = Self.makeSession(directory: directory)
+        session.manager.createVaultSynchronously(password: V2Fixtures.password)
+        let retired = try Self.read("vault.v2", in: directory)
+        try await session.manager.rotateVaultKey(password: V2Fixtures.password)
+        let current = try Self.read("vault.v2", in: directory)
+        session.manager.lock()
+        let retiredTemporary = ".vault.v2.\(UUID().uuidString).tmp"
+        let currentTemporary = ".vault.v2.\(UUID().uuidString).tmp"
+        try Self.write(retired, retiredTemporary, in: directory)
+        try Self.write(current, currentTemporary, in: directory)
+
+        #expect(session.manager.unlockWithPasswordSynchronously(V2Fixtures.password))
+        #expect(!Self.exists(retiredTemporary, in: directory))
+        #expect(Self.exists(currentTemporary, in: directory))
+    }
+
+    /// F4: a wrong password in "Rotate Vault Key…" or P2's sheet counts like one on the lock
+    /// screen, and the delay applies there too.
+    @Test func passwordsTypedWhileUnlockedGetTheLockScreenDelay() async throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = Self.makeSession(directory: directory)
+        session.manager.createVaultSynchronously(password: V2Fixtures.password)
+        let attempts = "security.failedPasswordAttempts"
+
+        await #expect(throws: VaultCryptoError.incorrectCurrentPassword) {
+            try await session.manager.rotateVaultKey(password: "not-the-password")
+        }
+        #expect(session.defaults.integer(forKey: attempts) == 1)
+
+        // Five recent failures: thirty seconds to wait, whatever the password.
+        session.defaults.set(5, forKey: attempts)
+        session.defaults.set(Date(), forKey: "security.lastFailedAttemptAt")
+        session.manager.reloadLockoutStateForTests()
+        let rotating = await #expect(throws: VaultCryptoError.self) {
+            try await session.manager.rotateVaultKey(password: V2Fixtures.password)
+        }
+        let adopting = await #expect(throws: VaultCryptoError.self) {
+            try await session.manager.adoptFormatV2KeyChangedElsewhere(password: V2Fixtures.password)
+        }
+        for refused in [rotating, adopting] {
+            guard case let .tooManyFailedAttempts(seconds)? = refused else {
+                Issue.record("not the delay: \(String(describing: refused))")
+                continue
+            }
+            #expect(seconds > 0)
+        }
+        #expect(try Self.onDisk(directory).header.keyEpoch == 1)
+    }
+
+    /// N3: P2's "Lock" discards what cannot be saved any more, so it asks first and offers the
+    /// backup; Return cancels.
+    @Test func lockingAfterAKeyChangeElsewhereAsksFirst() {
+        let p2 = VaultForeignChange.keyChangedElsewhere.actions
+        #expect(!p2.contains { $0.kind == .lock })
+        #expect(p2.contains { $0.kind == .confirmLock && $0.role == .destructive })
+        let confirmation = VaultLockWithoutSavingConfirmation.actions
+        #expect(confirmation.filter(\.isDefault).map(\.kind) == [.cancel])
+        #expect(confirmation.map(\.kind) == [.cancel, .saveBackupThenLock, .lock])
+        #expect(confirmation.first { $0.kind == .lock }?.role == .destructive)
+        #expect(VaultLockWithoutSavingConfirmation.message.contains("backup"))
+        // The other alerts that lock keep locking at once.
+        #expect(VaultForeignChange.fileMissing.actions.contains { $0.kind == .lock })
     }
 }

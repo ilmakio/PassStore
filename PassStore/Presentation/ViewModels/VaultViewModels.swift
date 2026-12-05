@@ -1703,6 +1703,7 @@ final class VaultViewModel {
         isPresentingExportFileExporter = false
         locksAfterBackupExport = false
         isEnteringChangedVaultPassword = false
+        isConfirmingLockWithoutSaving = false
         pendingImportFileData = nil
         importExportSelectedFileName = nil
         stagedImport = nil
@@ -3967,6 +3968,9 @@ final class VaultViewModel {
         container.sessionManager.lock()
     }
 
+    /// P2's "Lock…" asks first (`VaultLockWithoutSavingConfirmation`).
+    var isConfirmingLockWithoutSaving = false
+
     // MARK: - Older and parallel versions (format 2)
 
     /// A version of the vault older than, or parallel to, the one this Mac last opened, waiting
@@ -3975,8 +3979,18 @@ final class VaultViewModel {
 
     func useOfferedVaultVersion() {
         let session = container.sessionManager
+        // A copy from before a key change needs a new master password first (part 7 review, N1).
+        if session.pendingVersionDecision?.rotates == true {
+            isChoosingPasswordForOfferedVersion = true
+            return
+        }
         let wasUnlocked = session.lockState == .unlocked
-        session.useOfferedVaultVersion()
+        guard session.useOfferedVaultVersion() else {
+            // The folder changed again meanwhile: read it off the main actor, reporting what
+            // that finds like "Use the Other Version" does.
+            reloadVaultFromDisk()
+            return
+        }
         // At unlock, the lock state change reloads this window. After "Use the Other Version"
         // the session stays unlocked, with other contents.
         guard wasUnlocked, session.lockState == .unlocked else { return }
@@ -3985,7 +3999,30 @@ final class VaultViewModel {
     }
 
     func declineOfferedVaultVersion() {
+        isChoosingPasswordForOfferedVersion = false
         container.sessionManager.declineOfferedVaultVersion()
+    }
+
+    /// Shows the sheet that asks for a new master password before a copy from before a key change
+    /// is used (design §5.2).
+    var isChoosingPasswordForOfferedVersion = false
+
+    /// While that sheet applies: the copy is still waiting for the new password.
+    var offeredVersionNeedsNewPassword: Bool { container.sessionManager.offeredVersionNeedsNewPassword }
+
+    /// Uses the copy under `password`. Nil when the sheet is done (the vault unlocked, or the
+    /// attempt failed after the copy was taken, which the lock screen then reports); otherwise
+    /// what to show in the sheet, where the owner can try another password.
+    func submitNewPasswordForOfferedVersion(_ password: String, confirmation: String) async -> String? {
+        guard password == confirmation else { return "The two passwords do not match." }
+        do {
+            try await container.sessionManager.useOfferedVaultVersion(newPassword: password)
+        } catch is CancellationError {
+        } catch {
+            if container.sessionManager.offeredVersionNeedsNewPassword { return error.localizedDescription }
+        }
+        isChoosingPasswordForOfferedVersion = false
+        return nil
     }
 
     /// Keeps this session's edits and writes over the version on disk.

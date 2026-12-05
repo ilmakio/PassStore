@@ -115,15 +115,17 @@ protocol FormatV2VaultSource: AnyObject {
 
     // The rollback copy (design §2.1, §4). Same container, rollback magic, no password slot.
 
-    /// When `vault.v2.rollback` was last written, for display only. Nil when there is none.
+    /// When `vault.v2.rollback` was taken (its header's `savedAt`, unauthenticated), for display
+    /// only. Nil when there is none, or it does not parse.
     func formatV2RollbackDate() -> Date?
     /// Writes `vault.v2.rollback`, or the copy staged during a rotation (`pending`).
     func writeFormatV2Rollback(_ bytes: Data, pending: Bool) throws
     /// R5: the staged copy replaces `vault.v2.rollback`, then the folder is flushed.
     func promotePendingFormatV2Rollback() throws
     /// A full flush of the folder. True once everything renamed or removed in it before is
-    /// durable; false when the volume cannot flush a folder, or the flush failed. What may only
-    /// follow a commit (R5, removing a restored copy) waits for true.
+    /// durable, and on a volume that cannot flush a folder at all, where nothing more certain is
+    /// coming (as for `writeDurably`); false only when the flush failed. What may only follow a
+    /// commit (R5, R7, removing a restored copy) waits for true.
     func synchronizeFormatV2Folder() -> Bool
     func removeFormatV2Rollback(pending: Bool) throws
     /// After `vault.v2` with `header` (authenticated) was opened by a session that writes: what
@@ -366,6 +368,22 @@ nonisolated struct VaultFolderClassifier {
         let url = directory.appendingPathComponent(Self.rollbackName(pending: pending), isDirectory: false)
         guard let data = try? fileSystem.readData(at: url, upToCount: Self.headerProbeLength) else { return nil }
         return Self.header(fromPrefix: data, kind: .rollback)?.preamble
+    }
+
+    /// The header of a rollback copy as far as its first bytes go: unauthenticated, for display
+    /// only (when it was taken). Nil when there is none or it does not parse.
+    func probeRollbackHeader(pending: Bool) -> VaultFormatV2.Header? {
+        let url = directory.appendingPathComponent(Self.rollbackName(pending: pending), isDirectory: false)
+        guard let data = try? fileSystem.readData(at: url, upToCount: Self.headerProbeLength) else { return nil }
+        return try? Self.header(fromPrefix: data, kind: .rollback)?.decodeHeaderBeforeAuthentication()
+    }
+
+    /// The unauthenticated preamble of any format 2 file in the folder by that name, a vault file
+    /// or a rollback copy (a temporary one included), from its first bytes only, or nil.
+    func probePreamble(ofFileNamed name: String) -> VaultFormatV2.Preamble? {
+        let url = directory.appendingPathComponent(name, isDirectory: false)
+        guard let data = try? fileSystem.readData(at: url, upToCount: Self.headerProbeLength) else { return nil }
+        return (Self.header(fromPrefix: data, kind: .vault) ?? Self.header(fromPrefix: data, kind: .rollback))?.preamble
     }
 
     static func rollbackName(pending: Bool) -> String {

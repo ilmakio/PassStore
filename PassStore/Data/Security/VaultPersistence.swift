@@ -15,6 +15,12 @@ enum VaultCryptoError: LocalizedError, Equatable {
     case incorrectPassword
     case incorrectCurrentPassword
     case newPasswordMustDiffer
+    /// The new password chosen for a copy from before a key change opens that copy: it is a
+    /// password replaced since (design §5.2).
+    case retiredPasswordReused
+    /// A wrong master password was entered too often too quickly; the same delay as the lock
+    /// screen's.
+    case tooManyFailedAttempts(retryAfterSeconds: Int)
     case securityOperationInProgress
     case unsupportedVaultVersion
     case vaultContentsTooLarge
@@ -88,6 +94,10 @@ enum VaultCryptoError: LocalizedError, Equatable {
             "That is not your current master password."
         case .newPasswordMustDiffer:
             "The new password must be different from the current password."
+        case .retiredPasswordReused:
+            "This is a password you replaced. Choose a new one."
+        case let .tooManyFailedAttempts(seconds):
+            "Too many failed attempts. Try again in \(seconds)s."
         case .securityOperationInProgress:
             "Wait for the current security operation to finish, then try again."
         case .unsupportedVaultVersion:
@@ -1333,9 +1343,17 @@ final class FileEncryptedVaultStore: EncryptedVaultStore, RelocatableVaultStore 
             .map { directory.appendingPathComponent($0, isDirectory: false) }
             .filter { url in
                 guard let age else { return true }
-                guard let modified = fileSystem.linkStatus(at: url)?.modified else { return false }
-                return Date().timeIntervalSince(modified) >= age
+                return isOlder(url, than: age)
             }
+    }
+
+    private func isOlder(_ url: URL, than age: TimeInterval) -> Bool {
+        guard let modified = fileSystem.linkStatus(at: url)?.modified else { return false }
+        return Date().timeIntervalSince(modified) >= age
+    }
+
+    private func isOlderThanStaleAge(_ url: URL) -> Bool {
+        isOlder(url, than: Self.staleTemporaryFileAge)
     }
 
     /// How old a temporary file must be before housekeeping treats it as a crash leftover.
@@ -2013,7 +2031,9 @@ extension FileEncryptedVaultStore: FormatV2VaultSource {
     }
 
     func formatV2RollbackDate() -> Date? {
-        fileSystem.modificationDate(at: formatV2RollbackURL(pending: false))
+        // When the copy was taken, from its header: a rotation re-seals the copy and keeps that
+        // date, while the file's own date is then the rotation's.
+        folderClassifier().probeRollbackHeader(pending: false)?.savedAt
     }
 
     func writeFormatV2Rollback(_ bytes: Data, pending: Bool) throws {
@@ -2026,7 +2046,15 @@ extension FileEncryptedVaultStore: FormatV2VaultSource {
     }
 
     func synchronizeFormatV2Folder() -> Bool {
-        (try? fileSystem.synchronizeDirectory(at: directoryURL, .full)) == true
+        do {
+            // False from the call itself: the volume cannot flush a folder at all (some SMB and
+            // AFP shares). Waiting for a flush that never comes would leave R5 and R7 undone for
+            // good, so this goes ahead, as `writeDurably` does there.
+            _ = try fileSystem.synchronizeDirectory(at: directoryURL, .full)
+            return true
+        } catch {
+            return false
+        }
     }
 
     func removeFormatV2Rollback(pending: Bool) throws {
@@ -2066,9 +2094,16 @@ extension FileEncryptedVaultStore: FormatV2VaultSource {
             if retiredPreV2 { try? removeExistingFiles([preV2URL]) }
         }
         // Interrupted format 2 writes. Only names a format 2 write gives its temporary files, and
-        // only old ones: a fresh one may be another Mac's save in progress.
-        let leftovers = leftoverTemporaryFiles(olderThan: Self.staleTemporaryFileAge)
+        // only old ones: a fresh one may be another Mac's save in progress. One of this vault
+        // under a retired key goes at once: no write under that key can still succeed (the
+        // writer invariant refuses it), and the file opens for whoever holds that key.
+        let leftovers = leftoverTemporaryFiles()
             .filter { VaultArtifacts.isFormatV2TemporaryFile($0.lastPathComponent) }
+            .filter { url in
+                isOlderThanStaleAge(url) || classifier.probePreamble(ofFileNamed: url.lastPathComponent).map {
+                    $0.vaultID == header.vaultID && $0.keyEpoch < header.keyEpoch
+                } == true
+            }
         try? removeExistingFiles(leftovers)
     }
 

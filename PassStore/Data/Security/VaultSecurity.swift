@@ -820,16 +820,16 @@ final class VaultSessionManager {
             // The inspection reads all of `vault.v2`: off the main actor.
             if case let .formatV2(container, package) = try await storedFormatOffMain() {
                 let opened = try await formatV2Reader.openOffMain(container, password: password)
-                let rotation: VaultFormatV2PreparedRotation?
                 do {
-                    try requireCurrentSecurityOperation(operation, expectedState: .locked)
-                    rotation = await prepareOlderKeyRotationOffMain(for: opened, password: password)
                     try requireCurrentSecurityOperation(operation, expectedState: .locked)
                 } catch {
                     opened.key.wipe()
                     throw error
                 }
-                applyFormatV2Unlock(opened, headerBytes: container.headerBytes, package: package, withPassword: true, olderKeyRotation: rotation)
+                applyFormatV2Unlock(
+                    opened, headerBytes: container.headerBytes, package: package, withPassword: true,
+                    olderKey: olderKeyRotationInputs(for: opened)
+                )
                 if lockState == .unlocked {
                     await rewrapFormatV2SlotIfBelowFloor(password: password, operation: operation)
                 }
@@ -887,15 +887,10 @@ final class VaultSessionManager {
         do {
             if case let .formatV2(container, package) = try storedFormat() {
                 let opened = try formatV2Reader.open(container, password: password)
-                // Only a copy from before a key change needs one; without it the copy can only be
-                // declined, as when preparing it failed.
-                let rotation = olderKeyRotationInputs(for: opened).flatMap { inputs in
-                    try? VaultFormatV2PreparedRotation.prepare(
-                        inputs.vault, currentPassword: password, newPassword: password, newEpoch: inputs.newEpoch,
-                        policy: formatV2Reader.policy, rollback: Result { try inputs.classifier.readRollbackContainer(pending: false) }
-                    )
-                }
-                applyFormatV2Unlock(opened, headerBytes: container.headerBytes, package: package, withPassword: true, olderKeyRotation: rotation)
+                applyFormatV2Unlock(
+                    opened, headerBytes: container.headerBytes, package: package, withPassword: true,
+                    olderKey: olderKeyRotationInputs(for: opened)
+                )
                 if lockState == .unlocked, let vault = formatV2SlotBelowFloor() {
                     commitFormatV2Rewrap(try? VaultFormatV2.rewrap(vault, password: password, policy: formatV2Reader.policy), of: vault)
                 }
@@ -1289,22 +1284,50 @@ final class VaultSessionManager {
 
     /// Nil when a password attempt is allowed, otherwise the message to show.
     private func lockoutMessage() -> String? {
+        lockoutRemainingSeconds().map { VaultCryptoError.tooManyFailedAttempts(retryAfterSeconds: $0).localizedDescription }
+    }
+
+    private func lockoutRemainingSeconds() -> Int? {
         guard failedPasswordAttempts > 0, let lastFailed = lastFailedAttemptAt else { return nil }
         let required = Self.lockoutDelays.first { failedPasswordAttempts >= $0.threshold }?.delay ?? 0
         let elapsed = Date().timeIntervalSince(lastFailed)
         // A clock moved backwards would otherwise lock the owner out indefinitely.
         guard elapsed >= 0, elapsed < required else { return nil }
-        let remaining = Int((required - elapsed).rounded(.up))
-        return "Too many failed attempts. Try again in \(remaining)s."
+        return Int((required - elapsed).rounded(.up))
     }
 
     private func registerFailedAttempt() {
+        recordFailedAttempt()
+        lastErrorMessage = "Incorrect password or corrupted vault."
+    }
+
+    private func recordFailedAttempt() {
         failedPasswordAttempts = min(failedPasswordAttempts + 1, 5)
         lastFailedAttemptAt = Date()
         defaults.set(failedPasswordAttempts, forKey: LockoutKeys.attempts)
         defaults.set(lastFailedAttemptAt, forKey: LockoutKeys.lastAttempt)
-        lastErrorMessage = "Incorrect password or corrupted vault."
     }
+
+    /// A master password typed into an unlocked window (P2's "Enter New Password…", "Rotate Vault
+    /// Key…", a password change) is a guess like one on the lock screen: it waits out the same
+    /// delay, and a wrong one counts towards it (part 7 review, F4).
+    private func requireNoPasswordLockout() throws {
+        if let seconds = lockoutRemainingSeconds() { throw VaultCryptoError.tooManyFailedAttempts(retryAfterSeconds: seconds) }
+    }
+
+    /// Counts `error` towards the delay when it says the password was wrong; anything else (a disk
+    /// error, another vault) is not a guess.
+    private func countPasswordGuess(_ error: Error) {
+        switch error as? VaultCryptoError {
+        case .incorrectPassword, .incorrectCurrentPassword: recordFailedAttempt()
+        default: break
+        }
+    }
+
+#if DEBUG
+    /// Reads the delay state back from the preferences, so a test can set it without waiting.
+    func reloadLockoutStateForTests() { restoreLockoutState() }
+#endif
 
     /// Disk/permission failures are operational errors, not guesses at the password. Counting
     /// them towards the brute-force delay can lock the owner out while the correct password is
@@ -2116,9 +2139,17 @@ private struct PendingFormatV2Version {
     /// When it was offered. One the owner leaves alone is discarded, with its key and contents,
     /// after the auto-lock interval, like an unlocked session would be locked.
     let offeredAt: ContinuousClock.Instant
-    /// A copy from before a key change, found at a password unlock: the rotation that makes it
-    /// the current vault if the owner uses it (design §5.2), prepared while the password was here.
-    var rotation: VaultFormatV2PreparedRotation?
+    /// A copy from before a key change, found at a password unlock: what the rotation that makes
+    /// it the current vault needs besides the new password the owner then chooses (design §5.2).
+    let olderKey: OlderKeyRotationInputs?
+}
+
+/// A copy from before a key change, opened by a password unlock that writes: its proven key and
+/// slot, the epoch of the new key that would make it current, and its folder.
+private struct OlderKeyRotationInputs: Sendable {
+    let vault: VaultFormatV2.UnlockedVault
+    let newEpoch: UInt32
+    let classifier: VaultFolderClassifier
 }
 
 /// A sealed write waiting for its S1 check (S0 done).
@@ -2208,11 +2239,10 @@ extension VaultSessionManager {
         headerBytes: Data,
         package: VaultFolderPackageState,
         withPassword: Bool,
-        olderKeyRotation: VaultFormatV2PreparedRotation? = nil
+        olderKey: OlderKeyRotationInputs? = nil
     ) {
         discardPendingVersion()
         guard settings.writesVaultFormatV2 else {
-            olderKeyRotation?.wipe()
             applyReadOnlyFormatV2Unlock(opened, headerBytes: headerBytes, withPassword: withPassword)
             return
         }
@@ -2223,10 +2253,9 @@ extension VaultSessionManager {
         clearLockout()
         guard freshness == .accept else {
             offer(opened, headerBytes: headerBytes, freshness: freshness, record: record,
-                  package: package, withPassword: withPassword, isAtUnlock: true, rotation: olderKeyRotation)
+                  package: package, withPassword: withPassword, isAtUnlock: true, olderKey: olderKey)
             return
         }
-        olderKeyRotation?.wipe()
         activateFormatV2(opened, headerBytes: headerBytes, package: package, withPassword: withPassword)
     }
 
@@ -2356,8 +2385,15 @@ extension VaultSessionManager {
             return nil
         } catch {
             formatV2LocalState.removeTouchIDFlag(for: vaultID)
-            try? keys.deleteFormatV2Key(vaultID: vaultID)
             settings.biometricsEnabled = false
+            // The item is replaced by deleting it, then adding the new one: when the delete is what
+            // failed, the item may still hold an earlier key (after a rotation, the retired one).
+            // Touch ID is off now, so every password unlock tries to remove it again.
+            do {
+                try keys.deleteFormatV2Key(vaultID: vaultID)
+            } catch let removal {
+                return "Touch ID is turned off for this vault: \(error.localizedDescription) Its Keychain item could not be removed and may still hold the vault's previous key (\(removal.localizedDescription)). PassStore tries again at every unlock; you can also delete the PassStore item in Keychain Access."
+            }
             return error.localizedDescription
         }
     }
@@ -2437,24 +2473,24 @@ extension VaultSessionManager {
         package: VaultFolderPackageState?,
         withPassword: Bool,
         isAtUnlock: Bool,
-        rotation: VaultFormatV2PreparedRotation? = nil
+        olderKey: OlderKeyRotationInputs? = nil
     ) {
+        let olderKey = freshness == .olderKey && isAtUnlock ? olderKey : nil
         pendingFormatV2Version = PendingFormatV2Version(
             opened: opened,
             headerBytes: headerBytes,
             package: package,
             withPassword: withPassword,
             offeredAt: .now,
-            rotation: freshness == .olderKey ? rotation : nil
+            olderKey: olderKey
         )
-        if freshness != .olderKey { rotation?.wipe() }
         pendingVersionDecision = VaultVersionDecision(
             freshness: freshness,
             header: opened.header,
             record: record,
             writerID: formatV2Writer.writerIDBytes,
             isAtUnlock: isAtUnlock,
-            rotates: rotation != nil
+            rotates: olderKey != nil
         )
         lastErrorMessage = nil
     }
@@ -2462,33 +2498,82 @@ extension VaultSessionManager {
     /// Uses the version `pendingVersionDecision` describes: unlocks with it, or, after "Use the
     /// Other Version", replaces this session's contents with it. Either way this Mac's record
     /// then points at it.
-    func useOfferedVaultVersion() {
-        guard let pending = pendingFormatV2Version, let decision = pendingVersionDecision, decision.canUseIt else { return }
+    ///
+    /// A copy from before a key change (`decision.rotates`) needs a new password:
+    /// `useOfferedVaultVersion(newPassword:)`. This then does nothing.
+    ///
+    /// - Returns: false after "Use the Other Version" when the folder holds yet another version
+    ///   by now (a "Keep My Version" in between): adopting the offered one would base the next
+    ///   save on a file that is no longer there (PR 6 review, F3). The caller then reads the folder
+    ///   again, off the main actor and reporting what it finds (`reloadFromDiskInBackground`,
+    ///   part 7 review, N5); nothing here reads all of `vault.v2`.
+    @discardableResult
+    func useOfferedVaultVersion() -> Bool {
+        guard let pending = pendingFormatV2Version, let decision = pendingVersionDecision, decision.canUseIt,
+              !decision.rotates else { return true }
         pendingFormatV2Version = nil
         pendingVersionDecision = nil
         if decision.isAtUnlock {
             guard lockState == .locked else {
                 pending.opened.key.wipe()
-                pending.rotation?.wipe()
-                return
+                return true
             }
-            if let rotation = pending.rotation {
-                useFormatV2VersionFromBeforeAKeyChange(pending, rotation: rotation)
-            } else {
-                activateFormatV2(pending.opened, headerBytes: pending.headerBytes, package: pending.package, withPassword: pending.withPassword)
-            }
-        } else if lockState == .unlocked, formatV2Session != nil {
-            // The folder may hold yet another version by now (a "Keep My Version" in between):
-            // adopting the offered one would base the next save on a file that is no longer
-            // there. Look again instead (PR 6 review, F3).
-            var onDisk: Data?
-            if let source = formatV2Source, let header = try? source.readFormatV2Header() { onDisk = header.headerBytes }
-            guard onDisk == pending.headerBytes else {
-                try? reloadFormatV2FromDisk()
-                return
-            }
-            adoptFormatV2Version(pending.opened, headerBytes: pending.headerBytes)
+            activateFormatV2(pending.opened, headerBytes: pending.headerBytes, package: pending.package, withPassword: pending.withPassword)
+            return true
         }
+        guard lockState == .unlocked, formatV2Session != nil else { return true }
+        var onDisk: Data?
+        if let source = formatV2Source, let header = try? source.readFormatV2Header() { onDisk = header.headerBytes }
+        guard onDisk == pending.headerBytes else { return false }
+        adoptFormatV2Version(pending.opened, headerBytes: pending.headerBytes)
+        return true
+    }
+
+    /// True while the version waiting at unlock is a copy from before a key change that the owner
+    /// chose to use, and the new password it needs is being asked for (part 7 review, N1).
+    var offeredVersionNeedsNewPassword: Bool {
+        pendingFormatV2Version?.olderKey != nil && pendingVersionDecision?.rotates == true
+    }
+
+    /// "Use This Version" for a copy from before a key change (§5.2): it becomes the first write
+    /// under a new key kept under `newPassword`, and the vault unlocks with that.
+    ///
+    /// The password that opened the copy is not reused: it was current when the copy was saved,
+    /// may have been replaced since, and whoever put the copy back may know it. A `newPassword`
+    /// that opens the copy throws `retiredPasswordReused`. That, and anything else thrown before
+    /// the copy is used, leaves it waiting, so the owner can try another password or decline.
+    /// Afterwards the copy is used or, on a failure, the vault stays locked with the folder
+    /// unchanged, and the error is thrown.
+    func useOfferedVaultVersion(newPassword: String) async throws {
+        guard !isBusy, lockState == .locked, let pending = pendingFormatV2Version, let inputs = pending.olderKey,
+              pendingVersionDecision?.rotates == true else {
+            throw VaultCryptoError.vaultLocked
+        }
+        guard !newPassword.isEmpty else { throw VaultCryptoError.emptyPassword }
+        guard newPassword.count >= Self.minimumPasswordLength else {
+            throw VaultCryptoError.passwordTooShort(Self.minimumPasswordLength)
+        }
+        let operation = beginExclusiveSecurityOperation()
+        isBusy = true
+        defer { finishExclusiveSecurityOperation(operation) }
+        let policy = formatV2Reader.policy
+        // Two Argon2id runs off the main actor: the check against the copy's password, the new slot.
+        let prepared = try await Task.detached(priority: .userInitiated) {
+            try VaultFormatV2PreparedRotation.prepare(
+                replacing: inputs.vault, newPassword: newPassword, newEpoch: inputs.newEpoch, policy: policy,
+                rollback: Result { try inputs.classifier.readRollbackContainer(pending: false) }
+            )
+        }.value
+        do {
+            try requireCurrentSecurityOperation(operation, expectedState: .locked)
+            guard pendingFormatV2Version?.opened.key === pending.opened.key else { throw CancellationError() }
+        } catch {
+            prepared.wipe()
+            throw error
+        }
+        pendingFormatV2Version = nil
+        pendingVersionDecision = nil
+        try useFormatV2VersionFromBeforeAKeyChange(pending, rotation: prepared)
     }
 
     /// Declines it. At unlock the vault stays locked; after "Use the Other Version" the session
@@ -2508,7 +2593,6 @@ extension VaultSessionManager {
         if let pending = pendingFormatV2Version, pending.opened.key !== formatV2Session?.key {
             pending.opened.key.wipe()
         }
-        pendingFormatV2Version?.rotation?.wipe()
         pendingFormatV2Version = nil
         pendingVersionDecision = nil
     }
@@ -2850,10 +2934,15 @@ extension VaultSessionManager {
     /// `vault.v2.rollback`: this session's contents and settings, sealed under the vault key.
     /// Never under a key the folder's vault no longer uses: whoever holds the retired key would
     /// open the current contents with it.
+    ///
+    /// Refused while a security operation runs (part 7 review, N4): a rotation re-seals the copy
+    /// it read before its Argon2id runs and puts that one in place at its commit, so a copy written
+    /// meanwhile would be replaced, and the import that follows it would lose its undo.
     private func writeFormatV2RollbackCopy() throws {
         guard let session = formatV2Session, let vault = session.vault, let source = formatV2Source else {
             throw VaultCryptoError.vaultLocked
         }
+        guard !isBusy else { throw VaultCryptoError.securityOperationInProgress }
         try memoryStore.requireWritable()
         let onDisk: VaultFormatV2.Container?
         do {
@@ -2949,6 +3038,7 @@ extension VaultSessionManager {
             throw VaultCryptoError.vaultLocked
         }
         try memoryStore.requireWritable()
+        try requireNoPasswordLockout()
         let operation = beginExclusiveSecurityOperation()
         isBusy = true
         defer { finishExclusiveSecurityOperation(operation) }
@@ -2959,16 +3049,23 @@ extension VaultSessionManager {
         let policy = formatV2Reader.policy
         let classifier = source.folderClassifier()
         // R0–R1 off the main actor: two Argon2id runs, and the rollback copy re-sealed.
-        let prepared = try await Task.detached(priority: .userInitiated) {
-            try VaultFormatV2PreparedRotation.prepare(
-                vault,
-                currentPassword: currentPassword,
-                newPassword: newPassword,
-                newEpoch: newEpoch,
-                policy: policy,
-                rollback: Result { try classifier.readRollbackContainer(pending: false) }
-            )
-        }.value
+        let prepared: VaultFormatV2PreparedRotation
+        do {
+            prepared = try await Task.detached(priority: .userInitiated) {
+                try VaultFormatV2PreparedRotation.prepare(
+                    vault,
+                    currentPassword: currentPassword,
+                    newPassword: newPassword,
+                    newEpoch: newEpoch,
+                    policy: policy,
+                    rollback: Result { try classifier.readRollbackContainer(pending: false) }
+                )
+            }.value
+        } catch {
+            countPasswordGuess(error)
+            throw error
+        }
+        clearLockout()
         let current: FormatV2Session
         do {
             try requireCurrentSecurityOperation(operation, expectedState: .unlocked)
@@ -3090,64 +3187,52 @@ extension VaultSessionManager {
     // MARK: A copy from before a key change (§5.2)
 
     /// What a rotation needs when a password unlock finds a copy from before a key change, or
-    /// nil when it finds anything else.
-    private func olderKeyRotationInputs(
-        for opened: VaultFormatV2Reader.Opened
-    ) -> (vault: VaultFormatV2.UnlockedVault, newEpoch: UInt32, classifier: VaultFolderClassifier)? {
+    /// nil when it finds anything else. Nothing expensive: the rotation itself waits for the new
+    /// password the owner chooses if they use the copy.
+    private func olderKeyRotationInputs(for opened: VaultFormatV2Reader.Opened) -> OlderKeyRotationInputs? {
         guard settings.writesVaultFormatV2, opened.access == .readWrite,
               case let .proven(vault) = opened.slotState, let source = formatV2Source,
               let record = formatV2LocalState.seenRecord(for: opened.header.vaultID),
               record.freshness(of: opened.header) == .olderKey,
               let newEpoch = try? Self.nextEpoch(after: record.epoch, opened.header.keyEpoch) else { return nil }
-        return (vault, newEpoch, source.folderClassifier())
+        return OlderKeyRotationInputs(vault: vault, newEpoch: newEpoch, classifier: source.folderClassifier())
     }
 
-    /// The rotation that would make such a copy current, prepared off the main actor while the
-    /// password is still here (two Argon2id runs, only in this rare case). Nil when it is not
-    /// needed or could not be prepared: the copy can then only be declined.
-    private func prepareOlderKeyRotationOffMain(
-        for opened: VaultFormatV2Reader.Opened,
-        password: String
-    ) async -> VaultFormatV2PreparedRotation? {
-        guard let inputs = olderKeyRotationInputs(for: opened) else { return nil }
-        let policy = formatV2Reader.policy
-        return try? await Task.detached(priority: .userInitiated) {
-            try VaultFormatV2PreparedRotation.prepare(
-                inputs.vault, currentPassword: password, newPassword: password, newEpoch: inputs.newEpoch,
-                policy: policy, rollback: Result { try inputs.classifier.readRollbackContainer(pending: false) }
-            )
-        }.value
-    }
-
-    /// "Use This Version" for a copy from before a key change: it becomes the first write under
-    /// a new key (accepting forces a rotation, §5.2), and the vault unlocks with that. The older
-    /// key is never written with. Any failure leaves the vault locked and the folder unchanged.
+    /// The copy from before a key change becomes the first write under a new key (accepting
+    /// forces a rotation, §5.2), and the vault unlocks with that. The older key is never written
+    /// with. A failure leaves the vault locked and the folder unchanged, and is thrown.
     private func useFormatV2VersionFromBeforeAKeyChange(
         _ pending: PendingFormatV2Version,
         rotation prepared: VaultFormatV2PreparedRotation
-    ) {
+    ) throws {
         let old = pending.opened
         defer { old.key.wipe() }
+        // The history entry rides along in the first write under the new key, as for any change.
+        var snapshot = old.snapshot
+        snapshot.masterPasswordHistory.insert(MasterPasswordChangeEntry(kind: .changed), at: 0)
+        snapshot.masterPasswordHistory = Array(snapshot.masterPasswordHistory.prefix(VaultMemoryStore.masterPasswordHistoryLimit))
         let sealed: VaultFormatV2.SealedFile
         do {
             sealed = try commitFormatV2Rotation(
                 prepared,
-                snapshot: old.snapshot,
+                snapshot: snapshot,
                 replacing: old.header,
                 expected: pending.headerBytes,
                 generationFloor: generationFloor(for: old.header),
-                changesPassword: false
+                // The password changes: the copy's own is not kept (part 7 review, N1).
+                changesPassword: true
             )
         } catch {
-            // Not unlocked, so nothing to keep for the conflict alert: the error says why.
+            // Not unlocked, so nothing to keep for the conflict alert: the error says why, on the
+            // lock screen too.
             foreignChange = nil
             lastErrorMessage = error.localizedDescription
-            return
+            throw error
         }
         let notice = lastErrorMessage
         let newVault = prepared.rotation.vault
         let opened = VaultFormatV2Reader.Opened(
-            snapshot: old.snapshot,
+            snapshot: snapshot,
             header: sealed.header,
             key: newVault.key,
             slotState: .proven(newVault),
@@ -3175,15 +3260,23 @@ extension VaultSessionManager {
             throw VaultCryptoError.vaultLocked
         }
         try requireWritableSession()
+        try requireNoPasswordLockout()
         let operation = beginExclusiveSecurityOperation()
         isBusy = true
         defer { finishExclusiveSecurityOperation(operation) }
         let classifier = source.folderClassifier()
         let reader = formatV2Reader
-        let opened = try await Task.detached(priority: .userInitiated) {
-            guard let container = try Self.readFormatV2Container(classifier) else { throw VaultCryptoError.vaultFileMissing }
-            return try reader.open(container, password: password)
-        }.value
+        let opened: VaultFormatV2Reader.Opened
+        do {
+            opened = try await Task.detached(priority: .userInitiated) {
+                guard let container = try Self.readFormatV2Container(classifier) else { throw VaultCryptoError.vaultFileMissing }
+                return try reader.open(container, password: password)
+            }.value
+        } catch {
+            countPasswordGuess(error)
+            throw error
+        }
+        clearLockout()
         let vault: VaultFormatV2.UnlockedVault
         do {
             try requireCurrentSecurityOperation(operation, expectedState: .unlocked)

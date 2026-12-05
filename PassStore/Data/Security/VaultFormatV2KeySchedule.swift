@@ -734,10 +734,34 @@ nonisolated extension VaultFormatV2 {
         policy: KDFPolicy,
         entropy: inout Entropy
     ) throws -> KeyRotation {
+        try rotate(vault, verifying: currentPassword, newPassword: newPassword, newEpoch: newEpoch, policy: policy, entropy: &entropy)
+    }
+
+    /// `rotate` for a vault whose password slot the unlock still in progress has just proven,
+    /// with no current password to check again: a copy from before a key change, made current
+    /// under a password the owner chooses then (§5.2). One Argon2id run.
+    static func rotate(
+        proven vault: UnlockedVault,
+        newPassword: String,
+        newEpoch: UInt32,
+        policy: KDFPolicy = .production
+    ) throws -> KeyRotation {
+        var entropy = Entropy.system
+        return try rotate(vault, verifying: nil, newPassword: newPassword, newEpoch: newEpoch, policy: policy, entropy: &entropy)
+    }
+
+    private static func rotate(
+        _ vault: UnlockedVault,
+        verifying currentPassword: String?,
+        newPassword: String,
+        newEpoch: UInt32,
+        policy: KDFPolicy,
+        entropy: inout Entropy
+    ) throws -> KeyRotation {
         guard newEpoch > vault.key.epoch else { throw VaultFormatV2Error.invalidArgument }
         var newBytes = try passwordBytes(newPassword)
         defer { SensitiveBytes.zero(&newBytes) }
-        try verifyPassword(currentPassword, for: vault, policy: policy)
+        if let currentPassword { try verifyPassword(currentPassword, for: vault, policy: policy) }
         let parameters = policy.parameters(replacing: vault.provenSlot.kdf)
         let key = try VaultKey(
             material: try entropy.secret(count: vaultKeyLength),

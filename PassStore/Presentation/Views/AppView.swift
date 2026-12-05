@@ -247,7 +247,7 @@ struct AppView: View {
     /// A vault alert button. The default one gets `.defaultAction`, which SwiftUI alerts on macOS
     /// use for Return, so it does not depend on how the roles happen to be ordered.
     @ViewBuilder
-    fileprivate static func alertButton(_ action: VaultAlertAction, perform: @escaping () -> Void) -> some View {
+    static func alertButton(_ action: VaultAlertAction, perform: @escaping () -> Void) -> some View {
         let role: ButtonRole? = switch action.role {
         case .plain: nil
         case .destructive: .destructive
@@ -265,6 +265,8 @@ struct AppView: View {
         case .keepMyVersion, .saveAgain: viewModel.overwriteVaultOnDisk()
         case .useOtherVersion: viewModel.reloadVaultFromDisk()
         case .lock: viewModel.lockAfterForeignVaultChange()
+        case .confirmLock: viewModel.isConfirmingLockWithoutSaving = true
+        case .cancel: break
         case .decideLater: viewModel.dismissForeignVaultChangeNotice()
         case .enterNewPassword: viewModel.isEnteringChangedVaultPassword = true
         case .saveBackupThenLock: viewModel.saveChangesAsBackupThenLock()
@@ -4142,11 +4144,13 @@ private struct VaultFileAlerts: ViewModifier {
             }
             // §5.2: a version older than, or parallel to, the one this Mac opened last. On the lock
             // screen, or after "Use the Other Version". Declining is the default.
+            // While the new password for a copy from before a key change is asked for, the
+            // decision stays: the sheet below is its next step, not a dismissal.
             .alert(
                 viewModel.vaultVersionDecision?.title ?? "",
                 isPresented: Binding(
-                    get: { viewModel.vaultVersionDecision != nil },
-                    set: { if !$0 { viewModel.declineOfferedVaultVersion() } }
+                    get: { viewModel.vaultVersionDecision != nil && !viewModel.isChoosingPasswordForOfferedVersion },
+                    set: { if !$0, !viewModel.isChoosingPasswordForOfferedVersion { viewModel.declineOfferedVaultVersion() } }
                 ),
                 presenting: viewModel.vaultVersionDecision
             ) { decision in
@@ -4156,9 +4160,6 @@ private struct VaultFileAlerts: ViewModifier {
             } message: { decision in
                 Text(decision.message)
             }
-            // P2 "Enter New Password…".
-            .sheet(isPresented: $viewModel.isEnteringChangedVaultPassword) {
-                ChangedVaultPasswordSheet(viewModel: viewModel)
-            }
+            .modifier(VaultKeySheets(viewModel: viewModel, perform: perform))
     }
 }
