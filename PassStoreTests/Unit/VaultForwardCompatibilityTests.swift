@@ -392,7 +392,7 @@ struct VaultForwardCompatibilityTests {
 
     @Test func aReadOnlySessionShowsEverythingAndWritesNothing() throws {
         let store = VaultMemoryStore()
-        let repository = SecretItemRepository(store: store)
+        let repository = SecretItemRepository(store: store) { .unrestricted }
         var writes = 0
         let readOnly = VaultSessionAccess.readOnly(featureName: "vault.audit-log", minimumAppVersion: "2.1")
         let refusal = VaultCryptoError.vaultIsReadOnly(featureName: "vault.audit-log", minimumAppVersion: "2.1")

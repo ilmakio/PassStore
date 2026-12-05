@@ -69,6 +69,14 @@ nonisolated struct SharingImportPlan: Sendable {
     var unchangedCount: Int { entries.filter { $0.change == .unchanged }.count }
     var hasChanges: Bool { !newItems.isEmpty || !updatedItems.isEmpty }
 
+    /// Whether writing this plan stores Key Pair items or templates, which only a vault that
+    /// allows `.keyPairs` may hold. New items and templates are appended to the snapshot directly,
+    /// past the item repository's check, so the import asks this itself.
+    var needsKeyPairs: Bool {
+        let types = newItems.map(\.typeRawValue) + updatedItems.map(\.typeRawValue) + templatesToAdd.map(\.itemTypeRawValue)
+        return types.contains { SecretItemType(rawValue: $0)?.requiredFormatFeature == .keyPairs }
+    }
+
     /// - Parameters:
     ///   - current: this vault, trash included.
     ///   - incoming: the opened share's snapshot, already sanitised and normalised.

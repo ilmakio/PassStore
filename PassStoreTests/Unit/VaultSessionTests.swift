@@ -44,7 +44,7 @@ struct VaultSessionTests {
         )
 
         session.createVaultSynchronously(password: "original-password")
-        let repository = SecretItemRepository(store: memoryStore)
+        let repository = SecretItemRepository(store: memoryStore) { .unrestricted }
         _ = try repository.saveItem(SecretItemDraft(
             title: "Survives Rotation",
             type: .generic,

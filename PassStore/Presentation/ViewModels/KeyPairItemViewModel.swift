@@ -213,8 +213,9 @@ extension VaultViewModel {
     }
 
     /// Vault › Generate Key Pair… and the palette: the new-item sheet, already set to Key Pair.
+    /// Stays enabled on a format 1 vault, so choosing it explains why it cannot be used yet.
     func beginKeyPairGeneration() {
-        guard canGenerateKeyPair else { return }
+        guard canGenerateKeyPair, requireFeature(.keyPairs) else { return }
         activeSheet = .newKeyPair
     }
 

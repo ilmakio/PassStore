@@ -22,14 +22,11 @@ struct SharingFlowTests {
     }
 
     private func makeParty(_ name: String) -> Party {
-        let defaults = UserDefaults(suiteName: "SharingFlow-\(name)-\(UUID().uuidString)")!
-        let container = AppContainer(
-            inMemory: true,
-            defaults: defaults,
-            keyStore: InMemoryVaultKeyStore(isBiometricHardwareAvailable: false),
-            encryptedVaultStore: InMemoryEncryptedVaultStore()
-        )
-        container.sessionManager.createVaultSynchronously(password: "test-password")
+        // Sharing needs a format 2 vault, but importing a share needs a rollback copy, which
+        // format 2 cannot write yet. So these run on format 1 with the gate open; the gate itself,
+        // and sharing on a real format 2 vault, are `VaultFormatGateTests`.
+        let container = FormatTestContainers.formatV1("SharingFlow-\(name)")
+        container.featureGate.treatsFormat1AsFormat2ForTesting = true
         let vault = VaultViewModel(container: container)
         let clipboard = Clipboard()
         vault.sharing.writeToPasteboard = { clipboard.copied.append($0) }
