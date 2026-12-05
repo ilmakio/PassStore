@@ -47,6 +47,27 @@ All notable changes to PassStore are documented here.
 - **Setup can open a vault that already exists.** Open an existing vault… on the first screen opens
   a vault in a folder — one another Mac syncs, say — with its own password, without creating a new
   vault first.
+- **Terminal access and an SSH agent (Labs, off by default).** Both are turned on in the new
+  Settings › Terminal tab and work only in a signed build; the App Store variant leaves them out.
+  - **The `passstore` command** asks PassStore for vault values from a terminal: `status`, `list`,
+    `get`, `copy`, `run` (start a command with variables from the vault in its environment) and
+    `scan` (look for vault values in files, or in what is staged for the next commit, for a
+    pre-commit hook). It ships inside the app; `passstore install` puts a link to it on your PATH,
+    so updates of the app update the command. Every request is approved in PassStore.
+  - **The SSH agent** offers keys from Key Pair and Server / SSH items to `ssh`, `git` and
+    `ssh-keygen -Y sign` at `~/.passstore/agent.sock`. Only the keys you choose are offered. Each
+    signature asks by default; a key can instead allow ten minutes in the same terminal. Private
+    keys never leave PassStore, and forwarded connections get no keys.
+  - **PassStore Agent** is a small background helper inside the app that lets the command and
+    `ssh` reach the sandboxed app. It holds no secret and never sees a request or a value of the
+    command. It is registered as a background item only while one of the two features is on, and
+    removed when both are off.
+  - **The Terminal settings tab** turns each feature on after a confirmation, shows the
+    background item's state, gives the install command and the SSH configuration lines, and
+    chooses, per key, whether the SSH agent offers it and how it asks. Offering a key, allowing
+    the ten-minute window or allowing the login password instead of Touch ID asks for Touch ID or
+    the password first. These choices are kept in the keychain, so a feature turned on with
+    `defaults write` stays off until it is confirmed in Settings.
 
 ### Changed
 

@@ -113,3 +113,62 @@ The canonical **user-facing** security write-up (threat model, session, clipboar
 | `.pstore` export/import | `PassStore/Data/ImportExport/VaultTransfer.swift` |
 | Sharing format and service | `PassStore/Domain/Sharing/SealedShareFormat.swift`, `PassStore/Data/Sharing/SecretSharingService.swift` |
 | Key pair generation | `PassStore/Domain/Generators/KeyPairGenerators.swift` |
+
+## Terminal access and SSH agent
+
+Two optional features, both **Labs and off by default**, turned on in Settings › Terminal: terminal access (the `passstore` command asks the app for vault values) and the SSH agent (`ssh`, `git` and `ssh-keygen -Y` use keys from the vault). They exist only in signed direct-download builds; the App Store variant ships neither helper. This section describes the design as implemented; it has not been independently audited.
+
+**Architecture**
+
+| Process | Where | Sandbox | Holds |
+|---|---|---|---|
+| PassStore.app | the app | App Sandbox (one extra `mach-lookup` exception for `app.makio.PassStore.agent.app`) | the vault, private keys, policy, prompts, the access log |
+| PassStore Agent | `Contents/Helpers/PassStoreAgent`, a LaunchAgent registered with `SMAppService` | none; hardened runtime, no entitlements | no secrets; links no vault code |
+| `passstore` | `Contents/Helpers/passstore`, linked onto the PATH by `passstore install` | none; hardened runtime, no entitlements | only the value it asked for, until it prints it or `exec`s |
+
+- **Why an agent.** A sandboxed app cannot host a Mach service of its own, and `ssh` can only speak to a Unix socket. The agent provides both, and does nothing else: it is a rendezvous and a byte relay.
+- **Rendezvous.** With terminal access on, the app runs its terminal server on an *anonymous* XPC listener and registers with the agent over `app.makio.PassStore.agent.app`. Registration carries nothing: the agent answers with the endpoint of a listener made for that registration, the app connects there (holding the agent to its code requirement), and only after the agent has answered does the app hand over its terminal endpoint. The tool asks the agent for that endpoint over `app.makio.PassStore.agent.cli` in one exchange, then speaks protocol 3 **directly with the app**. The agent never sees a request, a reference or a value.
+- **Per-message code-signing requirements.** Every listener and client sets `xpc_connection_set_peer_code_signing_requirement` before its connection is activated: the peer must carry the expected identifier (`app.makio.PassStore`, `app.makio.PassStore.agent` or `app.makio.PassStore.cli`) and the team read from the process's own signature. A Developer ID build also requires the Developer ID leaf, no `get-task-allow` and the hardened runtime, whatever the caller asks. XPC checks each message against the sender's audit token and drops a failing one before any PassStore handler runs. Every message must also come from the same user; the tool's self-reported audit token must match the pid XPC reports for that message, and every later message must come from the same process. A shared descriptor, a forked child or bytes written before an `exec` have no equivalent under XPC.
+- **Send order.** A client's requirement filters only what it receives, so no client sends anything sensitive before the peer has answered. Connections to a Mach service (which libxpc silently re-resolves after the server exits) carry a single exchange; everything longer runs over endpoint connections, which are never re-established.
+- **SSH socket.** `~/.passstore/agent.sock` exists while the SSH agent is on. The folder must be a real directory owned by the user (mode `0700`, extended ACLs removed); the socket is `0600` and accepts only same-uid clients, at most 32, with frames of at most 256 KiB. The agent answers `SSH_AGENT_FAILURE` itself to adding, removing, locking, smartcard and unknown requests, so a key someone tries to add never crosses to the app. It relays only identity listings, signature requests and extensions, with the client's audit token read once at accept (`LOCAL_PEERTOKEN`). The app describes the requester, decides and signs.
+- **Lifetime.** The agent is registered only while one of the features is on and unregistered when both are off. Terminal access alone launches it on demand (it exits after a minute idle); the SSH agent keeps it running, since the socket must exist while the app is closed. When a request arrives while the app is closed, the agent opens the app it lives in, found from its own executable path at start and never from a message, in the background.
+
+**What each part can and cannot do**
+
+| | Can | Cannot |
+|---|---|---|
+| App | read the vault, prompt, sign; refuse any peer it cannot verify | host a Mach service; edit `~/.ssh/config` |
+| Agent | open its own app in the background; own and relay the SSH socket; refuse key management | read the vault or a private key; see a tool request or value; sign; open a path a message names |
+| Tool | ask the app for `status`, `list`, `get`, `copy`, `run`, `scan` | resolve names itself (the app does); talk to an unsigned or other-team agent or app; change its peers or checks through arguments or environment variables |
+
+**Approvals**
+
+- **Every request asks**, except `status` and SSH identity listings. `get`, `copy` and `scan` ask each time. `list` can open a window of up to 15 minutes for the same terminal session and filter. `run` can open a window of up to 10 minutes bound to the session, the argument digest, the executable's identity (path, inode, mtime, cdhash), the working directory and the variables. SSH listings offer only the keys chosen in Settings; each SSH signature asks unless the key was set to allow a 10-minute window (at most 50 uses, bound to the terminal session, the key and a host key verified by `session-bind`, or for `ssh-keygen -Y` to the namespace and the requesting program).
+- **Windows end** on lock, sleep, screen lock, session switch, biometric change, quit and settings change. Locking also closes every open terminal and SSH connection.
+- **Who approves.** Touch ID or a paired Apple Watch; the login password only when neither can be used and the password fallback is allowed (on by default).
+- **Denied without a prompt:** requests from an SSH login, cron or a session with no running GUI app above it (a detached tmux, for example), any lineage that cannot be determined, and anything while the screen is locked or another user's session is active. Three denials in a minute block a terminal session for five minutes; six block every session of that app; at most 30 requests a minute are evaluated overall, and SSH listings have their own cap.
+- **Consent lives in the keychain, not in defaults.** The feature flags (`labs.terminalAccess`, `labs.sshAgent`) are defaults keys that any process of the same user can write. A flag counts only when its confirmation, given in Settings, is in a data-protection keychain item in PassStore's own access group (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, not synchronised). A flag set with `defaults write` registers nothing; Settings shows it as turned on outside PassStore. The per-key SSH choices and the password fallback live in the same item. Widening (offering a key, allowing its 10-minute window, allowing the password fallback) asks for Touch ID or the login password first; narrowing asks nothing. Erase Vault removes the item. Neither the flags nor the consent are part of a backup.
+- **The access log** records decisions with item IDs, field keys and the requester, never a value. It is kept in memory only for now.
+
+**Threat model**
+
+- **Other processes of the same user** can run the genuine tool, or connect to the SSH socket, and cause prompts; they cannot obtain a value or a signature without an approval, and the approval is the boundary. They cannot impersonate the tool (code requirement), write the consent item, or turn a feature on through defaults. The prompt shows the verified requester; the chain of parent processes above it comes from walking parent pids, which no kernel token vouches for, so it is labelled "as reported by macOS" and anyone can obtain a genuine Terminal ancestor. Approve on what is being released (verb, item, program, key, host).
+- **Forwarded agents.** A connection that declared forwarding through `session-bind` gets an empty identity list and no signature, without a prompt. The Mach services exist only in the GUI login session, and requests from an SSH login into the Mac are denied.
+- **An impostor agent.** Any LaunchAgent of the same user can declare the agent's Mach names. The app and the tool hold the agent to PassStore's team requirement, so they refuse an impostor after sending it only their opening message (the tool's endpoint question, the app's empty registration), and Settings reports the agent as "Could not be verified". The result is a denial of service, not a disclosure.
+- **A compromised agent** holds no value and no key. It could refuse service, or mislabel which process sent an SSH request; the request still needs approval for a key the user chose.
+- **Unsigned and ad-hoc builds** (CI, forks without a team) cannot form a requirement, so both features report that they need a signed build, and nothing registers or listens. No launch argument, environment variable or defaults key loosens a requirement in any build. A fork signed with its own team works against that team only.
+
+**Known limits**
+
+- **`run` check-to-exec window.** The tool reads the program's identity from one open descriptor, shows it in the approval, and checks the path again just before `execve`. macOS has no `fexecve`, so whoever can write the file or its directory can still swap it in that moment. Values are passed in the environment, which other processes of the same user can read. `run` is not a vault-grade boundary, and its help says so.
+- **Memory wiping is best effort.** A value leaving the vault is held in a buffer zeroed after use; the encoder's output and the encoded payload are zeroed once XPC has copied them, and the SSH relay zeroes its frames. A Swift `String`, the JSON encoder's internal buffers and XPC's own copy of a message cannot be zeroed. libxpc also deserialises a message before its requirement is checked.
+- **Same-user local denial of service.** One process can hold all 32 SSH socket slots, fill the agent's waiting room (16 waiters) or the app's connection caps, or squat the Mach names. Refusals are counted only in aggregate, so this cannot block a particular terminal session through refusals, but it can keep the features from answering.
+- **Not yet available:** naming host keys in the SSH prompt; a persistent access log.
+
+| Area | File |
+|---|---|
+| Agent: rendezvous, link, SSH socket | `Packages/PassStoreKit/Sources/PassStoreAgentCore/` |
+| XPC transport and peer requirements | `Packages/PassStoreKit/Sources/PassStoreIPC/XPC/` |
+| Terminal server, registration, SSH relay | `PassStore/App/IPC/` |
+| Policy, approvals, consent, SSH key choices | `Packages/PassStoreKit/Sources/PassStorePolicy/`, `PassStore/Data/Access/` |
+| The `passstore` tool | `Packages/PassStoreKit/Sources/PassStoreCLI/` |
